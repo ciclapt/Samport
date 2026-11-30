@@ -197,15 +197,50 @@ Offset  Size  Description
 ```
 *(In `libsecuibc.so`, `simKeyEvent` allocates an internal buffer and copies `length + 4` bytes; a 10-byte total packet with payload length 5 matches Samsung's key parser cleanly).*
 
-### 5.3 Generic Scroll Event (`typeId = 8` Vertical, `typeId = 9` Horizontal)
-10-byte packet:
-```text
-Offset  Size  Description
-0       2     UIBC Header: 0x00 0x00
-2       2     Total Packet Length (Big-Endian UInt16 = 10)
-4       1     Generic IE ID (8 = Vertical Scroll, 9 = Horizontal Scroll)
-5       2     Generic IE Payload Length (Big-Endian UInt16 = 2)
-7       2     Scroll Amount (Big-Endian Signed Int16)
-9       1     Zero Padding (0x00)
-```
-*(Note: Right-click in Samsung DeX is triggered either via Android `KEYCODE_BACK` (`4`) or a 2-finger UIBC multi-touch tap).*
+### 5.3 Virtual USB HID Keyboard (`"DeX keyboard"` via `/dev/uhid`) & Local DeX IME Policy
+By decompiling `InputMethodManagerService.startInputUncheckedLocked()` in `/system/framework/services.jar` (`jadx-imms-raw`) and disassembling `android::ParseHID::processHIDC_InputReport` (`0x42aa0`) and `android::HIDInputDevice::setReportDescriptor` (`0x41cc8`) in `libsecuibc.so`:
+1. **Why the Phone Screen Wakes Up on Text Focus by Default**:
+   When an editor on the Wireless DeX display (`displayId = r9`, `(display.getFlags() & 131072) != 0`) starts input, `InputMethodManagerService` checks `Settings.Global.getInt(cr, "touch_keyboard", 0)`:
+   - If `touch_keyboard == 0`, it calls `windowManagerService.setDisplayImePolicy(dexDisplayId, 1)` (`DISPLAY_IME_POLICY_FALLBACK_DISPLAY`), which forces Samsung HoneyBoard IME onto **Display 0 (the phone's physical screen)** and acquires a screen-bright wakelock that wakes up the phone display every time you click a text field or type.
+   - If `touch_keyboard == 1`, it calls `windowManagerService.setDisplayImePolicy(dexDisplayId, 0)` (`DISPLAY_IME_POLICY_LOCAL`), keeping IME policy strictly on the DeX display so Display 0 is never targeted or woken up.
+2. **Registering `"DeX keyboard"` via `HIDC` (`inputCategory = 1`)**:
+   - Generic UIBC key events (`inputCategory = 0`) are injected by `DeXMode.java` with `deviceId = 0` (`VIRTUAL_KEYBOARD`), so Android believes no physical hardware keyboard is connected.
+   - However, `libsecuibc.so` embeds a complete `/dev/uhid` driver (`android::HIDInputDevice`) with a built-in 63-byte USB Boot Keyboard Report Descriptor at `0x48032`.
+   - Immediately upon connecting to the UIBC TCP port, `Samport` sends an 18-byte `HIDC` USB Keyboard Input Report packet:
+     ```text
+     [0x00, 0x01, 0x00, 18, 0x01 (USB), 0x00 (Keyboard), 0x00 (InputReport), 0x00, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0x00]
+     ```
+   - This causes `libsecuibc.so` to register a real kernel `/dev/uhid` hardware keyboard named **`"DeX keyboard"`**. Combined with `touch_keyboard = 1`, `keyboard_dex = 1`, and `show_ime_with_hard_keyboard = 0` (automatically restored to `1` when DeX stops), the phone screen stays completely off and no soft keyboard pops up while typing from your Mac.
+
+### 5.4 Smooth 2-Finger Trackpad & Mouse Wheel Scrolling
+In `DeXMode.java` (`uibc_java.jar`), `mDexUibcFingerEnabled` defaults to `true` on One UI 9.0, and generic UIBC scroll packets (`ieId = 6 / 7`) do not carry `(x, y)` coordinates — instead, they read `this.mTouchPointerForScroll`, which is only updated when a touch event is sent.
+To ensure scrolling always targets the exact window under the mouse cursor with native 60fps smoothness:
+- `DeXInteractiveView.scrollWheel(with:)` anchors at the current cursor location `dexCoordinates(for: event)` and translates 2-finger trackpad scroll deltas into a cursor-anchored touch drag (`ACTION_DOWN` -> 12px touch-slop primer `ACTION_MOVE` -> 120Hz `ACTION_MOVE` stream -> `ACTION_UP`), automatically wrapping around if a long scroll nears the screen border and releasing on `event.phase == .ended` so Android's native `OverScroller` inertial fling physics take over smoothly.
+
+---
+
+## 6. Automatic Wireless (Wi-Fi LAN) ↔ Wired (USB-C Cable) Handover
+
+- **Pre-Launch Detection**: Both `Samport.app` (`detectPhysicalUSBCableSerial()`) and `Samport.apk` (`FOLD8_QUERY_USB` -> `MAC_USB_STATUS:1`) detect whether a physical USB-C data cable is connected between the Galaxy phone and the MacBook.
+  - **No Cable**: Streams wirelessly over Wi-Fi LAN (`<phoneIP>:7236` RTSP + `:19000` RTP-over-TCP).
+  - **USB-C Cable Connected**: Tunnels RTSP (`7236`), RTP-over-TCP (`19000`), UIBC, and Daemon TCP (`7240`) over `127.0.0.1` through the physical USB-C cable with zero Wi-Fi traffic and near-zero latency.
+- **Live Mid-Session Hot-Plug & Hot-Unplug**:
+  - Plugging in a USB-C cable while DeX is running wirelessly automatically migrates the live session to the wired USB-C tunnel within ~2 seconds while preserving the macOS DeX window's position and size.
+  - Unplugging the USB-C cable while DeX is running in wired mode automatically hands the session back over to Wireless DeX over Wi-Fi LAN.
+
+---
+
+## 7. Universal Clipboard, Native Vietnamese IME (`NSTextInputClient`) & Drag-and-Drop File Transfer (TCP `:7240`)
+
+Inside `Fold8DeXDaemon.java` (running persistently in RAM under `uid = 2000` / `com.android.shell`), `Samport` caches reflection handles to `android.content.IClipboard`, `android.hardware.display.DisplayManagerGlobal`, and `android.hardware.input.InputManagerGlobal`, and listens on **UDP `0.0.0.0:7239`** and **TCP `0.0.0.0:7240`**:
+
+1. **2-Way Universal Clipboard & macOS Command (`⌘`) Shortcuts**:
+   - Because `Fold8DeXDaemon` runs as `Process.SHELL_UID` (`2000`, `"com.android.shell"`), Android's `ClipboardService` exempts it from background clipboard read restrictions.
+   - Pressing **`Cmd+V`** on Mac sends `PASTE_CLIP:<base64Utf8>` over TCP `:7240`, which sets the Android clipboard via `IClipboard.setPrimaryClip` and injects `KEYCODE_PASTE (279)` onto the active DeX `displayId` in <1 ms.
+   - Pressing **`Cmd+C`** / **`Cmd+X`** on Mac sends `COPY_CLIP` / `CUT_CLIP`, which injects `KEYCODE_COPY (278)` / `KEYCODE_CUT (277)` on the DeX display, reads the resulting `IClipboard.getPrimaryClip`, and populates macOS's `NSPasteboard.general`. Switching focus away from the DeX window (`windowDidResignKey`) also auto-syncs any new phone clipboard text to macOS.
+   - Pressing **`Cmd+A`**, **`Cmd+Z`**, and **`Cmd+Shift+Z`** injects `Ctrl+A`, `Ctrl+Z`, and `Ctrl+Shift+Z` (`META_CTRL_ON | META_CTRL_LEFT_ON = 0x3000`) directly onto the DeX display.
+2. **Native Vietnamese (Telex / VNI / OpenKey / EVKey) & Unicode Input**:
+   - `DeXInteractiveView` conforms to macOS `NSTextInputClient` and runs a real-time longest-common-prefix diff (`syncMarkedDiffToDeX`) across `setMarkedText` and `insertText`.
+   - Single ASCII characters are sent directly over UIBC, while accented Vietnamese updates (e.g. `"tie"` -> `"tiê"` = `deleteCount: 1, append: "ê"`) are dispatched sequentially on a serial queue via `COMMIT_TEXT:<deleteCount>:<base64Utf8>`. `Fold8DeXDaemon` automatically saves and restores the user's previous clipboard around each `COMMIT_TEXT` operation.
+3. **Finder Drag-and-Drop File Transfer (`FILE` Protocol on TCP `:7240`)**:
+   - Dropping any file(s) from macOS Finder onto `DeXInteractiveView` streams `"FILE" + nameLen(4B BE) + fileNameUtf8 + fileSize(8B BE) + rawFileBytes` over TCP `:7240` (over USB-C tunnel when wired, or Wi-Fi LAN when wireless) directly into `/sdcard/Download/<fileName>` and triggers `android.intent.action.MEDIA_SCANNER_SCAN_FILE`.
