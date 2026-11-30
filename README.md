@@ -30,8 +30,11 @@ Samsung discontinued the official **DeX for Mac** client years ago and completel
   Receives Samsung's low-latency RTP-over-TCP (`RFC 4571`) MPEG-TS stream on port `19000` (PID `0x1011`) and renders directly through Apple `AVSampleBufferDisplayLayer` / `CMVideoFormatDescription` with zero frame buffering delay.
 - **Native 48 kHz 16-bit Stereo Audio on Mac (`AudioToolbox`)**:
   Negotiates `wfd_audio_codecs: LPCM 00000002 00` during the WFD RTSP M3 handshake, automatically routing all Galaxy DeX audio away from the phone speakers to your Mac's speakers/headphones via MPEG-TS PID `0x1100`.
-- **Full Mouse, Trackpad Scroll &amp; Keyboard Input (`UIBC`)**:
-  Implements Samsung's native **User Input Back Channel (`libsecuibc.so`)** over TCP for zero-lag cursor movement, left/right clicks, drag-and-drop, 2-finger trackpad scrolling, and hardware keyboard typing.
+- **Full Mouse, 2-Finger Trackpad Scroll &amp; Hardware Keyboard Input (`UIBC` + Virtual USB HID)**:
+  - Implements Samsung's native **User Input Back Channel (`libsecuibc.so`)** over TCP for zero-lag cursor movement, left/right clicks, drag-and-drop, and smooth **2-finger trackpad scrolling** (with native Android `OverScroller` inertial fling).
+  - Registers a virtual kernel `/dev/uhid` USB keyboard (**`"DeX keyboard"`**) via `HIDC` (`inputCategory = 1`) and routes `InputMethodManagerService` IME policy locally to the DeX display (`touch_keyboard = 1`, `show_ime_with_hard_keyboard = 0`), ensuring your **phone screen never wakes up or pops up the on-screen soft keyboard** when typing on your Mac.
+- **Automatic Wireless (Wi-Fi LAN) ↔ Wired (USB-C Cable) Switching**:
+  - Runs wirelessly over Wi-Fi LAN by default, and **automatically switches to a zero-latency wired USB-C tunnel (`127.0.0.1`)** the moment you plug a USB-C cable into your MacBook (and seamlessly hands back over to wireless when you unplug the cable).
 - **One-Button Minimalist UI on Both macOS &amp; Android (Survives Phone Reboots)**:
   Both `Samport.app` (macOS) and `Samport.apk` (Android) feature a single **On / Off** button (plus an Android Quick Settings Tile **"Samport DeX"**). After a one-time USB setup that grants `android.permission.WRITE_SECURE_SETTINGS`, you never need to plug in a cable, open Developer Options, or type an IP/port again — even after rebooting your phone.
 
