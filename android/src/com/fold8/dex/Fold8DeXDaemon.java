@@ -47,8 +47,11 @@ public final class Fold8DeXDaemon {
             if (phoneIP.isEmpty()) {
                 return "ERR:EMPTY_IP";
             }
+            // Route IME policy to the DeX display (LOCAL) so typing/focusing text fields on Mac
+            // never wakes Display 0 (phone screen) or pops up the on-screen soft keyboard on the phone.
+            runShell("settings put global touch_keyboard 1; settings put global keyboard_dex 1; settings put secure show_ime_with_hard_keyboard 0");
             runShell("service call display 15");
-            try { Thread.sleep(250); } catch (InterruptedException ignored) {}
+            try { Thread.sleep(650); } catch (InterruptedException ignored) {}
             runShell("settings put global wifi_display_on 1");
             try { Thread.sleep(200); } catch (InterruptedException ignored) {}
             String binderCmd = "service call display 33 i32 1 s16 \"02:11:22:33:44:55\" s16 \""
@@ -61,7 +64,7 @@ public final class Fold8DeXDaemon {
         }
         if ("STOP_WFD_DEX".equals(cmd)) {
             String res = runShell("service call display 15");
-            runShell("settings put global adb_wifi_enabled 0");
+            runShell("settings put secure show_ime_with_hard_keyboard 1; settings put global adb_wifi_enabled 0");
             return "OK:STOPPED:" + res;
         }
         if ("STATUS".equals(cmd)) {

@@ -230,6 +230,7 @@ final class UIBCClient {
         let sock = connectTCPSocket(host: host, port: port, timeoutSec: 5)
         guard sock >= 0 else { return false }
         self.fd = sock
+        sendHIDKeyboardInit()
         return true
     }
 
@@ -238,6 +239,26 @@ final class UIBCClient {
         fd = -1
         if old >= 0 {
             close(old)
+        }
+    }
+
+    /// Registers a virtual USB HID hardware keyboard ("DeX keyboard") inside Samsung's libsecuibc.so (/dev/uhid)
+    /// by sending an initial 8-byte zeroed USB Boot Keyboard input report (inputCategory = 1 / HIDC).
+    /// Combined with touch_keyboard=1 and show_ime_with_hard_keyboard=0, this prevents Samsung HoneyBoard
+    /// from waking Display 0 (phone screen) or showing the on-screen soft keyboard when typing on Mac.
+    func sendHIDKeyboardInit() {
+        let pkt: [UInt8] = [
+            0x00, 0x01, 0x00, 18,
+            0x01, // inputPath = 1 (USB)
+            0x00, // hidType = 0 (Keyboard -> registers "DeX keyboard" with built-in 63-byte descriptor)
+            0x00, // usage = 0 (HID Input Report)
+            0x00, 0x08, // report length = 8 bytes (modifier, reserved, 6 keycodes)
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00  // even-byte alignment padding
+        ]
+        queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self = self, self.fd >= 0 else { return }
+            _ = sendAll(fd: self.fd, bytes: pkt)
         }
     }
 
@@ -546,6 +567,11 @@ final class DeXInteractiveView: NSView {
     weak var uibc: UIBCClient?
     var onSpecialKeyEvent: ((Int) -> Void)?
     private var lastDragTime: TimeInterval = 0
+    private var isScrollDragging = false
+    private var scrollCurrentX: Double = 960.0
+    private var scrollCurrentY: Double = 540.0
+    private var lastScrollSendTime: TimeInterval = 0
+    private var scrollEndWorkItem: DispatchWorkItem?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -595,7 +621,16 @@ final class DeXInteractiveView: NSView {
         return (dx, dy)
     }
 
+    private func finishScrollDragIfNeeded() {
+        scrollEndWorkItem?.cancel()
+        scrollEndWorkItem = nil
+        guard isScrollDragging else { return }
+        isScrollDragging = false
+        uibc?.sendTouch(action: 1, x: Int(round(scrollCurrentX)), y: Int(round(scrollCurrentY)))
+    }
+
     override func mouseDown(with event: NSEvent) {
+        finishScrollDragIfNeeded()
         window?.makeFirstResponder(self)
         let c = dexCoordinates(for: event)
         uibc?.sendTouch(action: 0, x: c.x, y: c.y)
@@ -615,21 +650,90 @@ final class DeXInteractiveView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        finishScrollDragIfNeeded()
         onSpecialKeyEvent?(4)
     }
 
     override func scrollWheel(with event: NSEvent) {
-        let dy = event.scrollingDeltaY
-        let dx = event.scrollingDeltaX
-        if abs(dy) >= abs(dx) && abs(dy) > 0.5 {
-            let dir = dy > 0 ? 1 : 0
-            let amt = max(1, min(12, Int(abs(dy) / 3.0) + 1))
-            uibc?.sendScroll(vertical: true, direction: dir, amount: amt)
-        } else if abs(dx) > 0.5 {
-            let dir = dx > 0 ? 1 : 0
-            let amt = max(1, min(12, Int(abs(dx) / 3.0) + 1))
-            uibc?.sendScroll(vertical: false, direction: dir, amount: amt)
+        // Ignore post-release trackpad momentum events so Android's native OverScroller fling runs smoothly
+        if !event.momentumPhase.isEmpty {
+            finishScrollDragIfNeeded()
+            return
         }
+
+        if event.phase == .ended || event.phase == .cancelled {
+            finishScrollDragIfNeeded()
+            return
+        }
+
+        if event.phase == .mayBegin && abs(event.scrollingDeltaX) < 0.1 && abs(event.scrollingDeltaY) < 0.1 {
+            return
+        }
+
+        let scale: Double = event.hasPreciseScrollingDeltas ? 1.85 : 34.0
+        let dx = Double(event.scrollingDeltaX) * scale
+        let dy = Double(event.scrollingDeltaY) * scale
+        let hypotLen = hypot(dx, dy)
+        guard hypotLen >= 0.25 else { return }
+
+        if !isScrollDragging {
+            let anchor = dexCoordinates(for: event)
+            let startX = Double(max(80, min(1840, anchor.x)))
+            let startY = Double(max(80, min(1000, anchor.y)))
+            isScrollDragging = true
+
+            // 1. Send ACTION_DOWN at the current mouse cursor location
+            uibc?.sendTouch(action: 0, x: Int(round(startX)), y: Int(round(startY)))
+
+            // 2. Send a 12px touch-slop primer ACTION_MOVE so Android enters scroll drag state immediately
+            let ux = dx / hypotLen
+            let uy = dy / hypotLen
+            let primerX = max(40.0, min(1880.0, startX + ux * 12.0))
+            let primerY = max(40.0, min(1040.0, startY + uy * 12.0))
+            uibc?.sendTouch(action: 2, x: Int(round(primerX)), y: Int(round(primerY)))
+
+            // 3. Apply the initial scroll delta immediately
+            scrollCurrentX = max(40.0, min(1880.0, primerX + dx))
+            scrollCurrentY = max(40.0, min(1040.0, primerY + dy))
+            uibc?.sendTouch(action: 2, x: Int(round(scrollCurrentX)), y: Int(round(scrollCurrentY)))
+            lastScrollSendTime = ProcessInfo.processInfo.systemUptime
+        } else {
+            var nextX = scrollCurrentX + dx
+            var nextY = scrollCurrentY + dy
+
+            // Seamlessly wrap around if a long continuous scroll approaches the display edge
+            if nextX < 65.0 || nextX > 1855.0 || nextY < 65.0 || nextY > 1015.0 {
+                uibc?.sendTouch(action: 1, x: Int(round(scrollCurrentX)), y: Int(round(scrollCurrentY)))
+                let anchor = dexCoordinates(for: event)
+                let resetX = Double(max(120, min(1800, anchor.x)))
+                let resetY = Double(max(120, min(960, anchor.y)))
+                uibc?.sendTouch(action: 0, x: Int(round(resetX)), y: Int(round(resetY)))
+                let ux = dx / hypotLen
+                let uy = dy / hypotLen
+                let primerX = max(40.0, min(1880.0, resetX + ux * 12.0))
+                let primerY = max(40.0, min(1040.0, resetY + uy * 12.0))
+                uibc?.sendTouch(action: 2, x: Int(round(primerX)), y: Int(round(primerY)))
+                nextX = primerX + dx
+                nextY = primerY + dy
+            }
+
+            scrollCurrentX = max(40.0, min(1880.0, nextX))
+            scrollCurrentY = max(40.0, min(1040.0, nextY))
+
+            let now = ProcessInfo.processInfo.systemUptime
+            if !event.hasPreciseScrollingDeltas || (now - lastScrollSendTime >= 0.007) {
+                lastScrollSendTime = now
+                uibc?.sendTouch(action: 2, x: Int(round(scrollCurrentX)), y: Int(round(scrollCurrentY)))
+            }
+        }
+
+        scrollEndWorkItem?.cancel()
+        let timeout: TimeInterval = event.phase.isEmpty ? 0.12 : 0.35
+        let work = DispatchWorkItem { [weak self] in
+            self?.finishScrollDragIfNeeded()
+        }
+        scrollEndWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: work)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -832,7 +936,7 @@ final class WFDSinkSession {
                 sendPhoneUDP(phoneIP, "MAC_DEX_DISCONNECTED")
             }
             if !alreadyTriggeredOnPhone {
-                _ = runADBCommand(["shell", "service call display 15"])
+                _ = runADBCommand(["shell", "service call display 15; settings put secure show_ime_with_hard_keyboard 1"])
             }
             if !useWifiLAN {
                 _ = runADBCommand(["forward", "--remove-all"])
@@ -865,8 +969,9 @@ final class WFDSinkSession {
             }
 
             onLog("[*] Đang kích hoạt engine Samsung Wireless DeX gốc (IDisplayManager Transaction 33, mode=2, ip=\(listenIP):7236)...")
+            _ = runADBCommand(["shell", "settings put global touch_keyboard 1; settings put global keyboard_dex 1; settings put secure show_ime_with_hard_keyboard 0"])
             _ = runADBCommand(["shell", "service call display 15"])
-            Thread.sleep(forTimeInterval: 0.35)
+            Thread.sleep(forTimeInterval: 0.65)
             _ = runADBCommand(["shell", "settings", "put", "global", "wifi_display_on", "1"])
             Thread.sleep(forTimeInterval: 0.25)
 
@@ -944,7 +1049,7 @@ final class WFDSinkSession {
                         "wfd_audio_codecs: LPCM 00000002 00\r\n" +
                         "wfd_client_rtp_ports: RTP/AVP/TCP;unicast 19000 0 mode=play\r\n" +
                         "wfd_content_protection: none\r\n" +
-                        "wfd_uibc_capability: input_category_list=GENERIC, HIDC;generic_cap_list=Keyboard, Mouse, SingleTouch, MultiTouch;hidc_cap_list=Keyboard/USB, Mouse/USB, SingleTouch/USB, MultiTouch/USB;port=none\r\n" +
+                        "wfd_uibc_capability: input_category_list=GENERIC, HIDC;generic_cap_list=Keyboard, Mouse, SingleTouch, MultiTouch, Gesture;hidc_cap_list=Keyboard/USB, Mouse/USB, SingleTouch/USB, MultiTouch/USB;port=none\r\n" +
                         "wfd_sec_screensharing: yes\r\n" +
                         "wfd_sec_portrait_display: disable\r\n" +
                         "wfd_sec_rotation: none\r\n" +
@@ -1392,6 +1497,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let jar = daemonJarPath()
         guard FileManager.default.fileExists(atPath: jar) else { return }
         _ = runADB(["push", jar, "/data/local/tmp/fold8-dex-daemon.jar"])
+        _ = runADB(["shell", "pkill -f '^app_process.*Fold8DeXDaemon' >/dev/null 2>&1 || true"])
         let startCmd = "nohup setsid app_process -Djava.class.path=/data/local/tmp/fold8-dex-daemon.jar /data/local/tmp com.fold8.dex.Fold8DeXDaemon >/dev/null 2>&1 < /dev/null &"
         _ = runADB(["shell", startCmd])
         Thread.sleep(forTimeInterval: 0.35)

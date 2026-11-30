@@ -45,6 +45,22 @@ public final class DeXController {
                 == PackageManager.PERMISSION_GRANTED;
     }
 
+    public static void applyDeXKeyboardPolicy(Context context, boolean dexActive) {
+        if (!hasWriteSecureSettings(context)) return;
+        try {
+            ContentResolver cr = context.getContentResolver();
+            if (dexActive) {
+                // Keep IME routed to the DeX display (LOCAL policy = 0) instead of Display 0 (Phone screen)
+                // so focusing a text field or typing in DeX never wakes the phone screen or pops up the soft keyboard.
+                Settings.Global.putInt(cr, "touch_keyboard", 1);
+                Settings.Global.putInt(cr, "keyboard_dex", 1);
+                Settings.Secure.putInt(cr, "show_ime_with_hard_keyboard", 0);
+            } else {
+                Settings.Secure.putInt(cr, "show_ime_with_hard_keyboard", 1);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     public static String getSavedMacIP(Context context) {
         SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         return prefs.getString(KEY_MAC_IP, "");
@@ -186,10 +202,14 @@ public final class DeXController {
                 return;
             }
 
+            // Apply DeX keyboard policy immediately via WRITE_SECURE_SETTINGS so the phone screen
+            // never wakes up or shows the soft keyboard when typing on Mac.
+            applyDeXKeyboardPolicy(context, true);
+
             // Fast path: UID 2000 local daemon is already alive in memory
             if (isLocalDaemonAlive()) {
                 postLog(mainHandler, cb, "[+] Daemon nội bộ (UID 2000) đang hoạt động. Kích hoạt thẳng Wireless DeX (mode=2)...");
-                String res = sendLocalDaemonCommand("START_WFD_DEX:" + phoneIP, 2500);
+                String res = sendLocalDaemonCommand("START_WFD_DEX:" + phoneIP, 3200);
                 postLog(mainHandler, cb, "[+] Kết quả kích hoạt DeX trên máy: " + res);
                 setDeXMarkedActive(context, true);
                 postLog(mainHandler, cb, "[*] Đang bắn tín hiệu UDP gọi Fold8 DeX.app trên MacBook kết nối vào " + phoneIP + ":7236...");
@@ -252,6 +272,7 @@ public final class DeXController {
 
             if (hasWriteSecureSettings(context)) {
                 try {
+                    applyDeXKeyboardPolicy(context, false);
                     Settings.Global.putInt(context.getContentResolver(), "adb_wifi_enabled", 0);
                     postLog(mainHandler, cb, "[+] Đã tắt hoàn toàn Gỡ lỗi không dây (adb_wifi_enabled = 0).");
                 } catch (Throwable ignored) {}

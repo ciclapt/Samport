@@ -4,6 +4,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SDK="${ANDROID_SDK_ROOT:-/opt/homebrew/share/android-commandlinetools}"
+if [ ! -d "$SDK/build-tools/35.0.0" ] && [ -d "/opt/homebrew/share/android-commandlinetools/build-tools/35.0.0" ]; then
+  SDK="/opt/homebrew/share/android-commandlinetools"
+fi
 BT="$SDK/build-tools/35.0.0"
 ANDROID_JAR="$SDK/platforms/android-35/android.jar"
 BUILD_DIR="$SCRIPT_DIR/build"
