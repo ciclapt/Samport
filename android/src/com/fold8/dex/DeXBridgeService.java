@@ -146,12 +146,26 @@ public final class DeXBridgeService extends Service {
                 sendReply(sock, pkt, "ERR:REMOTE_WAKE_DISABLED");
                 return;
             }
+            if (msg.contains(":")) {
+                String[] parts = msg.split(":");
+                if (parts.length >= 2) {
+                    int m = "0".equals(parts[1].trim()) ? 0 : 2;
+                    DeXController.setSelectedWfdMode(getApplicationContext(), m);
+                }
+            }
             sendReply(sock, pkt, "ACK:STARTING");
             DeXController.startDeXAsync(getApplicationContext(), null);
             return;
         }
 
         if (msg.startsWith("MAC_DEX_CONNECTED")) {
+            if (msg.contains(":")) {
+                String[] parts = msg.split(":");
+                if (parts.length >= 2) {
+                    int m = "0".equals(parts[1].trim()) ? 0 : 2;
+                    DeXController.setSelectedWfdMode(getApplicationContext(), m);
+                }
+            }
             DeXController.setDeXMarkedActive(this, true);
             if (hasPerm) {
                 try {
@@ -172,7 +186,8 @@ public final class DeXBridgeService extends Service {
         if (msg.startsWith("SET_CLIP:") || msg.equals("GET_CLIP") || msg.startsWith("PASTE_CLIP:")
                 || msg.equals("COPY_CLIP") || msg.equals("CUT_CLIP") || msg.equals("SELECT_ALL")
                 || msg.equals("UNDO") || msg.equals("REDO") || msg.startsWith("COMMIT_TEXT:")
-                || msg.startsWith("KEYEVENT:") || msg.startsWith("RIGHT_CLICK:")) {
+                || msg.startsWith("KEYEVENT:") || msg.startsWith("RIGHT_CLICK:")
+                || msg.equals("GET_PHONE_DISPLAY_SIZE")) {
             String daemonResp = DeXController.sendLocalDaemonCommand(msg, 1500);
             sendReply(sock, pkt, daemonResp != null ? daemonResp : "ERR:DAEMON_UNREACHABLE");
         }

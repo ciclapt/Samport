@@ -46,7 +46,11 @@ public final class Fold8DeXDaemon {
     private static volatile Method sGetDisplayIdsMethod;
     private static volatile Method sGetDisplayInfoMethod;
     private static volatile Field sDisplayInfoFlagsField;
+    private static volatile Field sDisplayInfoLogicalWidthField;
+    private static volatile Field sDisplayInfoLogicalHeightField;
     private static volatile Object sClipboardService;
+    private static volatile int sSavedBrightness = -1;
+    private static volatile int sSavedBrightnessMode = -1;
 
     public static void main(String[] args) {
         System.out.println("[Fold8DeXDaemon] Starting on UDP :" + DAEMON_PORT + " and TCP :" + TCP_PORT);
@@ -109,6 +113,8 @@ public final class Fold8DeXDaemon {
             sGetDisplayInfoMethod = dmgClass.getMethod("getDisplayInfo", int.class);
             Class<?> diClass = Class.forName("android.view.DisplayInfo");
             sDisplayInfoFlagsField = diClass.getField("flags");
+            sDisplayInfoLogicalWidthField = diClass.getField("logicalWidth");
+            sDisplayInfoLogicalHeightField = diClass.getField("logicalHeight");
         } catch (Throwable t) {
             t.printStackTrace();
         }
@@ -219,29 +225,58 @@ public final class Fold8DeXDaemon {
             return "PONG";
         }
         if (cmd.startsWith("START_WFD_DEX:")) {
-            String phoneIP = cmd.substring("START_WFD_DEX:".length()).trim();
-            if (phoneIP.isEmpty()) {
+            String arg = cmd.substring("START_WFD_DEX:".length()).trim();
+            if (arg.isEmpty()) {
                 return "ERR:EMPTY_IP";
             }
-            // Route IME policy to the DeX display (LOCAL) so typing/focusing text fields on Mac
-            // never wakes Display 0 (phone screen) or pops up the on-screen soft keyboard on the phone.
+            String phoneIP = arg;
+            String wfdMode = "2"; // Default: 2 = Samsung DeX, 0 = Phone Mirror (iPhone Mirroring style)
+            int colonIdx = arg.indexOf(':');
+            if (colonIdx > 0) {
+                phoneIP = arg.substring(0, colonIdx).trim();
+                String m = arg.substring(colonIdx + 1).trim();
+                if ("0".equals(m) || "2".equals(m)) {
+                    wfdMode = m;
+                }
+            }
+            // Route IME policy so typing on Mac never pops up the soft keyboard on the phone.
             runShell("settings put global touch_keyboard 1; settings put global keyboard_dex 1; settings put secure show_ime_with_hard_keyboard 0");
             runShell("service call display 15");
             try { Thread.sleep(650); } catch (InterruptedException ignored) {}
+            if ("0".equals(wfdMode)) {
+                // Phone Mirror mode: wake Display 0 so SurfaceFlinger composites at 60fps, and dim physical backlight to save battery
+                saveAndDimPhoneBrightness();
+                runShell("input keyevent 224; wm dismiss-keyguard >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7");
+            } else {
+                restorePhoneBrightnessIfNeeded();
+            }
             runShell("settings put global wifi_display_on 1");
             try { Thread.sleep(200); } catch (InterruptedException ignored) {}
+            String sinkName = "0".equals(wfdMode) ? "MacBook Mirror" : "MacBook DeX";
             String binderCmd = "service call display 33 i32 1 s16 \"02:11:22:33:44:55\" s16 \""
-                    + phoneIP + "\" s16 \"7236\" s16 \"MacBook DeX\" i32 2 i32 0 i32 2 i32 2 i32 1 "
-                    + "s16 \"connection-type\" s16 \"2\" i32 1 s16 \"mode\" s16 \"2\" i32 0 i32 0 null";
+                    + phoneIP + "\" s16 \"7236\" s16 \"" + sinkName + "\" i32 2 i32 0 i32 " + wfdMode + " i32 2 i32 1 "
+                    + "s16 \"connection-type\" s16 \"2\" i32 1 s16 \"mode\" s16 \"" + wfdMode + "\" i32 0 i32 0 null";
             String res = runShell(binderCmd);
             // Turn off wireless debugging notification if it was temporarily turned on for bootstrap
             runShell("settings put global adb_wifi_enabled 0");
-            return "OK:STARTED:" + res;
+            return "OK:STARTED:" + wfdMode + ":" + res;
         }
         if ("STOP_WFD_DEX".equals(cmd)) {
             String res = runShell("service call display 15");
-            runShell("settings put secure show_ime_with_hard_keyboard 1; settings put global adb_wifi_enabled 0");
+            restorePhoneBrightnessIfNeeded();
+            runShell("settings put secure show_ime_with_hard_keyboard 1; settings put global stay_on_while_plugged_in 0; settings put global adb_wifi_enabled 0");
             return "OK:STOPPED:" + res;
+        }
+        if ("GET_PHONE_DISPLAY_SIZE".equals(cmd)) {
+            return "DISPLAY_SIZE:" + getPrimaryDisplaySizeString();
+        }
+        if ("DIM_PHONE_SCREEN".equals(cmd)) {
+            saveAndDimPhoneBrightness();
+            return "OK:DIMMED";
+        }
+        if ("RESTORE_PHONE_SCREEN".equals(cmd)) {
+            restorePhoneBrightnessIfNeeded();
+            return "OK:RESTORED";
         }
         if ("STATUS".equals(cmd)) {
             String out = runShell("dumpsys display | grep -E 'mActiveDisplay=|MODE_WIRELESS_DEX'");
@@ -352,9 +387,7 @@ public final class Fold8DeXDaemon {
             if (sDisplayManagerGlobal != null && sGetDisplayIdsMethod != null) {
                 int[] ids = (int[]) sGetDisplayIdsMethod.invoke(sDisplayManagerGlobal);
                 if (ids != null) {
-                    int maxId = 0;
                     for (int id : ids) {
-                        if (id > maxId) maxId = id;
                         if (id > 0 && sGetDisplayInfoMethod != null && sDisplayInfoFlagsField != null) {
                             Object info = sGetDisplayInfoMethod.invoke(sDisplayManagerGlobal, id);
                             if (info != null) {
@@ -365,11 +398,54 @@ public final class Fold8DeXDaemon {
                             }
                         }
                     }
-                    if (maxId > 0) return maxId;
                 }
             }
         } catch (Throwable ignored) {}
+        // When in Phone Mirror mode (mode=0), no display has FLAG_EXTERNAL_DESKTOP_WINDOWING,
+        // so target Display 0 (the primary phone display).
         return 0;
+    }
+
+    private static String getPrimaryDisplaySizeString() {
+        try {
+            if (sDisplayManagerGlobal != null && sGetDisplayInfoMethod != null
+                    && sDisplayInfoLogicalWidthField != null && sDisplayInfoLogicalHeightField != null) {
+                Object info = sGetDisplayInfoMethod.invoke(sDisplayManagerGlobal, 0);
+                if (info != null) {
+                    int w = sDisplayInfoLogicalWidthField.getInt(info);
+                    int h = sDisplayInfoLogicalHeightField.getInt(info);
+                    if (w > 0 && h > 0) {
+                        return w + "x" + h;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return "1248x1972";
+    }
+
+    private static void saveAndDimPhoneBrightness() {
+        try {
+            if (sSavedBrightness < 0) {
+                String curB = runShell("settings get system screen_brightness").trim();
+                String curM = runShell("settings get system screen_brightness_mode").trim();
+                try { sSavedBrightness = Integer.parseInt(curB); } catch (Throwable ignored) {}
+                try { sSavedBrightnessMode = Integer.parseInt(curM); } catch (Throwable ignored) {}
+            }
+            runShell("settings put system screen_brightness_mode 0; settings put system screen_brightness 2");
+        } catch (Throwable ignored) {}
+    }
+
+    private static void restorePhoneBrightnessIfNeeded() {
+        try {
+            if (sSavedBrightness >= 0) {
+                runShell("settings put system screen_brightness " + sSavedBrightness);
+                sSavedBrightness = -1;
+            }
+            if (sSavedBrightnessMode >= 0) {
+                runShell("settings put system screen_brightness_mode " + sSavedBrightnessMode);
+                sSavedBrightnessMode = -1;
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static void sendKeyTapOnDisplay(int displayId, int keyCode, int metaState) {

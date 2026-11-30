@@ -5,8 +5,8 @@
 <h1 align="center">Samport</h1>
 
 <p align="center">
-  <strong>Native Samsung Wireless DeX Client &amp; Sink for macOS (One UI 7 / 8 / 9 &amp; Android 15–17)</strong><br/>
-  Zero <code>scrcpy</code> • Zero Virtual Overlay Hack • 1080p60 Hardware VideoToolbox • 48kHz Stereo Mac Audio • Native WFD UIBC Mouse &amp; Keyboard • Single-Button Toggle on Mac &amp; Phone
+  <strong>Native Samsung Wireless DeX &amp; Phone Mirroring Client for macOS (One UI 7 / 8 / 9 &amp; Android 15–17)</strong><br/>
+  Dual-Engine (<code>DeX</code> &amp; <code>Phone Mirror</code> like iPhone Mirroring) • Zero <code>scrcpy</code> • 1080p60 Hardware VideoToolbox • 48kHz Stereo Mac Audio • Native WFD UIBC Mouse &amp; Keyboard
 </p>
 
 <p align="center">
@@ -24,8 +24,9 @@ Samsung discontinued the official **DeX for Mac** client years ago and completel
 
 ### Key Highlights
 
-- **100% Native Samsung Wireless DeX Engine (`MODE_WIRELESS_DEX = 2`)**:
-  Triggers the real system `WifiDisplayAdapter` / `libremotedisplay_wfd.so` Desktop display (`FLAG_WIRELESS_DEX = 0x04000000`) rather than `overlay_display_devices` or `scrcpy`. Your phone screen remains completely independent while macOS runs the full Samsung DeX desktop.
+- **Dual-Engine Mode (`DeX` | `Phone Mirror` — iPhone Mirroring Style)**:
+  - **Samsung DeX Mode (`mode = 2`)**: Triggers the real system `WifiDisplayAdapter` / `libremotedisplay_wfd.so` Desktop display (`FLAG_WIRELESS_DEX = 0x04000000`) rather than `overlay_display_devices` or `scrcpy`. Your phone screen remains completely independent and off while macOS runs the full 16:9 Samsung DeX desktop.
+  - **Phone Mirror Mode (`mode = 0`, `Điện thoại`)**: Mirrors and controls your Galaxy phone's actual screen directly on macOS in a sleek vertical window (`468 × 740` when folded, or automatically morphing to `860 × 649` when you unfold the Galaxy Z Fold8!) — with zero pillarbox black bars, 60fps VideoToolbox hardware decoding, 48 kHz Mac audio, automatic physical phone screen dimming (`screen_brightness = 2`) to save battery on your desk, and 1-click live switching between **DeX** and **Phone** mode.
 - **Hardware-Decoded 1080p60 H.264 Video (`VideoToolbox`)**:
   Receives Samsung's low-latency RTP-over-TCP (`RFC 4571`) MPEG-TS stream on port `19000` (PID `0x1011`) and renders directly through Apple `AVSampleBufferDisplayLayer` / `CMVideoFormatDescription` with zero frame buffering delay.
 - **Native 48 kHz 16-bit Stereo Audio on Mac (`AudioToolbox`)**:

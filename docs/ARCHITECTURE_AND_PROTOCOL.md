@@ -244,3 +244,22 @@ Inside `Fold8DeXDaemon.java` (running persistently in RAM under `uid = 2000` / `
    - Single ASCII characters are sent directly over UIBC, while accented Vietnamese updates (e.g. `"tie"` -> `"tiê"` = `deleteCount: 1, append: "ê"`) are dispatched sequentially on a serial queue via `COMMIT_TEXT:<deleteCount>:<base64Utf8>`. `Fold8DeXDaemon` automatically saves and restores the user's previous clipboard around each `COMMIT_TEXT` operation.
 3. **Finder Drag-and-Drop File Transfer (`FILE` Protocol on TCP `:7240`)**:
    - Dropping any file(s) from macOS Finder onto `DeXInteractiveView` streams `"FILE" + nameLen(4B BE) + fileNameUtf8 + fileSize(8B BE) + rawFileBytes` over TCP `:7240` (over USB-C tunnel when wired, or Wi-Fi LAN when wireless) directly into `/sdcard/Download/<fileName>` and triggers `android.intent.action.MEDIA_SCANNER_SCAN_FILE`.
+
+---
+
+## 8. Dual-Engine Mode: Samsung DeX (`mode = 2`) & Phone Mirror (`mode = 0`, iPhone Mirroring Style)
+
+By reverse engineering `com.samsung.android.wfd.WFDMode` and `com.samsung.android.wfd.ConnectionMode` in `/system/framework/uibc_java.jar`, we discovered that the exact same `IDisplayManager` Transaction 33 (`connectWifiDisplayWithConfig`) supports two distinct hardware WFD modes over `connectionType = 2` (Wi-Fi LAN or USB-C Tunnel):
+
+1. **Samsung DeX Mode (`mode = 2`, `DeXMode.java`)**:
+   - Allocates a dedicated `1920 × 1080` virtual desktop display (`FLAG_WIRELESS_DEX = 0x04000000`) while `Display 0` (the physical phone screen) remains completely independent and off.
+2. **Phone Mirror Mode (`mode = 0`, `WFDMode.java` — iPhone Mirroring Style)**:
+   - Mirrors the phone's primary screen (`Display 0`) directly through the hardware `libremotedisplay_wfd.so` 60fps H.264 encoder + 48 kHz LPCM audio muxer + UIBC input channel, allowing you to use mobile-only apps or apps that block external secondary displays inside DeX.
+   - **Zero-Pillarbox Edge-to-Edge Window Cropping & Exact UIBC Coordinate Mapping**:
+     - When `mode = 0` is active, `libremotedisplay_wfd.so` encodes `Display 0` (`mPrimaryDisplayWidth × mPrimaryDisplayHeight`, e.g., `1248 × 1972` on the folded Fold8 cover screen or `2448 × 1848` on the unfolded inner screen) centered inside a `1920 × 1080` H.264 frame with pillarbox bars of width `pillarBox = (1920 - (w * 1080 / h)) / 2`.
+     - In `WFDMode.java` (lines 385–392), Samsung's UIBC touch handler maps incoming `(0..1919, 0..1079)` WFD coordinates back onto `Display 0` by subtracting `pillarBox` and dividing by `realWidth = (w * 1080) / h`.
+     - `DeXInteractiveView` queries `GET_PHONE_DISPLAY_SIZE` from `Fold8DeXDaemon`, locks the macOS window's aspect ratio to `w : h` (`468 × 740` when folded portrait, `860 × 649` when unfolded), expands `AVSampleBufferDisplayLayer` horizontally to `layerW = layerH * (1920 / 1080)` with `masksToBounds = true` to crop 100% of the black pillarbox bars, and computes UIBC touch/scroll/pinch coordinates relative to `displayLayer.frame` for 1-to-1 pixel accuracy.
+   - **Dynamic Fold / Unfold & Rotation Morphing**:
+     - When you physically unfold, fold, or rotate the Galaxy Z Fold8 during a live Phone Mirror session, `Samport.app` detects the logical display change (`1248×1972` ↔ `2448×1848`) and morphs the macOS Phone Mirror window aspect ratio automatically.
+   - **Physical Phone Screen Auto-Dim (`screen_brightness = 2`)**:
+     - During Phone Mirror mode, `Fold8DeXDaemon` wakes `Display 0` so SurfaceFlinger composites at 60fps, saves your original brightness setting, and dims the physical OLED backlight to minimum (`2`) to save battery and prevent glare on your desk — restoring your exact original brightness on disconnect.

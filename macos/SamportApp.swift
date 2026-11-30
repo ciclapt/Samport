@@ -571,6 +571,10 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
     var onCommandShortcut: ((String) -> Void)?
     var onFilesDropped: (([URL]) -> Void)?
 
+    var isPhoneMirrorMode = false
+    var phoneDisplayWidth: CGFloat = 1248.0
+    var phoneDisplayHeight: CGFloat = 1972.0
+
     private var lastDragTime: TimeInterval = 0
     private var isScrollDragging = false
     private var scrollCurrentX: Double = 960.0
@@ -595,6 +599,7 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        layer?.masksToBounds = true
         layer?.backgroundColor = NSColor.black.cgColor
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = NSColor.black.cgColor
@@ -610,27 +615,64 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        displayLayer.frame = bounds
+        let bw = max(1.0, bounds.width)
+        let bh = max(1.0, bounds.height)
+        let wfdAspect: CGFloat = 1920.0 / 1080.0
+        let phoneAspect = max(0.2, phoneDisplayWidth / max(1.0, phoneDisplayHeight))
+        if isPhoneMirrorMode && phoneAspect < wfdAspect {
+            let viewAspect = bw / bh
+            let phoneRect: NSRect
+            if viewAspect > phoneAspect {
+                let pw = bh * phoneAspect
+                phoneRect = NSRect(x: (bw - pw) / 2.0, y: 0, width: pw, height: bh)
+            } else {
+                let ph = bw / phoneAspect
+                phoneRect = NSRect(x: 0, y: (bh - ph) / 2.0, width: bw, height: ph)
+            }
+            let layerH = phoneRect.height
+            let layerW = layerH * wfdAspect
+            let layerX = phoneRect.midX - (layerW / 2.0)
+            let layerY = phoneRect.minY
+            displayLayer.frame = NSRect(x: layerX, y: layerY, width: layerW, height: layerH)
+        } else {
+            displayLayer.frame = bounds
+        }
         CATransaction.commit()
     }
 
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    private var activeXBounds: (min: Double, max: Double) {
+        let wfdAspect: CGFloat = 1920.0 / 1080.0
+        let phoneAspect = max(0.2, phoneDisplayWidth / max(1.0, phoneDisplayHeight))
+        if isPhoneMirrorMode && phoneAspect < wfdAspect {
+            let realW = Double(1080.0 * phoneAspect)
+            let pillar = (1920.0 - realW) / 2.0
+            return (pillar + 20.0, 1920.0 - pillar - 20.0)
+        }
+        return (40.0, 1880.0)
+    }
+
     private func dexCoordinates(for event: NSEvent) -> (x: Int, y: Int) {
         let pt = convert(event.locationInWindow, from: nil)
         let bw = max(1.0, bounds.width)
         let bh = max(1.0, bounds.height)
         let targetAspect: CGFloat = 1920.0 / 1080.0
-        let currentAspect = bw / bh
+        let phoneAspect = max(0.2, phoneDisplayWidth / max(1.0, phoneDisplayHeight))
 
         var videoRect = bounds
-        if currentAspect > targetAspect {
-            let vw = bh * targetAspect
-            videoRect = NSRect(x: (bw - vw) / 2.0, y: 0, width: vw, height: bh)
+        if isPhoneMirrorMode && phoneAspect < targetAspect {
+            videoRect = displayLayer.frame
         } else {
-            let vh = bw / targetAspect
-            videoRect = NSRect(x: 0, y: (bh - vh) / 2.0, width: bw, height: vh)
+            let currentAspect = bw / bh
+            if currentAspect > targetAspect {
+                let vw = bh * targetAspect
+                videoRect = NSRect(x: (bw - vw) / 2.0, y: 0, width: vw, height: bh)
+            } else {
+                let vh = bw / targetAspect
+                videoRect = NSRect(x: 0, y: (bh - vh) / 2.0, width: bw, height: vh)
+            }
         }
 
         let normX = (pt.x - videoRect.minX) / max(1.0, videoRect.width)
@@ -654,11 +696,14 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
         pinchEndWorkItem = nil
         guard isPinching else { return }
         isPinching = false
+        let xb = activeXBounds
+        let minX = Int(round(xb.min))
+        let maxX = Int(round(xb.max))
         let cx = Int(round(pinchCenterX))
         let cy = Int(round(pinchCenterY))
         let half = Int(round(pinchSpan))
-        uibc?.sendTouch(action: 1, pointerId: 1, x: min(1900, cx + half), y: min(1060, cy + half))
-        uibc?.sendTouch(action: 1, pointerId: 0, x: max(20, cx - half), y: max(20, cy - half))
+        uibc?.sendTouch(action: 1, pointerId: 1, x: min(maxX, cx + half), y: min(1060, cy + half))
+        uibc?.sendTouch(action: 1, pointerId: 0, x: max(minX, cx - half), y: max(20, cy - half))
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -687,8 +732,8 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
         finishScrollDragIfNeeded()
         finishPinchIfNeeded()
         resetMarkedComposition()
-        if event.modifierFlags.contains(.command) {
-            onSpecialKeyEvent?(4) // Cmd + Right-Click -> Android BACK
+        if isPhoneMirrorMode || event.modifierFlags.contains(.command) {
+            onSpecialKeyEvent?(4) // Phone Mirror Right-Click or Cmd + Right-Click -> Android BACK
             return
         }
         let c = dexCoordinates(for: event)
@@ -712,25 +757,30 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
             return
         }
 
+        let xb = activeXBounds
+        let minX = Int(round(xb.min))
+        let maxX = Int(round(xb.max))
+        let maxSpan = max(80.0, (xb.max - xb.min) * 0.42)
+
         if !isPinching {
             let c = dexCoordinates(for: event)
-            pinchCenterX = Double(max(220, min(1700, c.x)))
+            pinchCenterX = max(xb.min + 60.0, min(xb.max - 60.0, Double(c.x)))
             pinchCenterY = Double(max(180, min(900, c.y)))
-            pinchSpan = 140.0
+            pinchSpan = min(130.0, maxSpan * 0.6)
             isPinching = true
             let cx = Int(round(pinchCenterX))
             let cy = Int(round(pinchCenterY))
             let half = Int(round(pinchSpan))
-            uibc?.sendTouch(action: 0, pointerId: 0, x: max(20, cx - half), y: max(20, cy - half))
-            uibc?.sendTouch(action: 0, pointerId: 1, x: min(1900, cx + half), y: min(1060, cy + half))
+            uibc?.sendTouch(action: 0, pointerId: 0, x: max(minX, cx - half), y: max(20, cy - half))
+            uibc?.sendTouch(action: 0, pointerId: 1, x: min(maxX, cx + half), y: min(1060, cy + half))
         }
 
-        pinchSpan = max(35.0, min(420.0, pinchSpan * (1.0 + Double(event.magnification) * 1.35)))
+        pinchSpan = max(30.0, min(maxSpan, pinchSpan * (1.0 + Double(event.magnification) * 1.35)))
         let cx = Int(round(pinchCenterX))
         let cy = Int(round(pinchCenterY))
         let half = Int(round(pinchSpan))
-        uibc?.sendTouch(action: 2, pointerId: 0, x: max(20, cx - half), y: max(20, cy - half))
-        uibc?.sendTouch(action: 2, pointerId: 1, x: min(1900, cx + half), y: min(1060, cy + half))
+        uibc?.sendTouch(action: 2, pointerId: 0, x: max(minX, cx - half), y: max(20, cy - half))
+        uibc?.sendTouch(action: 2, pointerId: 1, x: min(maxX, cx + half), y: min(1060, cy + half))
 
         pinchEndWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -762,9 +812,11 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
         let hypotLen = hypot(dx, dy)
         guard hypotLen >= 0.25 else { return }
 
+        let xb = activeXBounds
+
         if !isScrollDragging {
             let anchor = dexCoordinates(for: event)
-            let startX = Double(max(80, min(1840, anchor.x)))
+            let startX = max(xb.min + 30.0, min(xb.max - 30.0, Double(anchor.x)))
             let startY = Double(max(80, min(1000, anchor.y)))
             isScrollDragging = true
 
@@ -774,12 +826,12 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
             // 2. Send a 12px touch-slop primer ACTION_MOVE so Android enters scroll drag state immediately
             let ux = dx / hypotLen
             let uy = dy / hypotLen
-            let primerX = max(40.0, min(1880.0, startX + ux * 12.0))
+            let primerX = max(xb.min, min(xb.max, startX + ux * 12.0))
             let primerY = max(40.0, min(1040.0, startY + uy * 12.0))
             uibc?.sendTouch(action: 2, x: Int(round(primerX)), y: Int(round(primerY)))
 
             // 3. Apply the initial scroll delta immediately
-            scrollCurrentX = max(40.0, min(1880.0, primerX + dx))
+            scrollCurrentX = max(xb.min, min(xb.max, primerX + dx))
             scrollCurrentY = max(40.0, min(1040.0, primerY + dy))
             uibc?.sendTouch(action: 2, x: Int(round(scrollCurrentX)), y: Int(round(scrollCurrentY)))
             lastScrollSendTime = ProcessInfo.processInfo.systemUptime
@@ -788,22 +840,22 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
             var nextY = scrollCurrentY + dy
 
             // Seamlessly wrap around if a long continuous scroll approaches the display edge
-            if nextX < 65.0 || nextX > 1855.0 || nextY < 65.0 || nextY > 1015.0 {
+            if nextX < (xb.min + 20.0) || nextX > (xb.max - 20.0) || nextY < 65.0 || nextY > 1015.0 {
                 uibc?.sendTouch(action: 1, x: Int(round(scrollCurrentX)), y: Int(round(scrollCurrentY)))
                 let anchor = dexCoordinates(for: event)
-                let resetX = Double(max(120, min(1800, anchor.x)))
+                let resetX = max(xb.min + 45.0, min(xb.max - 45.0, Double(anchor.x)))
                 let resetY = Double(max(120, min(960, anchor.y)))
                 uibc?.sendTouch(action: 0, x: Int(round(resetX)), y: Int(round(resetY)))
                 let ux = dx / hypotLen
                 let uy = dy / hypotLen
-                let primerX = max(40.0, min(1880.0, resetX + ux * 12.0))
+                let primerX = max(xb.min, min(xb.max, resetX + ux * 12.0))
                 let primerY = max(40.0, min(1040.0, resetY + uy * 12.0))
                 uibc?.sendTouch(action: 2, x: Int(round(primerX)), y: Int(round(primerY)))
                 nextX = primerX + dx
                 nextY = primerY + dy
             }
 
-            scrollCurrentX = max(40.0, min(1880.0, nextX))
+            scrollCurrentX = max(xb.min, min(xb.max, nextX))
             scrollCurrentY = max(40.0, min(1040.0, nextY))
 
             let now = ProcessInfo.processInfo.systemUptime
@@ -1105,6 +1157,7 @@ final class WFDSinkSession {
     let phoneIP: String
     let notifyPhoneIP: String
     let fps: Int
+    let wfdMode: Int
     let alreadyTriggeredOnPhone: Bool
     var suppressDisconnectCleanup = false
     let uibc = UIBCClient()
@@ -1113,6 +1166,7 @@ final class WFDSinkSession {
     let onStatusUpdate: (String) -> Void
     let onSessionEnded: () -> Void
     let runADBCommand: ([String]) -> String
+    let sendDaemonCommand: (String) -> String?
     let sendPhoneUDP: (String, String) -> Void
 
     private var rtspFD: Int32 = -1
@@ -1135,9 +1189,11 @@ final class WFDSinkSession {
         phoneIP: String,
         notifyPhoneIP: String = "",
         fps: Int,
+        wfdMode: Int = 2,
         alreadyTriggeredOnPhone: Bool = false,
         displayLayer: AVSampleBufferDisplayLayer,
         runADBCommand: @escaping ([String]) -> String,
+        sendDaemonCommand: @escaping (String) -> String?,
         sendPhoneUDP: @escaping (String, String) -> Void,
         onLog: @escaping (String) -> Void,
         onStatusUpdate: @escaping (String) -> Void,
@@ -1147,9 +1203,11 @@ final class WFDSinkSession {
         self.phoneIP = phoneIP
         self.notifyPhoneIP = notifyPhoneIP.isEmpty ? phoneIP : notifyPhoneIP
         self.fps = fps
+        self.wfdMode = wfdMode
         self.alreadyTriggeredOnPhone = alreadyTriggeredOnPhone
         self.demuxer = WFDTSStreamDemuxer(displayLayer: displayLayer)
         self.runADBCommand = runADBCommand
+        self.sendDaemonCommand = sendDaemonCommand
         self.sendPhoneUDP = sendPhoneUDP
         self.onLog = onLog
         self.onStatusUpdate = onStatusUpdate
@@ -1254,6 +1312,7 @@ final class WFDSinkSession {
                 if !notifyPhoneIP.isEmpty && notifyPhoneIP != "127.0.0.1" {
                     sendPhoneUDP(notifyPhoneIP, "MAC_DEX_DISCONNECTED")
                 }
+                _ = sendDaemonCommand("STOP_WFD_DEX")
                 if !alreadyTriggeredOnPhone {
                     _ = runADBCommand(["shell", "service call display 15; settings put secure show_ime_with_hard_keyboard 1"])
                 }
@@ -1293,16 +1352,25 @@ final class WFDSinkSession {
             onLog("[+] Nhận tín hiệu trực tiếp từ app Samport trên điện thoại (\(connectHost):7236)!")
             Thread.sleep(forTimeInterval: 0.35)
         } else {
-            onLog("[*] Đang kích hoạt engine Samsung DeX gốc (IDisplayManager Transaction 33, mode=2, ip=\(listenIP):7236)...")
-            _ = runADBCommand(["shell", "settings put global touch_keyboard 1; settings put global keyboard_dex 1; settings put secure show_ime_with_hard_keyboard 0"])
-            _ = runADBCommand(["shell", "service call display 15"])
-            Thread.sleep(forTimeInterval: 0.65)
-            _ = runADBCommand(["shell", "settings", "put", "global", "wifi_display_on", "1"])
-            Thread.sleep(forTimeInterval: 0.25)
+            onLog("[*] Đang kích hoạt engine WFD gốc (IDisplayManager Transaction 33, mode=\(wfdMode), ip=\(listenIP):7236)...")
+            if let daemonResp = sendDaemonCommand("START_WFD_DEX:\(listenIP):\(wfdMode)"),
+               daemonResp.hasPrefix("OK:STARTED:") {
+                Thread.sleep(forTimeInterval: 0.65)
+            } else {
+                _ = runADBCommand(["shell", "settings put global touch_keyboard 1; settings put global keyboard_dex 1; settings put secure show_ime_with_hard_keyboard 0"])
+                _ = runADBCommand(["shell", "service call display 15"])
+                Thread.sleep(forTimeInterval: 0.65)
+                if wfdMode == 0 {
+                    _ = runADBCommand(["shell", "input keyevent 224; wm dismiss-keyguard >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7"])
+                }
+                _ = runADBCommand(["shell", "settings", "put", "global", "wifi_display_on", "1"])
+                Thread.sleep(forTimeInterval: 0.25)
 
-            let binderCmd = "service call display 33 i32 1 s16 \"02:11:22:33:44:55\" s16 \"\(listenIP)\" s16 \"7236\" s16 \"MacBook DeX\" i32 2 i32 0 i32 2 i32 2 i32 1 s16 \"connection-type\" s16 \"2\" i32 1 s16 \"mode\" s16 \"2\" i32 0 i32 0 null"
-            _ = runADBCommand(["shell", binderCmd])
-            Thread.sleep(forTimeInterval: 0.75)
+                let sinkName = (wfdMode == 0) ? "MacBook Mirror" : "MacBook DeX"
+                let binderCmd = "service call display 33 i32 1 s16 \"02:11:22:33:44:55\" s16 \"\(listenIP)\" s16 \"7236\" s16 \"\(sinkName)\" i32 2 i32 0 i32 \(wfdMode) i32 2 i32 1 s16 \"connection-type\" s16 \"2\" i32 1 s16 \"mode\" s16 \"\(wfdMode)\" i32 0 i32 0 null"
+                _ = runADBCommand(["shell", binderCmd])
+                Thread.sleep(forTimeInterval: 0.75)
+            }
         }
 
         rtspFD = connectTCPSocket(host: connectHost, port: 7236, timeoutSec: 8)
@@ -1312,7 +1380,7 @@ final class WFDSinkSession {
         }
         onLog("[+] Đã kết nối WFD RTSP tới \(connectHost):7236 (\(useWifiLAN ? "Wi-Fi LAN trực tiếp" : "Có dây USB-C Tunnel")).")
         if !notifyPhoneIP.isEmpty && notifyPhoneIP != "127.0.0.1" {
-            sendPhoneUDP(notifyPhoneIP, "MAC_DEX_CONNECTED")
+            sendPhoneUDP(notifyPhoneIP, "MAC_DEX_CONNECTED:\(wfdMode)")
         }
 
         var rtspBuf = Data()
@@ -1467,8 +1535,10 @@ final class WFDSinkSession {
                 let now = ProcessInfo.processInfo.systemUptime
                 if !sentAutoUnlock && (now - streamStart) >= 1.1 {
                     sentAutoUnlock = true
-                    onLog("[*] Tự động gửi gói UIBC Touch (960, 540) để mở khóa màn hình chờ Wireless DeX...")
-                    sendUnlockTap()
+                    if wfdMode == 2 {
+                        onLog("[*] Tự động gửi gói UIBC Touch (960, 540) để mở khóa màn hình chờ Wireless DeX...")
+                        sendUnlockTap()
+                    }
                 }
 
                 if now - lastStatsTime >= 1.0 {
@@ -1490,11 +1560,16 @@ final class WFDSinkSession {
     }
 }
 
-// MARK: - Main Controller & Native DeX Window
+// MARK: - Main Controller & Native DeX / Phone Mirror Window
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var window: NSWindow!
     var statusLabel: NSTextField!
+    var modePillView: NSView!
+    var modeDeXBgView: NSView!
+    var modePhoneBgView: NSView!
+    var modeDeXLabel: NSTextField!
+    var modePhoneLabel: NSTextField!
     var toggleButton: NSButton!
     var toggleBgView: NSView!
     var toggleTitleField: NSTextField!
@@ -1502,6 +1577,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var dexWindow: NSWindow?
     var dexView: DeXInteractiveView?
     var wfdSession: WFDSinkSession?
+    var selectedWfdMode: Int = 2 // 2 = Samsung DeX, 0 = Phone Mirror (iPhone Mirroring style)
+    var phoneLogicalSize = NSSize(width: 1248, height: 1972)
     var activeSerial: String?
     var activeWifiIP: String?
     var phoneApkReachable = false
@@ -1786,15 +1863,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func handleIncomingPhoneUDP(_ msg: String) {
         let now = ProcessInfo.processInfo.systemUptime
         if msg.hasPrefix("FOLD8_WFD_USB_READY:") {
-            guard now - lastTriggerTimestamp > 1.0 else { return }
+            guard now - lastTriggerTimestamp > 0.8 else { return }
             lastTriggerTimestamp = now
             let parts = msg.components(separatedBy: ":")
             let ip = parts.count >= 2 ? parts[1] : ""
+            let incomingMode: Int? = (parts.count >= 4) ? ((parts[3] == "0") ? 0 : 2) : nil
             let usbSerial = detectPhysicalUSBCableSerial()
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 if !ip.isEmpty {
                     self.activeWifiIP = ip
+                }
+                if let m = incomingMode {
+                    self.selectedWfdMode = m
                 }
                 self.userInitiatedStop = false
                 if let serial = usbSerial {
@@ -1806,25 +1887,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.updateToggleUI()
             }
         } else if msg.hasPrefix("FOLD8_WFD_READY:") {
-            guard now - lastTriggerTimestamp > 1.2 else { return }
+            guard now - lastTriggerTimestamp > 0.9 else { return }
             lastTriggerTimestamp = now
             let parts = msg.components(separatedBy: ":")
             guard parts.count >= 2 else { return }
             let ip = parts[1]
+            let incomingMode: Int? = (parts.count >= 4) ? ((parts[3] == "0") ? 0 : 2) : nil
             let usbSerial = detectPhysicalUSBCableSerial()
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 self.activeWifiIP = ip
+                if let m = incomingMode {
+                    self.selectedWfdMode = m
+                }
+                let modeChanged = (self.wfdSession != nil && self.wfdSession?.wfdMode != self.selectedWfdMode)
                 self.userInitiatedStop = false
                 if let serial = usbSerial {
                     // USB-C cable is plugged in -> always prioritize wired USB-C transport
                     self.activeSerial = serial
-                    if self.wfdSession == nil || (self.wfdSession?.useWifiLAN ?? true) {
+                    if self.wfdSession == nil || (self.wfdSession?.useWifiLAN ?? true) || modeChanged {
                         self.openDeXDisplayWindow(useWifiLAN: false, phoneIP: "127.0.0.1", fps: 60, alreadyTriggeredOnPhone: false)
                     } else {
                         self.dexWindow?.makeKeyAndOrderFront(nil)
                     }
-                } else if self.wfdSession == nil {
+                } else if self.wfdSession == nil || modeChanged {
                     self.openDeXDisplayWindow(useWifiLAN: true, phoneIP: ip, fps: 60, alreadyTriggeredOnPhone: true)
                 } else {
                     self.dexWindow?.makeKeyAndOrderFront(nil)
@@ -1874,7 +1960,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.activeWifiIP = phoneIP
-            self.sendUDPToPhoneAPK(phoneIP: phoneIP, message: "MAC_REQUEST_START")
+            self.sendUDPToPhoneAPK(phoneIP: phoneIP, message: "MAC_REQUEST_START:\(self.selectedWfdMode)")
         }
     }
 
@@ -1944,6 +2030,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    private func phoneMirrorWindowSize(for logicalSize: NSSize) -> NSSize {
+        let w = max(100.0, logicalSize.width)
+        let h = max(100.0, logicalSize.height)
+        let aspect = w / h
+        if aspect < 0.85 {
+            // Portrait (Folded cover screen 1248x1972 or rotated inner screen)
+            let targetH: CGFloat = 740.0
+            return NSSize(width: round(targetH * aspect), height: targetH)
+        } else if aspect > 1.15 {
+            // Landscape (Unfolded inner screen 2448x1848 or rotated cover screen)
+            let targetW: CGFloat = 860.0
+            return NSSize(width: targetW, height: round(targetW / aspect))
+        } else {
+            let targetH: CGFloat = 720.0
+            return NSSize(width: round(targetH * aspect), height: targetH)
+        }
+    }
+
+    private func pollAndApplyPhoneDisplaySize() {
+        guard let active = wfdSession, active.isRunning, active.wfdMode == 0 else { return }
+        guard let resp = sendDaemonCommandSync("GET_PHONE_DISPLAY_SIZE"),
+              resp.hasPrefix("DISPLAY_SIZE:") else { return }
+        let dims = String(resp.dropFirst("DISPLAY_SIZE:".count)).components(separatedBy: "x")
+        guard dims.count == 2,
+              let pw = Double(dims[0]), let ph = Double(dims[1]),
+              pw >= 400, ph >= 400 else { return }
+        let newSize = NSSize(width: pw, height: ph)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            let changed = abs(self.phoneLogicalSize.width - newSize.width) > 2.0 ||
+                          abs(self.phoneLogicalSize.height - newSize.height) > 2.0
+            self.phoneLogicalSize = newSize
+            if let v = self.dexView, v.isPhoneMirrorMode {
+                if abs(v.phoneDisplayWidth - newSize.width) > 1.0 || abs(v.phoneDisplayHeight - newSize.height) > 1.0 {
+                    v.phoneDisplayWidth = newSize.width
+                    v.phoneDisplayHeight = newSize.height
+                    v.needsLayout = true
+                    v.layoutSubtreeIfNeeded()
+                }
+            }
+            if changed, let win = self.dexWindow, self.wfdSession?.wfdMode == 0 {
+                win.contentAspectRatio = newSize
+                let ideal = self.phoneMirrorWindowSize(for: newSize)
+                let curFrame = win.frame
+                win.setContentSize(ideal)
+                let newFrame = win.frame
+                let nx = curFrame.midX - (newFrame.width / 2.0)
+                let ny = curFrame.midY - (newFrame.height / 2.0)
+                win.setFrameOrigin(NSPoint(x: nx, y: ny))
+            }
+        }
+    }
+
     private func checkActiveSessionTransportSwitch() {
         guard !isSwitchingTransport, let curSession = wfdSession, curSession.isRunning else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -1959,6 +2098,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     self.openDeXDisplayWindow(useWifiLAN: false, phoneIP: "127.0.0.1", fps: 60, alreadyTriggeredOnPhone: false)
                     self.isSwitchingTransport = false
                 }
+                return
+            }
+            if active.wfdMode == 0 {
+                self.pollAndApplyPhoneDisplaySize()
             }
         }
     }
@@ -1977,7 +2120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func buildWindow() {
-        let rect = NSRect(x: 0, y: 0, width: 320, height: 320)
+        let rect = NSRect(x: 0, y: 0, width: 320, height: 356)
         window = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable],
@@ -1992,7 +2135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let content = window.contentView else { return }
 
         if let logo = appLogoImage() {
-            let iconView = NSImageView(frame: NSRect(x: (rect.width - 88) / 2, y: 196, width: 88, height: 88))
+            let iconView = NSImageView(frame: NSRect(x: (rect.width - 88) / 2, y: 234, width: 88, height: 88))
             iconView.image = logo
             iconView.imageScaling = .scaleProportionallyUpOrDown
             content.addSubview(iconView)
@@ -2002,17 +2145,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         titleLabel.font = NSFont.boldSystemFont(ofSize: 24)
         titleLabel.textColor = .white
         titleLabel.alignment = .center
-        titleLabel.frame = NSRect(x: 20, y: 152, width: rect.width - 40, height: 30)
+        titleLabel.frame = NSRect(x: 20, y: 192, width: rect.width - 40, height: 30)
         content.addSubview(titleLabel)
 
         statusLabel = NSTextField(labelWithString: tr("Đang tắt", "Disconnected"))
         statusLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         statusLabel.textColor = NSColor(calibratedWhite: 0.65, alpha: 1.0)
         statusLabel.alignment = .center
-        statusLabel.frame = NSRect(x: 20, y: 122, width: rect.width - 40, height: 20)
+        statusLabel.frame = NSRect(x: 20, y: 164, width: rect.width - 40, height: 20)
         content.addSubview(statusLabel)
 
-        let btnFrame = NSRect(x: (rect.width - 200) / 2, y: 44, width: 200, height: 50)
+        // Compact 2-Way Mode Selector Pill: DeX | Điện thoại (Phone)
+        let pillFrame = NSRect(x: (rect.width - 200) / 2, y: 108, width: 200, height: 38)
+        modePillView = NSView(frame: pillFrame)
+        modePillView.wantsLayer = true
+        modePillView.layer?.cornerRadius = 19
+        modePillView.layer?.backgroundColor = NSColor(calibratedRed: 17.0/255.0, green: 24.0/255.0, blue: 60.0/255.0, alpha: 1.0).cgColor
+        content.addSubview(modePillView)
+
+        let dexTabFrame = NSRect(x: 3, y: 3, width: 96, height: 32)
+        modeDeXBgView = NSView(frame: dexTabFrame)
+        modeDeXBgView.wantsLayer = true
+        modeDeXBgView.layer?.cornerRadius = 16
+        modeDeXBgView.layer?.backgroundColor = NSColor(calibratedRed: 37.0/255.0, green: 99.0/255.0, blue: 235.0/255.0, alpha: 1.0).cgColor
+        modePillView.addSubview(modeDeXBgView)
+
+        modeDeXLabel = NSTextField(labelWithString: "DeX")
+        modeDeXLabel.font = NSFont.boldSystemFont(ofSize: 13)
+        modeDeXLabel.textColor = .white
+        modeDeXLabel.alignment = .center
+        modeDeXLabel.frame = NSRect(x: 0, y: 7, width: dexTabFrame.width, height: 18)
+        modeDeXBgView.addSubview(modeDeXLabel)
+
+        let btnDeXMode = NSButton(frame: dexTabFrame)
+        btnDeXMode.title = ""
+        btnDeXMode.isTransparent = true
+        btnDeXMode.isBordered = false
+        btnDeXMode.target = self
+        btnDeXMode.action = #selector(selectDeXModeClicked)
+        modePillView.addSubview(btnDeXMode)
+
+        let phoneTabFrame = NSRect(x: 101, y: 3, width: 96, height: 32)
+        modePhoneBgView = NSView(frame: phoneTabFrame)
+        modePhoneBgView.wantsLayer = true
+        modePhoneBgView.layer?.cornerRadius = 16
+        modePhoneBgView.layer?.backgroundColor = NSColor.clear.cgColor
+        modePillView.addSubview(modePhoneBgView)
+
+        modePhoneLabel = NSTextField(labelWithString: tr("Điện thoại", "Phone"))
+        modePhoneLabel.font = NSFont.boldSystemFont(ofSize: 13)
+        modePhoneLabel.textColor = NSColor(calibratedWhite: 0.65, alpha: 1.0)
+        modePhoneLabel.alignment = .center
+        modePhoneLabel.frame = NSRect(x: 0, y: 7, width: phoneTabFrame.width, height: 18)
+        modePhoneBgView.addSubview(modePhoneLabel)
+
+        let btnPhoneMode = NSButton(frame: phoneTabFrame)
+        btnPhoneMode.title = ""
+        btnPhoneMode.isTransparent = true
+        btnPhoneMode.isBordered = false
+        btnPhoneMode.target = self
+        btnPhoneMode.action = #selector(selectPhoneModeClicked)
+        modePillView.addSubview(btnPhoneMode)
+
+        let btnFrame = NSRect(x: (rect.width - 200) / 2, y: 36, width: 200, height: 50)
         toggleBgView = NSView(frame: btnFrame)
         toggleBgView.wantsLayer = true
         toggleBgView.layer?.cornerRadius = 25
@@ -2038,20 +2233,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
     }
 
+    @objc func selectDeXModeClicked() {
+        switchWfdMode(2)
+    }
+
+    @objc func selectPhoneModeClicked() {
+        switchWfdMode(0)
+    }
+
+    private func switchWfdMode(_ newMode: Int) {
+        guard selectedWfdMode != newMode else { return }
+        selectedWfdMode = newMode
+        updateToggleUI()
+        if wfdSession != nil {
+            statusLabel.stringValue = tr("Đang chuyển chế độ...", "Switching mode...")
+            startDeXSession()
+        }
+    }
+
     func updateToggleUI() {
         DispatchQueue.main.async {
+            let activeBlue = NSColor(calibratedRed: 37.0/255.0, green: 99.0/255.0, blue: 235.0/255.0, alpha: 1.0).cgColor
+            let mutedText = NSColor(calibratedWhite: 0.65, alpha: 1.0)
+            if self.selectedWfdMode == 2 {
+                self.modeDeXBgView?.layer?.backgroundColor = activeBlue
+                self.modeDeXLabel?.textColor = .white
+                self.modePhoneBgView?.layer?.backgroundColor = NSColor.clear.cgColor
+                self.modePhoneLabel?.textColor = mutedText
+            } else {
+                self.modePhoneBgView?.layer?.backgroundColor = activeBlue
+                self.modePhoneLabel?.textColor = .white
+                self.modeDeXBgView?.layer?.backgroundColor = NSColor.clear.cgColor
+                self.modeDeXLabel?.textColor = mutedText
+            }
+
             if let s = self.wfdSession {
-                self.statusLabel.stringValue = s.useWifiLAN
-                    ? self.tr("Đang phát DeX (Không dây)", "DeX Active (Wireless)")
-                    : self.tr("Đang phát DeX (Có dây USB-C)", "DeX Active (USB-C Wired)")
+                if s.wfdMode == 0 {
+                    self.statusLabel.stringValue = s.useWifiLAN
+                        ? self.tr("Đang chiếu Fold8 (Không dây)", "Phone Mirror (Wireless)")
+                        : self.tr("Đang chiếu Fold8 (Có dây USB-C)", "Phone Mirror (USB-C Wired)")
+                } else {
+                    self.statusLabel.stringValue = s.useWifiLAN
+                        ? self.tr("Đang phát DeX (Không dây)", "DeX Active (Wireless)")
+                        : self.tr("Đang phát DeX (Có dây USB-C)", "DeX Active (USB-C Wired)")
+                }
                 self.statusLabel.textColor = .systemGreen
                 self.toggleTitleField.stringValue = self.tr("Tắt", "Turn Off")
                 self.toggleBgView.layer?.backgroundColor = NSColor(calibratedRed: 218.0/255.0, green: 54.0/255.0, blue: 51.0/255.0, alpha: 1.0).cgColor
             } else {
                 self.statusLabel.stringValue = self.tr("Đang tắt", "Disconnected")
-                self.statusLabel.textColor = NSColor(calibratedWhite: 0.65, alpha: 1.0)
+                self.statusLabel.textColor = mutedText
                 self.toggleTitleField.stringValue = self.tr("Bật", "Turn On")
-                self.toggleBgView.layer?.backgroundColor = NSColor(calibratedRed: 37.0/255.0, green: 99.0/255.0, blue: 235.0/255.0, alpha: 1.0).cgColor
+                self.toggleBgView.layer?.backgroundColor = activeBlue
             }
         }
     }
@@ -2145,7 +2378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         statusLabel.stringValue = tr("Đang kết nối...", "Connecting...")
-        sendUDPToPhoneAPK(phoneIP: phoneIP, message: "MAC_REQUEST_START")
+        sendUDPToPhoneAPK(phoneIP: phoneIP, message: "MAC_REQUEST_START:\(selectedWfdMode)")
     }
 
     private func stopDeXSession() {
@@ -2175,15 +2408,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func openDeXDisplayWindow(useWifiLAN: Bool, phoneIP: String, fps: Int, alreadyTriggeredOnPhone: Bool = false) {
+        let prevMode = wfdSession?.wfdMode
         if let prevSession = wfdSession {
             wfdSession = nil
             prevSession.suppressDisconnectCleanup = true
             prevSession.stop()
         }
-        let previousFrame = dexWindow?.frame
+        let sameModeAsPrev = (prevMode != nil && prevMode == selectedWfdMode)
+        let previousFrame = sameModeAsPrev ? dexWindow?.frame : nil
         closeDeXWindowSafely()
 
-        let winRect = previousFrame ?? NSRect(x: 0, y: 0, width: 1360, height: 765)
+        let isPhoneMode = (selectedWfdMode == 0)
+        let defaultSize = isPhoneMode
+            ? phoneMirrorWindowSize(for: phoneLogicalSize)
+            : NSSize(width: 1360, height: 765)
+        let winRect = previousFrame ?? NSRect(x: 0, y: 0, width: defaultSize.width, height: defaultSize.height)
         let dWin = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: winRect.width, height: winRect.height),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -2191,8 +2430,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             defer: false
         )
         dWin.isReleasedWhenClosed = false
-        dWin.title = "Samport"
-        dWin.minSize = NSSize(width: 800, height: 450)
+        dWin.title = isPhoneMode ? tr("Samport — Điện thoại", "Samport — Phone Mirror") : "Samport — Samsung DeX"
+        dWin.minSize = isPhoneMode ? NSSize(width: 280, height: 360) : NSSize(width: 800, height: 450)
+        if isPhoneMode {
+            dWin.contentAspectRatio = phoneLogicalSize
+        }
         dWin.backgroundColor = .black
         dWin.collectionBehavior = [.fullScreenPrimary, .managed]
         dWin.delegate = self
@@ -2205,6 +2447,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let content = dWin.contentView else { return }
 
         let vView = DeXInteractiveView(frame: NSRect(x: 0, y: 0, width: content.bounds.width, height: content.bounds.height))
+        vView.isPhoneMirrorMode = isPhoneMode
+        vView.phoneDisplayWidth = phoneLogicalSize.width
+        vView.phoneDisplayHeight = phoneLogicalSize.height
         vView.autoresizingMask = [.width, .height]
         vView.onSpecialKeyEvent = { [weak self] keyCode in
             self?.sendDeXKeyEvent(keyCode)
@@ -2235,10 +2480,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             phoneIP: phoneIP,
             notifyPhoneIP: activeWifiIP ?? phoneIP,
             fps: fps,
+            wfdMode: selectedWfdMode,
             alreadyTriggeredOnPhone: alreadyTriggeredOnPhone,
             displayLayer: vView.displayLayer,
             runADBCommand: { [weak self] args in
                 self?.runADB(args) ?? ""
+            },
+            sendDaemonCommand: { [weak self] cmd in
+                self?.sendDaemonCommandSync(cmd)
             },
             sendPhoneUDP: { [weak self] ip, msg in
                 self?.sendUDPToPhoneAPK(phoneIP: ip, message: msg)
@@ -2257,14 +2506,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if wasWiredUSB && !wasUserStop && !self.isSwitchingTransport {
                     DispatchQueue.global(qos: .userInitiated).async {
                         if self.detectPhysicalUSBCableSerial() == nil {
-                            // USB-C cable was unplugged mid-session -> automatically hand over to Wireless DeX
+                            // USB-C cable was unplugged mid-session -> automatically hand over to Wireless
                             let wifiIP = self.activeWifiIP ?? (self.probePhoneAPKOverUDP()?.ip ?? "")
                             DispatchQueue.main.async {
                                 if !wifiIP.isEmpty {
                                     self.activeWifiIP = wifiIP
                                 }
                                 self.statusLabel.stringValue = self.tr("Đang chuyển sang Không dây...", "Switching to Wireless...")
-                                self.sendUDPToPhoneAPK(phoneIP: wifiIP, message: "MAC_REQUEST_START")
+                                self.sendUDPToPhoneAPK(phoneIP: wifiIP, message: "MAC_REQUEST_START:\(self.selectedWfdMode)")
                             }
                             return
                         }
@@ -2281,6 +2530,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.wfdSession = session
         session.start()
         updateToggleUI()
+
+        if isPhoneMode {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.85) { [weak self] in
+                self?.pollAndApplyPhoneDisplaySize()
+            }
+        }
     }
 
     private func daemonTargetHosts() -> [String] {

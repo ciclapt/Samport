@@ -20,6 +20,8 @@ import android.widget.TextView;
 public final class MainActivity extends Activity implements DeXController.StatusCallback {
 
     private TextView tvStatus;
+    private TextView tabDeX;
+    private TextView tabPhone;
     private Button btnToggleDeX;
 
     private final BroadcastReceiver stateReceiver = new BroadcastReceiver() {
@@ -100,8 +102,35 @@ public final class MainActivity extends Activity implements DeXController.Status
         tvStatus.setTextColor(Color.parseColor("#8B949E"));
         tvStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         tvStatus.setGravity(Gravity.CENTER);
-        tvStatus.setPadding(0, dp(8), 0, dp(36));
+        tvStatus.setPadding(0, dp(8), 0, dp(20));
         root.addView(tvStatus);
+
+        LinearLayout modePill = new LinearLayout(this);
+        modePill.setOrientation(LinearLayout.HORIZONTAL);
+        modePill.setGravity(Gravity.CENTER);
+        modePill.setPadding(dp(4), dp(4), dp(4), dp(4));
+        modePill.setBackground(roundedBg(Color.parseColor("#11183C"), 20));
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(dp(240), dp(42));
+        pillLp.bottomMargin = dp(20);
+
+        tabDeX = new TextView(this);
+        tabDeX.setText("DeX");
+        tabDeX.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        tabDeX.setTypeface(Typeface.DEFAULT_BOLD);
+        tabDeX.setGravity(Gravity.CENTER);
+        tabDeX.setOnClickListener(v -> onModeSelected(2));
+
+        tabPhone = new TextView(this);
+        tabPhone.setText(DeXController.tr("Điện thoại", "Phone"));
+        tabPhone.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        tabPhone.setTypeface(Typeface.DEFAULT_BOLD);
+        tabPhone.setGravity(Gravity.CENTER);
+        tabPhone.setOnClickListener(v -> onModeSelected(0));
+
+        LinearLayout.LayoutParams tabLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.0f);
+        modePill.addView(tabDeX, tabLp);
+        modePill.addView(tabPhone, tabLp);
+        root.addView(modePill, pillLp);
 
         btnToggleDeX = new Button(this);
         btnToggleDeX.setAllCaps(false);
@@ -120,6 +149,17 @@ public final class MainActivity extends Activity implements DeXController.Status
         setContentView(root);
     }
 
+    private void onModeSelected(int mode) {
+        int current = DeXController.getSelectedWfdMode(this);
+        if (current == mode) return;
+        DeXController.setSelectedWfdMode(this, mode);
+        refreshUiState();
+        if (DeXController.isDeXMarkedActive(this)) {
+            tvStatus.setText(DeXController.tr("Đang chuyển chế độ...", "Switching mode..."));
+            DeXController.startDeXAsync(this, this);
+        }
+    }
+
     private void onToggleClicked() {
         boolean active = DeXController.isDeXMarkedActive(this);
         btnToggleDeX.setEnabled(false);
@@ -134,10 +174,24 @@ public final class MainActivity extends Activity implements DeXController.Status
 
     private void refreshUiState() {
         final boolean active = DeXController.isDeXMarkedActive(this);
+        final int wfdMode = DeXController.getSelectedWfdMode(this);
         runOnUiThread(() -> {
             btnToggleDeX.setEnabled(true);
+            if (wfdMode == 2) {
+                tabDeX.setTextColor(Color.WHITE);
+                tabDeX.setBackground(roundedBg(Color.parseColor("#2563EB"), 16));
+                tabPhone.setTextColor(Color.parseColor("#8B949E"));
+                tabPhone.setBackground(null);
+            } else {
+                tabPhone.setTextColor(Color.WHITE);
+                tabPhone.setBackground(roundedBg(Color.parseColor("#2563EB"), 16));
+                tabDeX.setTextColor(Color.parseColor("#8B949E"));
+                tabDeX.setBackground(null);
+            }
             if (active) {
-                tvStatus.setText(DeXController.tr("Đang phát Samsung DeX", "Samsung DeX Active"));
+                tvStatus.setText(wfdMode == 0
+                        ? DeXController.tr("Đang chiếu màn hình Fold8", "Phone Mirror Active")
+                        : DeXController.tr("Đang phát Samsung DeX", "Samsung DeX Active"));
                 tvStatus.setTextColor(Color.parseColor("#3FB950"));
                 btnToggleDeX.setText(DeXController.tr("Tắt", "Turn Off"));
                 btnToggleDeX.setBackground(roundedBg(Color.parseColor("#DA3633"), 28));

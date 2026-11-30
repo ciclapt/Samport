@@ -34,6 +34,7 @@ public final class DeXController {
     private static final String KEY_MAC_IP = "mac_ip";
     private static final String KEY_REMOTE_WAKE = "remote_wake_enabled";
     private static final String KEY_DEX_ACTIVE = "dex_active";
+    private static final String KEY_WFD_MODE = "wfd_mode"; // 2 = Samsung DeX, 0 = Phone Mirror
 
     public interface StatusCallback {
         void onLog(String message);
@@ -108,6 +109,20 @@ public final class DeXController {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean(KEY_DEX_ACTIVE, active)
+                .apply();
+    }
+
+    public static int getSelectedWfdMode(Context context) {
+        int m = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getInt(KEY_WFD_MODE, 2);
+        return (m == 0) ? 0 : 2;
+    }
+
+    public static void setSelectedWfdMode(Context context, int mode) {
+        int normalized = (mode == 0) ? 0 : 2;
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(KEY_WFD_MODE, normalized)
                 .apply();
     }
 
@@ -265,18 +280,23 @@ public final class DeXController {
 
             // Fast path: UID 2000 local daemon is already alive in memory
             if (isLocalDaemonAlive()) {
+                int wfdMode = getSelectedWfdMode(context);
                 boolean useUsbCable = isMacUsbCableConnected(context);
                 String targetListenIP = useUsbCable ? "127.0.0.1" : phoneIP;
-                postLog(mainHandler, cb, "[+] Daemon nội bộ (UID 2000) đang hoạt động. Kích hoạt DeX (" + (useUsbCable ? "Có dây USB-C" : "Không dây Wi-Fi") + ")...");
-                String res = sendLocalDaemonCommand("START_WFD_DEX:" + targetListenIP, 3200);
-                postLog(mainHandler, cb, "[+] Kết quả kích hoạt DeX trên máy: " + res);
+                postLog(mainHandler, cb, "[+] Daemon nội bộ (UID 2000) đang hoạt động. Kích hoạt mode=" + wfdMode + " (" + (useUsbCable ? "Có dây USB-C" : "Không dây Wi-Fi") + ")...");
+                String res = sendLocalDaemonCommand("START_WFD_DEX:" + targetListenIP + ":" + wfdMode, 3200);
+                postLog(mainHandler, cb, "[+] Kết quả kích hoạt trên máy: " + res);
                 setDeXMarkedActive(context, true);
                 if (useUsbCable) {
-                    sendUdpToMac(context, "FOLD8_WFD_USB_READY:" + phoneIP + ":7236");
-                    postState(mainHandler, cb, true, "Đang phát Samsung DeX (Có dây USB-C)");
+                    sendUdpToMac(context, "FOLD8_WFD_USB_READY:" + phoneIP + ":7236:" + wfdMode);
+                    postState(mainHandler, cb, true, wfdMode == 0
+                            ? tr("Đang chiếu màn hình Fold8 (USB-C)", "Phone Mirror Active (USB-C)")
+                            : tr("Đang phát Samsung DeX (USB-C)", "Samsung DeX Active (USB-C)"));
                 } else {
-                    sendUdpToMac(context, "FOLD8_WFD_READY:" + phoneIP + ":7236");
-                    postState(mainHandler, cb, true, "Đang phát Samsung DeX (" + phoneIP + ":7236)");
+                    sendUdpToMac(context, "FOLD8_WFD_READY:" + phoneIP + ":7236:" + wfdMode);
+                    postState(mainHandler, cb, true, wfdMode == 0
+                            ? tr("Đang chiếu màn hình Fold8", "Phone Mirror Active")
+                            : tr("Đang phát Samsung DeX", "Samsung DeX Active"));
                 }
                 DeXBridgeService.notifyTileUpdate(context);
                 return;
