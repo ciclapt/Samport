@@ -562,16 +562,27 @@ final class WFDTSStreamDemuxer {
 
 // MARK: - Interactive DeX Desktop Video View (Mouse / Trackpad / Keyboard -> UIBC)
 
-final class DeXInteractiveView: NSView {
+final class DeXInteractiveView: NSView, NSTextInputClient {
     let displayLayer = AVSampleBufferDisplayLayer()
     weak var uibc: UIBCClient?
     var onSpecialKeyEvent: ((Int) -> Void)?
+    var onCommitTextSync: ((Int, String) -> Void)?
+    var onCommandShortcut: ((String) -> Void)?
+    var onFilesDropped: (([URL]) -> Void)?
+
     private var lastDragTime: TimeInterval = 0
     private var isScrollDragging = false
     private var scrollCurrentX: Double = 960.0
     private var scrollCurrentY: Double = 540.0
     private var lastScrollSendTime: TimeInterval = 0
     private var scrollEndWorkItem: DispatchWorkItem?
+
+    // NSTextInputClient state for macOS Vietnamese Telex/VNI, OpenKey/EVKey, and Unicode IME
+    private var markedTextStorage: String = ""
+    private var displayedMarkedText: String = ""
+    private var markedSelectedRange: NSRange = NSRange(location: NSNotFound, length: 0)
+    private var handledByInputContext = false
+    private let textDispatchQueue = DispatchQueue(label: "com.fold8.dex.textinput", qos: .userInteractive)
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -580,6 +591,7 @@ final class DeXInteractiveView: NSView {
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = NSColor.black.cgColor
         layer?.addSublayer(displayLayer)
+        registerForDraggedTypes([.fileURL])
     }
 
     required init?(coder: NSCoder) {
@@ -631,6 +643,7 @@ final class DeXInteractiveView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         finishScrollDragIfNeeded()
+        resetMarkedComposition()
         window?.makeFirstResponder(self)
         let c = dexCoordinates(for: event)
         uibc?.sendTouch(action: 0, x: c.x, y: c.y)
@@ -736,51 +749,265 @@ final class DeXInteractiveView: NSView {
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: work)
     }
 
+    // MARK: - Drag & Drop File Transfer (Finder -> DeX /sdcard/Download)
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            layer?.borderWidth = 3.0
+            layer?.borderColor = NSColor(calibratedRed: 37.0/255.0, green: 99.0/255.0, blue: 235.0/255.0, alpha: 0.95).cgColor
+            return .copy
+        }
+        return []
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        layer?.borderWidth = 0.0
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        layer?.borderWidth = 0.0
+        guard let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+              !urls.isEmpty else {
+            return false
+        }
+        onFilesDropped?(urls)
+        return true
+    }
+
+    // MARK: - Keyboard, macOS Command Shortcuts (Cmd+A/C/V/X/Z), and Vietnamese NSTextInputClient
+
+    private func resetMarkedComposition() {
+        inputContext?.discardMarkedText()
+        markedTextStorage = ""
+        displayedMarkedText = ""
+        markedSelectedRange = NSRange(location: NSNotFound, length: 0)
+    }
+
     override func keyDown(with event: NSEvent) {
-        handleKeyEvent(event, isDown: true)
-    }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
-    override func keyUp(with event: NSEvent) {
-        handleKeyEvent(event, isDown: false)
-    }
+        // Handle macOS Command (⌘) shortcuts -> Universal Clipboard & DeX Ctrl shortcuts
+        if flags.contains(.command) {
+            resetMarkedComposition()
+            let keyChar = event.charactersIgnoringModifiers?.lowercased() ?? ""
+            switch keyChar {
+            case "a":
+                onCommandShortcut?("SELECT_ALL")
+                return
+            case "c":
+                onCommandShortcut?("COPY")
+                return
+            case "x":
+                onCommandShortcut?("CUT")
+                return
+            case "v":
+                onCommandShortcut?("PASTE")
+                return
+            case "z":
+                onCommandShortcut?(flags.contains(.shift) ? "REDO" : "UNDO")
+                return
+            default:
+                break
+            }
+            // Fallback by hardware keyCode when using non-Latin layouts
+            switch event.keyCode {
+            case 0: onCommandShortcut?("SELECT_ALL"); return
+            case 8: onCommandShortcut?("COPY"); return
+            case 7: onCommandShortcut?("CUT"); return
+            case 9: onCommandShortcut?("PASTE"); return
+            case 6: onCommandShortcut?(flags.contains(.shift) ? "REDO" : "UNDO"); return
+            default: break
+            }
+        }
 
-    private func handleKeyEvent(_ event: NSEvent, isDown: Bool) {
-        let action: UInt8 = isDown ? 3 : 4
+        // Special navigation / control keys
         switch event.keyCode {
-        case 36, 76:
-            uibc?.sendKey(action: action, key1: 13)
+        case 36, 76: // Return / Enter
+            resetMarkedComposition()
+            enqueueKeyTap(13)
             return
-        case 51:
-            uibc?.sendKey(action: action, key1: 8)
+        case 48: // Tab
+            resetMarkedComposition()
+            enqueueKeyTap(9)
             return
-        case 48:
-            uibc?.sendKey(action: action, key1: 9)
+        case 53: // Escape
+            resetMarkedComposition()
+            enqueueKeyTap(27)
             return
-        case 53:
-            uibc?.sendKey(action: action, key1: 27)
+        case 123: // Left Arrow
+            resetMarkedComposition()
+            onSpecialKeyEvent?(21)
             return
-        case 123:
-            if isDown { onSpecialKeyEvent?(21) }
+        case 124: // Right Arrow
+            resetMarkedComposition()
+            onSpecialKeyEvent?(22)
             return
-        case 124:
-            if isDown { onSpecialKeyEvent?(22) }
+        case 125: // Down Arrow
+            resetMarkedComposition()
+            onSpecialKeyEvent?(20)
             return
-        case 125:
-            if isDown { onSpecialKeyEvent?(20) }
+        case 126: // Up Arrow
+            resetMarkedComposition()
+            onSpecialKeyEvent?(19)
             return
-        case 126:
-            if isDown { onSpecialKeyEvent?(19) }
-            return
+        case 51: // Backspace / Delete
+            if markedTextStorage.isEmpty {
+                enqueueKeyTap(8)
+                return
+            }
         default:
             break
         }
 
-        if let chars = event.characters, let scalar = chars.unicodeScalars.first {
-            let v = scalar.value
-            if v >= 32 && v <= 126 {
-                uibc?.sendKey(action: action, key1: UInt16(v))
+        handledByInputContext = false
+        if let ctx = inputContext {
+            ctx.handleEvent(event)
+        }
+        if !handledByInputContext {
+            interpretKeyEvents([event])
+        }
+        if !handledByInputContext {
+            if event.keyCode == 51 {
+                resetMarkedComposition()
+                enqueueKeyTap(8)
+                return
+            }
+            if let chars = event.characters, !chars.isEmpty {
+                syncMarkedDiffToDeX(targetText: chars, extraDelete: 0, isFinalCommit: true)
             }
         }
+    }
+
+    override func keyUp(with event: NSEvent) {
+        // Key taps and text commits are handled atomically in keyDown / NSTextInputClient
+    }
+
+    private func enqueueKeyTap(_ asciiCode: UInt16) {
+        textDispatchQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.uibc?.sendKey(action: 3, key1: asciiCode)
+            self.uibc?.sendKey(action: 4, key1: asciiCode)
+        }
+    }
+
+    private func syncMarkedDiffToDeX(targetText: String, extraDelete: Int, isFinalCommit: Bool) {
+        let oldChars = Array(displayedMarkedText)
+        let newChars = Array(targetText)
+
+        var common = 0
+        let minLen = min(oldChars.count, newChars.count)
+        while common < minLen && oldChars[common] == newChars[common] {
+            common += 1
+        }
+
+        let deleteCount = (oldChars.count - common) + max(0, extraDelete)
+        let appendStr = String(newChars[common..<newChars.count])
+        displayedMarkedText = isFinalCommit ? "" : targetText
+
+        guard deleteCount > 0 || !appendStr.isEmpty else { return }
+
+        // Fast path: pure single printable ASCII character with no backspace needed
+        if deleteCount == 0 && appendStr.count == 1,
+           let scalar = appendStr.unicodeScalars.first,
+           appendStr.unicodeScalars.count == 1,
+           scalar.value >= 32 && scalar.value <= 126 {
+            let code = UInt16(scalar.value)
+            enqueueKeyTap(code)
+            return
+        }
+
+        // Fast path: only backspaces needed (e.g. deleting inside marked text)
+        if appendStr.isEmpty && deleteCount > 0 {
+            textDispatchQueue.async { [weak self] in
+                guard let self = self else { return }
+                for _ in 0..<deleteCount {
+                    self.uibc?.sendKey(action: 3, key1: 8)
+                    self.uibc?.sendKey(action: 4, key1: 8)
+                }
+            }
+            return
+        }
+
+        // Unicode / Vietnamese accented composition or multi-character commit
+        textDispatchQueue.async { [weak self] in
+            self?.onCommitTextSync?(deleteCount, appendStr)
+        }
+    }
+
+    // MARK: - NSTextInputClient Protocol Implementation
+
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        handledByInputContext = true
+        let committed: String
+        if let attr = string as? NSAttributedString {
+            committed = attr.string
+        } else if let s = string as? String {
+            committed = s
+        } else {
+            committed = ""
+        }
+        let extraDel = (displayedMarkedText.isEmpty && replacementRange.location != NSNotFound && replacementRange.length > 0)
+            ? replacementRange.length : 0
+        markedTextStorage = ""
+        markedSelectedRange = NSRange(location: NSNotFound, length: 0)
+        syncMarkedDiffToDeX(targetText: committed, extraDelete: extraDel, isFinalCommit: true)
+    }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        handledByInputContext = true
+        let newMarked: String
+        if let attr = string as? NSAttributedString {
+            newMarked = attr.string
+        } else if let s = string as? String {
+            newMarked = s
+        } else {
+            newMarked = ""
+        }
+        let extraDel = (displayedMarkedText.isEmpty && replacementRange.location != NSNotFound && replacementRange.length > 0)
+            ? replacementRange.length : 0
+        markedTextStorage = newMarked
+        markedSelectedRange = selectedRange
+        syncMarkedDiffToDeX(targetText: newMarked, extraDelete: extraDel, isFinalCommit: false)
+    }
+
+    func unmarkText() {
+        markedTextStorage = ""
+        displayedMarkedText = ""
+        markedSelectedRange = NSRange(location: NSNotFound, length: 0)
+    }
+
+    func selectedRange() -> NSRange {
+        return markedSelectedRange
+    }
+
+    func markedRange() -> NSRange {
+        if markedTextStorage.isEmpty {
+            return NSRange(location: NSNotFound, length: 0)
+        }
+        return NSRange(location: 0, length: (markedTextStorage as NSString).length)
+    }
+
+    func hasMarkedText() -> Bool {
+        return !markedTextStorage.isEmpty
+    }
+
+    func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
+        return nil
+    }
+
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] {
+        return []
+    }
+
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        guard let win = window else { return .zero }
+        let localRect = NSRect(x: bounds.midX, y: bounds.midY, width: 1, height: 20)
+        return win.convertToScreen(convert(localRect, to: nil))
+    }
+
+    func characterIndex(for point: NSPoint) -> Int {
+        return 0
     }
 }
 
@@ -971,6 +1198,7 @@ final class WFDSinkSession {
             _ = runADBCommand(["forward", "--remove-all"])
             _ = runADBCommand(["reverse", "--remove-all"])
             _ = runADBCommand(["forward", "tcp:7236", "tcp:7236"])
+            _ = runADBCommand(["forward", "tcp:7240", "tcp:7240"])
             _ = runADBCommand(["reverse", "tcp:19000", "tcp:19000"])
         }
 
@@ -1197,6 +1425,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var lastTriggerTimestamp: TimeInterval = 0
     var isSwitchingTransport = false
     var userInitiatedStop = false
+    var lastSyncedPhoneClipboard: String = ""
 
     func resourceFilePath(_ filename: String) -> String {
         let bundlePath = Bundle.main.bundlePath
@@ -1881,6 +2110,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         vView.onSpecialKeyEvent = { [weak self] keyCode in
             self?.sendDeXKeyEvent(keyCode)
         }
+        vView.onCommitTextSync = { [weak self] delCount, text in
+            self?.commitTextSync(deleteCount: delCount, text: text)
+        }
+        vView.onCommandShortcut = { [weak self] action in
+            self?.handleCommandShortcut(action)
+        }
+        vView.onFilesDropped = { [weak self] urls in
+            self?.handleFilesDropped(urls)
+        }
 
         content.addSubview(vView)
 
@@ -1943,9 +2181,227 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updateToggleUI()
     }
 
+    private func daemonTargetHosts() -> [String] {
+        var hosts = [String]()
+        let isWired = (wfdSession?.useWifiLAN == false)
+        if isWired {
+            hosts.append("127.0.0.1")
+        }
+        if let ip = activeWifiIP, !ip.isEmpty, ip != "127.0.0.1" {
+            hosts.append(ip)
+        }
+        if !isWired {
+            hosts.append("127.0.0.1")
+        }
+        return hosts
+    }
+
+    private func sendDaemonCommandSync(_ cmd: String) -> String? {
+        for host in daemonTargetHosts() {
+            let fd = connectTCPSocket(host: host, port: 7240, timeoutSec: 2)
+            if fd >= 0 {
+                defer { close(fd) }
+                var tv = timeval(tv_sec: 2, tv_usec: 0)
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                let payload = Array(("CMD\n" + cmd + "\n").utf8)
+                if sendAll(fd: fd, bytes: payload) {
+                    var respData = Data()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while true {
+                        let n = recv(fd, &buf, buf.count, 0)
+                        if n > 0 {
+                            respData.append(buf, count: n)
+                            if respData.contains(0x0A) { break }
+                        } else {
+                            break
+                        }
+                    }
+                    if let s = String(data: respData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                        return s
+                    }
+                }
+            }
+        }
+
+        // UDP fallback via port 7239 / 7238
+        if let ip = activeWifiIP, !ip.isEmpty, ip != "127.0.0.1" {
+            for port: UInt16 in [7239, 7238] {
+                let fd = socket(AF_INET, SOCK_DGRAM, 0)
+                if fd >= 0 {
+                    defer { close(fd) }
+                    var tv = timeval(tv_sec: 0, tv_usec: 600_000)
+                    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                    var addr = sockaddr_in()
+                    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                    addr.sin_family = sa_family_t(AF_INET)
+                    addr.sin_port = port.bigEndian
+                    if inet_pton(AF_INET, ip, &addr.sin_addr) == 1 {
+                        let bytes = Array(cmd.utf8)
+                        bytes.withUnsafeBytes { raw in
+                            guard let base = raw.baseAddress else { return }
+                            withUnsafePointer(to: &addr) {
+                                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                                    _ = sendto(fd, base, bytes.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                                }
+                            }
+                        }
+                        var buf = [UInt8](repeating: 0, count: 8192)
+                        let n = recv(fd, &buf, buf.count, 0)
+                        if n > 0, let s = String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                            return s
+                        }
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func commitTextSync(deleteCount: Int, text: String) {
+        let b64 = text.data(using: .utf8)?.base64EncodedString() ?? ""
+        _ = sendDaemonCommandSync("COMMIT_TEXT:\(deleteCount):\(b64)")
+    }
+
+    private func handleCommandShortcut(_ action: String) {
+        switch action {
+        case "SELECT_ALL":
+            DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+                _ = self?.sendDaemonCommandSync("SELECT_ALL")
+            }
+        case "UNDO":
+            DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+                _ = self?.sendDaemonCommandSync("UNDO")
+            }
+        case "REDO":
+            DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+                _ = self?.sendDaemonCommandSync("REDO")
+            }
+        case "PASTE":
+            let str = NSPasteboard.general.string(forType: .string) ?? ""
+            guard !str.isEmpty else { return }
+            lastSyncedPhoneClipboard = str
+            let b64 = str.data(using: .utf8)?.base64EncodedString() ?? ""
+            DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+                _ = self?.sendDaemonCommandSync("PASTE_CLIP:\(b64)")
+            }
+        case "COPY", "CUT":
+            let cmd = (action == "CUT") ? "CUT_CLIP" : "COPY_CLIP"
+            DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+                guard let self = self, let resp = self.sendDaemonCommandSync(cmd),
+                      resp.hasPrefix("CLIP_DATA:") else { return }
+                let b64 = String(resp.dropFirst("CLIP_DATA:".count))
+                guard !b64.isEmpty, let data = Data(base64Encoded: b64),
+                      let text = String(data: data, encoding: .utf8), !text.isEmpty else { return }
+                DispatchQueue.main.async {
+                    self.lastSyncedPhoneClipboard = text
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(text, forType: .string)
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    private func handleFilesDropped(_ urls: [URL]) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            for fileURL in urls {
+                let fileName = fileURL.lastPathComponent
+                guard !fileName.isEmpty else { continue }
+                DispatchQueue.main.async {
+                    self.statusLabel.stringValue = "Đang gửi: \(fileName)..."
+                }
+                let ok = self.streamFileToPhoneDownload(fileURL: fileURL)
+                DispatchQueue.main.async {
+                    if ok {
+                        self.statusLabel.stringValue = "Đã lưu Download: \(fileName)"
+                    } else {
+                        self.statusLabel.stringValue = "Lỗi gửi file: \(fileName)"
+                    }
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                self?.updateToggleUI()
+            }
+        }
+    }
+
+    private func streamFileToPhoneDownload(fileURL: URL) -> Bool {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: fileURL.path, isDirectory: &isDir) else { return false }
+
+        // If a directory is dropped and USB-C is connected, adb push handles recursive directories automatically
+        if isDir.boolValue {
+            if let serial = detectPhysicalUSBCableSerial() {
+                activeSerial = serial
+                let dest = "/sdcard/Download/\(fileURL.lastPathComponent)"
+                let out = runADB(["push", fileURL.path, dest])
+                return !out.lowercased().contains("error:")
+            }
+            return false
+        }
+
+        guard let attr = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let fileSizeNum = attr[.size] as? NSNumber else { return false }
+        let fileSize = fileSizeNum.int64Value
+        let nameBytes = Array(fileURL.lastPathComponent.utf8)
+
+        for host in daemonTargetHosts() {
+            let fd = connectTCPSocket(host: host, port: 7240, timeoutSec: 3)
+            if fd >= 0 {
+                defer { close(fd) }
+                var hdr = [UInt8]()
+                hdr.append(contentsOf: Array("FILE".utf8))
+                var nameLenBE = UInt32(nameBytes.count).bigEndian
+                withUnsafeBytes(of: &nameLenBE) { hdr.append(contentsOf: $0) }
+                hdr.append(contentsOf: nameBytes)
+                var sizeBE = UInt64(bitPattern: fileSize).bigEndian
+                withUnsafeBytes(of: &sizeBE) { hdr.append(contentsOf: $0) }
+
+                guard sendAll(fd: fd, bytes: hdr) else { continue }
+                guard let fh = try? FileHandle(forReadingFrom: fileURL) else { continue }
+                defer { try? fh.close() }
+
+                var sentAll = true
+                while true {
+                    let chunk = fh.readData(ofLength: 65536)
+                    if chunk.isEmpty { break }
+                    if !sendAll(fd: fd, bytes: Array(chunk)) {
+                        sentAll = false
+                        break
+                    }
+                }
+                if !sentAll { continue }
+
+                var tv = timeval(tv_sec: 5, tv_usec: 0)
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                var respBuf = [UInt8](repeating: 0, count: 1024)
+                let n = recv(fd, &respBuf, respBuf.count, 0)
+                if n > 0, let s = String(bytes: respBuf[0..<n], encoding: .utf8), s.hasPrefix("OK:") {
+                    return true
+                }
+            }
+        }
+
+        // Fallback via USB ADB push if connected via cable
+        if let serial = detectPhysicalUSBCableSerial() {
+            activeSerial = serial
+            let dest = "/sdcard/Download/\(fileURL.lastPathComponent)"
+            let out = runADB(["push", fileURL.path, dest])
+            _ = runADB(["shell", "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d \"file://\(dest)\""])
+            return !out.lowercased().contains("error:")
+        }
+        return false
+    }
+
     private func sendDeXKeyEvent(_ keyCode: Int) {
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             guard let self = self else { return }
+            if let resp = self.sendDaemonCommandSync("KEYEVENT:\(keyCode)"), resp.hasPrefix("OK:") {
+                return
+            }
             let out = self.runADB(["shell", "cmd", "display", "get-displays", "-i"])
             let nums = out.components(separatedBy: CharacterSet.decimalDigits.inverted)
                 .compactMap { Int($0) }
@@ -1955,6 +2411,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 _ = self.runADB(["shell", "input", "-d", "\(dexId)", "keyevent", "\(keyCode)"])
             } else {
                 _ = self.runADB(["shell", "input", "keyevent", "\(keyCode)"])
+            }
+        }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        if let win = notification.object as? NSWindow, win == dexWindow, wfdSession != nil {
+            // Auto-sync phone clipboard to Mac when user switches from DeX window to any macOS app
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard let self = self, let resp = self.sendDaemonCommandSync("GET_CLIP"),
+                      resp.hasPrefix("CLIP_DATA:") else { return }
+                let b64 = String(resp.dropFirst("CLIP_DATA:".count))
+                guard !b64.isEmpty, let data = Data(base64Encoded: b64),
+                      let text = String(data: data, encoding: .utf8),
+                      !text.isEmpty, text != self.lastSyncedPhoneClipboard else { return }
+                DispatchQueue.main.async {
+                    self.lastSyncedPhoneClipboard = text
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(text, forType: .string)
+                }
             }
         }
     }

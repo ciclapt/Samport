@@ -1,24 +1,59 @@
 package com.fold8.dex;
 
+import android.content.ClipData;
+import android.os.IBinder;
+import android.os.SystemClock;
+import android.util.Base64;
+import android.view.InputEvent;
+import android.view.KeyEvent;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
+import java.io.DataInputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Lightweight UID 2000 (shell) local daemon listening on 127.0.0.1:7239.
- * Allows Fold8 DeX.apk to trigger Native Wireless DeX (mode=2) and disconnect (transaction 15)
- * instantaneously without keeping Wireless Debugging enabled.
+ * Lightweight UID 2000 (shell) local & LAN daemon:
+ * - UDP 0.0.0.0:7239: Instantaneous DeX trigger/stop, Universal Clipboard sync,
+ *   macOS Command shortcuts (Cmd+A/C/V/X/Z), and real-time Vietnamese Unicode text commit.
+ * - TCP 0.0.0.0:7240: Drag-and-Drop file transfer receiver (-> /sdcard/Download/) + TCP command channel.
  */
 public final class Fold8DeXDaemon {
     public static final int DAEMON_PORT = 7239;
+    public static final int TCP_PORT = 7240;
+    private static final int FLAG_EXTERNAL_DESKTOP_WINDOWING = 131072;
+    private static final int META_CTRL_MASK = 0x3000; // META_CTRL_ON (0x1000) | META_CTRL_LEFT_ON (0x2000)
+    private static final int META_CTRL_SHIFT_MASK = 0x3041; // Ctrl + Shift
+
+    private static volatile Object sInputManager;
+    private static volatile Method sInjectInputEventMethod;
+    private static volatile Method sKeyEventObtainMethod;
+    private static volatile Method sKeyEventSetDisplayIdMethod;
+    private static volatile Object sDisplayManagerGlobal;
+    private static volatile Method sGetDisplayIdsMethod;
+    private static volatile Method sGetDisplayInfoMethod;
+    private static volatile Field sDisplayInfoFlagsField;
+    private static volatile Object sClipboardService;
 
     public static void main(String[] args) {
-        System.out.println("[Fold8DeXDaemon] Starting on 127.0.0.1:" + DAEMON_PORT);
-        try (DatagramSocket socket = new DatagramSocket(DAEMON_PORT, InetAddress.getByName("127.0.0.1"))) {
-            byte[] buf = new byte[1024];
+        System.out.println("[Fold8DeXDaemon] Starting on UDP :" + DAEMON_PORT + " and TCP :" + TCP_PORT);
+        initReflectionHandles();
+        startTcpServerThread();
+
+        try (DatagramSocket socket = new DatagramSocket(DAEMON_PORT, InetAddress.getByName("0.0.0.0"))) {
+            byte[] buf = new byte[65507];
             while (true) {
                 try {
                     DatagramPacket pkt = new DatagramPacket(buf, buf.length);
@@ -38,7 +73,147 @@ public final class Fold8DeXDaemon {
         }
     }
 
-    private static String handleCommand(String cmd) {
+    private static void initReflectionHandles() {
+        try {
+            try {
+                Class<?> imgClass = Class.forName("android.hardware.input.InputManagerGlobal");
+                sInputManager = imgClass.getMethod("getInstance").invoke(null);
+            } catch (Throwable ignored) {
+                Class<?> imClass = Class.forName("android.hardware.input.InputManager");
+                sInputManager = imClass.getMethod("getInstance").invoke(null);
+            }
+            if (sInputManager != null) {
+                sInjectInputEventMethod = sInputManager.getClass().getMethod("injectInputEvent", InputEvent.class, int.class);
+            }
+        } catch (Throwable t) {
+            t.printStackTrace();
+        }
+
+        try {
+            sKeyEventObtainMethod = KeyEvent.class.getMethod(
+                    "obtain",
+                    long.class, long.class, int.class, int.class, int.class, int.class,
+                    int.class, int.class, int.class, int.class, int.class, String.class
+            );
+        } catch (Throwable ignored) {}
+
+        try {
+            sKeyEventSetDisplayIdMethod = InputEvent.class.getMethod("setDisplayId", int.class);
+        } catch (Throwable ignored) {}
+
+        try {
+            Class<?> dmgClass = Class.forName("android.hardware.display.DisplayManagerGlobal");
+            sDisplayManagerGlobal = dmgClass.getMethod("getInstance").invoke(null);
+            sGetDisplayIdsMethod = dmgClass.getMethod("getDisplayIds");
+            sGetDisplayInfoMethod = dmgClass.getMethod("getDisplayInfo", int.class);
+            Class<?> diClass = Class.forName("android.view.DisplayInfo");
+            sDisplayInfoFlagsField = diClass.getField("flags");
+        } catch (Throwable t) {
+            t.printStackTrace();
+        }
+
+        try {
+            Class<?> smClass = Class.forName("android.os.ServiceManager");
+            IBinder binder = (IBinder) smClass.getMethod("getService", String.class).invoke(null, "clipboard");
+            if (binder != null) {
+                Class<?> stubClass = Class.forName("android.content.IClipboard$Stub");
+                sClipboardService = stubClass.getMethod("asInterface", IBinder.class).invoke(null, binder);
+            }
+        } catch (Throwable t) {
+            t.printStackTrace();
+        }
+    }
+
+    private static void startTcpServerThread() {
+        Thread t = new Thread(() -> {
+            try (ServerSocket server = new ServerSocket(TCP_PORT, 16, InetAddress.getByName("0.0.0.0"))) {
+                while (true) {
+                    try {
+                        final Socket client = server.accept();
+                        new Thread(() -> handleTcpClient(client), "SamportTcpWorker").start();
+                    } catch (Throwable ignored) {}
+                }
+            } catch (Throwable e) {
+                e.printStackTrace();
+            }
+        }, "SamportTcpServer");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static void handleTcpClient(Socket client) {
+        try (Socket sock = client;
+             DataInputStream in = new DataInputStream(new BufferedInputStream(sock.getInputStream(), 65536));
+             OutputStream out = new BufferedOutputStream(sock.getOutputStream())) {
+            sock.setSoTimeout(30000);
+            byte[] magic = new byte[4];
+            in.readFully(magic);
+            String header = new String(magic, StandardCharsets.UTF_8);
+
+            if ("CMD\n".equals(header)) {
+                BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
+                String cmd = br.readLine();
+                String reply = (cmd != null) ? handleCommand(cmd.trim()) : "ERR:EMPTY";
+                out.write((reply + "\n").getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                return;
+            }
+
+            if ("FILE".equals(header)) {
+                int nameLen = in.readInt();
+                if (nameLen <= 0 || nameLen > 4096) {
+                    out.write("ERR:BAD_NAME_LEN\n".getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                    return;
+                }
+                byte[] nameBytes = new byte[nameLen];
+                in.readFully(nameBytes);
+                String rawName = new String(nameBytes, StandardCharsets.UTF_8).trim();
+                String safeName = new File(rawName).getName();
+                if (safeName.isEmpty()) {
+                    safeName = "Samport_File_" + System.currentTimeMillis();
+                }
+
+                long fileSize = in.readLong();
+                if (fileSize < 0) {
+                    out.write("ERR:BAD_FILE_SIZE\n".getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                    return;
+                }
+
+                File downloadDir = new File("/sdcard/Download");
+                if (!downloadDir.exists()) {
+                    downloadDir.mkdirs();
+                }
+                File destFile = new File(downloadDir, safeName);
+                try (FileOutputStream fos = new FileOutputStream(destFile)) {
+                    byte[] buf = new byte[65536];
+                    long remaining = fileSize;
+                    while (remaining > 0) {
+                        int toRead = (int) Math.min(buf.length, remaining);
+                        int r = in.read(buf, 0, toRead);
+                        if (r < 0) break;
+                        fos.write(buf, 0, r);
+                        remaining -= r;
+                    }
+                    fos.flush();
+                }
+
+                final String scanPath = destFile.getAbsolutePath();
+                new Thread(() -> {
+                    runShell("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d \"file://" + scanPath + "\" >/dev/null 2>&1");
+                }).start();
+
+                String ok = "OK:" + scanPath + "\n";
+                out.write(ok.getBytes(StandardCharsets.UTF_8));
+                out.flush();
+            }
+        } catch (Throwable t) {
+            t.printStackTrace();
+        }
+    }
+
+    private static synchronized String handleCommand(String cmd) {
         if ("PING".equals(cmd)) {
             return "PONG";
         }
@@ -71,7 +246,243 @@ public final class Fold8DeXDaemon {
             String out = runShell("dumpsys display | grep -E 'mActiveDisplay=|MODE_WIRELESS_DEX'");
             return "OK:STATUS:" + out;
         }
+        if (cmd.startsWith("SET_CLIP:")) {
+            String b64 = cmd.substring("SET_CLIP:".length()).trim();
+            String text = decodeBase64Utf8(b64);
+            boolean ok = setClipboardText(text);
+            return ok ? "OK:CLIP_SET" : "ERR:CLIP_SET";
+        }
+        if ("GET_CLIP".equals(cmd)) {
+            String text = getClipboardText();
+            return "CLIP_DATA:" + encodeBase64Utf8(text);
+        }
+        if (cmd.startsWith("PASTE_CLIP:")) {
+            String b64 = cmd.substring("PASTE_CLIP:".length()).trim();
+            String text = decodeBase64Utf8(b64);
+            setClipboardText(text);
+            int dexId = getDeXDisplayId();
+            sendKeyTapOnDisplay(dexId, 279, 0); // KEYCODE_PASTE = 279
+            return "OK:PASTED";
+        }
+        if ("COPY_CLIP".equals(cmd)) {
+            int dexId = getDeXDisplayId();
+            sendKeyTapOnDisplay(dexId, 278, 0); // KEYCODE_COPY = 278
+            try { Thread.sleep(55); } catch (InterruptedException ignored) {}
+            String text = getClipboardText();
+            return "CLIP_DATA:" + encodeBase64Utf8(text);
+        }
+        if ("CUT_CLIP".equals(cmd)) {
+            int dexId = getDeXDisplayId();
+            sendKeyTapOnDisplay(dexId, 277, 0); // KEYCODE_CUT = 277
+            try { Thread.sleep(55); } catch (InterruptedException ignored) {}
+            String text = getClipboardText();
+            return "CLIP_DATA:" + encodeBase64Utf8(text);
+        }
+        if ("SELECT_ALL".equals(cmd)) {
+            int dexId = getDeXDisplayId();
+            sendKeyTapOnDisplay(dexId, 29, META_CTRL_MASK); // Ctrl+A
+            return "OK:SELECT_ALL";
+        }
+        if ("UNDO".equals(cmd)) {
+            int dexId = getDeXDisplayId();
+            sendKeyTapOnDisplay(dexId, 54, META_CTRL_MASK); // Ctrl+Z
+            return "OK:UNDO";
+        }
+        if ("REDO".equals(cmd)) {
+            int dexId = getDeXDisplayId();
+            sendKeyTapOnDisplay(dexId, 54, META_CTRL_SHIFT_MASK); // Ctrl+Shift+Z
+            return "OK:REDO";
+        }
+        if (cmd.startsWith("KEYEVENT:")) {
+            try {
+                int kc = Integer.parseInt(cmd.substring("KEYEVENT:".length()).trim());
+                int dexId = getDeXDisplayId();
+                sendKeyTapOnDisplay(dexId, kc, 0);
+                return "OK:KEYEVENT:" + kc;
+            } catch (Throwable e) {
+                return "ERR:KEYEVENT";
+            }
+        }
+        if (cmd.startsWith("COMMIT_TEXT:")) {
+            String rest = cmd.substring("COMMIT_TEXT:".length());
+            int colon = rest.indexOf(':');
+            if (colon < 0) return "ERR:BAD_FORMAT";
+            int delCount = 0;
+            try {
+                delCount = Integer.parseInt(rest.substring(0, colon).trim());
+            } catch (Throwable ignored) {}
+            String b64 = rest.substring(colon + 1).trim();
+            String text = decodeBase64Utf8(b64);
+            int dexId = getDeXDisplayId();
+            for (int i = 0; i < delCount; i++) {
+                sendKeyTapOnDisplay(dexId, 67, 0); // KEYCODE_DEL = 67
+            }
+            if (!text.isEmpty()) {
+                final String prevClip = getClipboardText();
+                setClipboardText(text);
+                sendKeyTapOnDisplay(dexId, 279, 0); // KEYCODE_PASTE = 279
+                if (prevClip != null && !prevClip.isEmpty() && !prevClip.equals(text)) {
+                    new Thread(() -> {
+                        try { Thread.sleep(45); } catch (InterruptedException ignored) {}
+                        setClipboardText(prevClip);
+                    }).start();
+                }
+            }
+            return "OK:COMMITTED";
+        }
         return "ERR:UNKNOWN";
+    }
+
+    private static int getDeXDisplayId() {
+        try {
+            if (sDisplayManagerGlobal != null && sGetDisplayIdsMethod != null) {
+                int[] ids = (int[]) sGetDisplayIdsMethod.invoke(sDisplayManagerGlobal);
+                if (ids != null) {
+                    int maxId = 0;
+                    for (int id : ids) {
+                        if (id > maxId) maxId = id;
+                        if (id > 0 && sGetDisplayInfoMethod != null && sDisplayInfoFlagsField != null) {
+                            Object info = sGetDisplayInfoMethod.invoke(sDisplayManagerGlobal, id);
+                            if (info != null) {
+                                int flags = sDisplayInfoFlagsField.getInt(info);
+                                if ((flags & FLAG_EXTERNAL_DESKTOP_WINDOWING) != 0) {
+                                    return id;
+                                }
+                            }
+                        }
+                    }
+                    if (maxId > 0) return maxId;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return 0;
+    }
+
+    private static void sendKeyTapOnDisplay(int displayId, int keyCode, int metaState) {
+        long now = SystemClock.uptimeMillis();
+        injectKeyEventOnDisplay(displayId, now, now, KeyEvent.ACTION_DOWN, keyCode, metaState);
+        injectKeyEventOnDisplay(displayId, now, now + 1, KeyEvent.ACTION_UP, keyCode, metaState);
+    }
+
+    private static void injectKeyEventOnDisplay(int displayId, long downTime, long eventTime, int action, int keyCode, int metaState) {
+        try {
+            if (sInputManager == null || sInjectInputEventMethod == null) {
+                initReflectionHandles();
+            }
+            KeyEvent ev = null;
+            if (sKeyEventObtainMethod != null) {
+                ev = (KeyEvent) sKeyEventObtainMethod.invoke(
+                        null,
+                        downTime, eventTime, action, keyCode, 0, metaState,
+                        0, 0, 134217728, 257, displayId, null
+                );
+            }
+            if (ev == null) {
+                ev = new KeyEvent(downTime, eventTime, action, keyCode, 0, metaState, 0, 0, 134217728, 257);
+                if (sKeyEventSetDisplayIdMethod != null) {
+                    sKeyEventSetDisplayIdMethod.invoke(ev, displayId);
+                }
+            }
+            if (sInputManager != null && sInjectInputEventMethod != null) {
+                sInjectInputEventMethod.invoke(sInputManager, ev, 0);
+            }
+        } catch (Throwable t) {
+            t.printStackTrace();
+        }
+    }
+
+    private static boolean setClipboardText(String text) {
+        try {
+            if (sClipboardService == null) initReflectionHandles();
+            if (sClipboardService == null) return false;
+            ClipData clip = ClipData.newPlainText("Samport", text != null ? text : "");
+            for (Method m : sClipboardService.getClass().getMethods()) {
+                if ("setPrimaryClip".equals(m.getName())) {
+                    Class<?>[] pts = m.getParameterTypes();
+                    Object[] args = new Object[pts.length];
+                    boolean firstString = true;
+                    for (int i = 0; i < pts.length; i++) {
+                        Class<?> pt = pts[i];
+                        if (ClipData.class.isAssignableFrom(pt)) {
+                            args[i] = clip;
+                        } else if (pt == String.class) {
+                            if (firstString) {
+                                args[i] = "com.android.shell";
+                                firstString = false;
+                            } else {
+                                args[i] = null;
+                            }
+                        } else if (pt == int.class) {
+                            args[i] = 0;
+                        } else if (pt == boolean.class) {
+                            args[i] = true;
+                        } else {
+                            args[i] = null;
+                        }
+                    }
+                    m.invoke(sClipboardService, args);
+                    return true;
+                }
+            }
+        } catch (Throwable t) {
+            t.printStackTrace();
+        }
+        return false;
+    }
+
+    private static String getClipboardText() {
+        try {
+            if (sClipboardService == null) initReflectionHandles();
+            if (sClipboardService == null) return "";
+            for (Method m : sClipboardService.getClass().getMethods()) {
+                if ("getPrimaryClip".equals(m.getName())) {
+                    Class<?>[] pts = m.getParameterTypes();
+                    Object[] args = new Object[pts.length];
+                    boolean firstString = true;
+                    for (int i = 0; i < pts.length; i++) {
+                        Class<?> pt = pts[i];
+                        if (pt == String.class) {
+                            if (firstString) {
+                                args[i] = "com.android.shell";
+                                firstString = false;
+                            } else {
+                                args[i] = null;
+                            }
+                        } else if (pt == int.class) {
+                            args[i] = 0;
+                        } else if (pt == boolean.class) {
+                            args[i] = true;
+                        } else {
+                            args[i] = null;
+                        }
+                    }
+                    Object res = m.invoke(sClipboardService, args);
+                    if (res instanceof ClipData) {
+                        ClipData cd = (ClipData) res;
+                        if (cd.getItemCount() > 0 && cd.getItemAt(0).getText() != null) {
+                            return cd.getItemAt(0).getText().toString();
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            t.printStackTrace();
+        }
+        return "";
+    }
+
+    private static String encodeBase64Utf8(String s) {
+        if (s == null || s.isEmpty()) return "";
+        return Base64.encodeToString(s.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+    }
+
+    private static String decodeBase64Utf8(String b64) {
+        if (b64 == null || b64.isEmpty()) return "";
+        try {
+            return new String(Base64.decode(b64, Base64.DEFAULT), StandardCharsets.UTF_8);
+        } catch (Throwable e) {
+            return "";
+        }
     }
 
     private static String runShell(String command) {

@@ -33,6 +33,10 @@ Samsung discontinued the official **DeX for Mac** client years ago and completel
 - **Full Mouse, 2-Finger Trackpad Scroll &amp; Hardware Keyboard Input (`UIBC` + Virtual USB HID)**:
   - Implements Samsung's native **User Input Back Channel (`libsecuibc.so`)** over TCP for zero-lag cursor movement, left/right clicks, drag-and-drop, and smooth **2-finger trackpad scrolling** (with native Android `OverScroller` inertial fling).
   - Registers a virtual kernel `/dev/uhid` USB keyboard (**`"DeX keyboard"`**) via `HIDC` (`inputCategory = 1`) and routes `InputMethodManagerService` IME policy locally to the DeX display (`touch_keyboard = 1`, `show_ime_with_hard_keyboard = 0`), ensuring your **phone screen never wakes up or pops up the on-screen soft keyboard** when typing on your Mac.
+- **Universal Clipboard (`Cmd+C` / `Cmd+V` / `Cmd+X` / `Cmd+A` / `Cmd+Z`), Native Vietnamese IME &amp; Drag-and-Drop File Transfer**:
+  - **Universal Clipboard &amp; macOS Command Shortcuts**: Press `Cmd+C` or `Cmd+X` in DeX (or copy text in any DeX app and click back to macOS) to immediately paste on your Mac, and press `Cmd+V` in DeX to paste any UTF-8 text from your Mac clipboard directly into DeX (`Cmd+A` Select All and `Cmd+Z` / `Cmd+Shift+Z` Undo/Redo also work natively).
+  - **Native Vietnamese (Telex / VNI / OpenKey / EVKey) &amp; Unicode Input**: Implements macOS `NSTextInputClient` with real-time prefix-diff composition sync so you can type Vietnamese with full diacritics or macOS emojis directly from your Mac keyboard.
+  - **Drag &amp; Drop Files from Finder**: Drag any file(s) from macOS Finder and drop them onto the Samport DeX window to stream them directly into `/sdcard/Download/` on your Galaxy phone (auto-indexed by Android MediaScanner).
 - **Automatic Wireless (Wi-Fi LAN) ↔ Wired (USB-C Cable) Switching**:
   - Runs wirelessly over Wi-Fi LAN by default, and **automatically switches to a zero-latency wired USB-C tunnel (`127.0.0.1`)** the moment you plug a USB-C cable into your MacBook (and seamlessly hands back over to wireless when you unplug the cable).
 - **One-Button Minimalist UI on Both macOS &amp; Android (Survives Phone Reboots)**:

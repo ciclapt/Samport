@@ -166,6 +166,15 @@ public final class DeXBridgeService extends Service {
         if (msg.startsWith("MAC_REQUEST_STOP") || msg.startsWith("MAC_DEX_DISCONNECTED")) {
             DeXController.stopDeXAsync(getApplicationContext(), null);
             sendReply(sock, pkt, "ACK:STOPPED");
+            return;
+        }
+
+        if (msg.startsWith("SET_CLIP:") || msg.equals("GET_CLIP") || msg.startsWith("PASTE_CLIP:")
+                || msg.equals("COPY_CLIP") || msg.equals("CUT_CLIP") || msg.equals("SELECT_ALL")
+                || msg.equals("UNDO") || msg.equals("REDO") || msg.startsWith("COMMIT_TEXT:")
+                || msg.startsWith("KEYEVENT:")) {
+            String daemonResp = DeXController.sendLocalDaemonCommand(msg, 1500);
+            sendReply(sock, pkt, daemonResp != null ? daemonResp : "ERR:DAEMON_UNREACHABLE");
         }
     }
 
