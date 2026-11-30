@@ -1,0 +1,1728 @@
+import AudioToolbox
+import AVFoundation
+import Cocoa
+import CoreMedia
+import Foundation
+import VideoToolbox
+
+// MARK: - POSIX Socket Helpers
+
+private func createTCPListener(port: UInt16) -> Int32 {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { return -1 }
+    var yes: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = port.bigEndian
+    addr.sin_addr.s_addr = INADDR_ANY.bigEndian
+    let bindRes = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    if bindRes < 0 || listen(fd, 4) < 0 {
+        close(fd)
+        return -1
+    }
+    return fd
+}
+
+private func connectTCPSocket(host: String, port: UInt16, timeoutSec: Int = 8) -> Int32 {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { return -1 }
+    var tv = timeval(tv_sec: timeoutSec, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    var yes: Int32 = 1
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, socklen_t(MemoryLayout<Int32>.size))
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = port.bigEndian
+    inet_pton(AF_INET, host, &addr.sin_addr)
+
+    let res = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    if res < 0 {
+        close(fd)
+        return -1
+    }
+    return fd
+}
+
+private func sendAll(fd: Int32, bytes: [UInt8]) -> Bool {
+    guard fd >= 0, !bytes.isEmpty else { return false }
+    var sent = 0
+    return bytes.withUnsafeBytes { rawBuf in
+        guard let base = rawBuf.baseAddress else { return false }
+        while sent < bytes.count {
+            let n = send(fd, base.advanced(by: sent), bytes.count - sent, 0)
+            if n < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                return false
+            }
+            if n == 0 { return false }
+            sent += n
+        }
+        return true
+    }
+}
+
+/// Reads exactly `count` bytes from `fd`, tolerating `SO_RCVTIMEO` (`EAGAIN`/`EWOULDBLOCK`) and `EINTR`
+/// without dropping the stream when the DeX screen is static.
+private func recvExact(fd: Int32, count: Int, isRunning: () -> Bool) -> [UInt8]? {
+    var buf = [UInt8](repeating: 0, count: count)
+    var got = 0
+    while got < count {
+        if !isRunning() { return nil }
+        let n = buf.withUnsafeMutableBytes { rawBuf -> Int in
+            guard let base = rawBuf.baseAddress else { return -1 }
+            return recv(fd, base.advanced(by: got), count - got, 0)
+        }
+        if n > 0 {
+            got += n
+        } else if n == 0 {
+            // Peer closed connection
+            return nil
+        } else {
+            let err = errno
+            if err == EINTR || err == EAGAIN || err == EWOULDBLOCK {
+                continue
+            }
+            return nil
+        }
+    }
+    return buf
+}
+
+// MARK: - Low-Latency CoreAudio LPCM 48kHz 16-bit Big-Endian Stereo Player (PID 0x1100)
+
+final class LPCMAudioPlayer {
+    private var audioQueue: AudioQueueRef?
+    private let lock = NSLock()
+    private var freeBuffers = [AudioQueueBufferRef]()
+    private var isStarted = false
+    private let bufferCount = 32
+    private let bufferByteSize: UInt32 = 4096
+    var isMuted: Bool = false
+
+    init() {
+        setupQueue()
+    }
+
+    deinit {
+        stop()
+    }
+
+    private func setupQueue() {
+        var fmt = AudioStreamBasicDescription(
+            mSampleRate: 48000.0,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsBigEndian | kLinearPCMFormatFlagIsPacked,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        var q: AudioQueueRef?
+        let status = AudioQueueNewOutput(
+            &fmt,
+            { userData, queue, buffer in
+                guard let userData = userData else { return }
+                let player = Unmanaged<LPCMAudioPlayer>.fromOpaque(userData).takeUnretainedValue()
+                player.recycleBuffer(buffer)
+            },
+            selfPtr,
+            nil,
+            nil,
+            0,
+            &q
+        )
+        guard status == noErr, let validQueue = q else { return }
+        self.audioQueue = validQueue
+
+        lock.lock()
+        for _ in 0..<bufferCount {
+            var buf: AudioQueueBufferRef?
+            if AudioQueueAllocateBuffer(validQueue, bufferByteSize, &buf) == noErr, let b = buf {
+                freeBuffers.append(b)
+            }
+        }
+        lock.unlock()
+    }
+
+    private func recycleBuffer(_ buffer: AudioQueueBufferRef) {
+        lock.lock()
+        if freeBuffers.count < bufferCount {
+            freeBuffers.append(buffer)
+        }
+        lock.unlock()
+    }
+
+    func enqueueLPCM(_ pcmBytes: ArraySlice<UInt8>) {
+        guard !isMuted, !pcmBytes.isEmpty, let q = audioQueue else { return }
+
+        var offset = pcmBytes.startIndex
+        let end = pcmBytes.endIndex
+
+        while offset < end {
+            let chunkLen = min(Int(bufferByteSize), end - offset)
+            lock.lock()
+            let bufOpt = freeBuffers.isEmpty ? nil : freeBuffers.removeFirst()
+            lock.unlock()
+
+            guard let buf = bufOpt else {
+                // Drop excess audio packet rather than building latency if queue is full
+                break
+            }
+
+            pcmBytes[offset..<(offset + chunkLen)].withUnsafeBytes { raw in
+                if let src = raw.baseAddress {
+                    memcpy(buf.pointee.mAudioData, src, chunkLen)
+                }
+            }
+            buf.pointee.mAudioDataByteSize = UInt32(chunkLen)
+            let err = AudioQueueEnqueueBuffer(q, buf, 0, nil)
+            if err != noErr {
+                recycleBuffer(buf)
+                break
+            }
+            if !isStarted {
+                isStarted = true
+                AudioQueueStart(q, nil)
+            }
+            offset += chunkLen
+        }
+    }
+
+    func stop() {
+        guard let q = audioQueue else { return }
+        audioQueue = nil
+        isStarted = false
+        AudioQueueStop(q, true)
+        AudioQueueDispose(q, true)
+        lock.lock()
+        freeBuffers.removeAll()
+        lock.unlock()
+    }
+}
+
+// MARK: - WFD UIBC Client (Touch / Mouse / Scroll / Keyboard)
+
+final class UIBCClient {
+    private var fd: Int32 = -1
+    private let queue = DispatchQueue(label: "com.fold8.dex.uibc", qos: .userInteractive)
+
+    func connect(host: String, port: UInt16) -> Bool {
+        closeSocket()
+        let sock = connectTCPSocket(host: host, port: port, timeoutSec: 5)
+        guard sock >= 0 else { return false }
+        self.fd = sock
+        return true
+    }
+
+    func closeSocket() {
+        let old = fd
+        fd = -1
+        if old >= 0 {
+            close(old)
+        }
+    }
+
+    func sendTouch(action: UInt8, x: Int, y: Int) {
+        let cx = UInt16(max(0, min(1919, x)))
+        let cy = UInt16(max(0, min(1079, y)))
+        let pkt: [UInt8] = [
+            0x00, 0x00, 0x00, 14,
+            action, 0x00, 6,
+            1, 0,
+            UInt8((cx >> 8) & 0xFF), UInt8(cx & 0xFF),
+            UInt8((cy >> 8) & 0xFF), UInt8(cy & 0xFF),
+            0x00
+        ]
+        queue.async { [weak self] in
+            guard let self = self, self.fd >= 0 else { return }
+            _ = sendAll(fd: self.fd, bytes: pkt)
+        }
+    }
+
+    func sendKey(action: UInt8, key1: UInt16, key2: UInt16 = 0) {
+        let pkt: [UInt8] = [
+            0x00, 0x00, 0x00, 12,
+            action, 0x00, 5,
+            0x00,
+            UInt8((key1 >> 8) & 0xFF), UInt8(key1 & 0xFF),
+            UInt8((key2 >> 8) & 0xFF), UInt8(key2 & 0xFF)
+        ]
+        queue.async { [weak self] in
+            guard let self = self, self.fd >= 0 else { return }
+            _ = sendAll(fd: self.fd, bytes: pkt)
+        }
+    }
+
+    func sendScroll(vertical: Bool, direction: Int, amount: Int) {
+        let ieId: UInt8 = vertical ? 6 : 7
+        let mag = UInt16(max(1, min(0x1FFF, amount)))
+        let dirBit = UInt16((direction & 1) << 13)
+        let word = dirBit | mag
+        let pkt: [UInt8] = [
+            0x00, 0x00, 0x00, 10,
+            ieId, 0x00, 2,
+            UInt8((word >> 8) & 0xFF), UInt8(word & 0xFF),
+            0x00
+        ]
+        queue.async { [weak self] in
+            guard let self = self, self.fd >= 0 else { return }
+            _ = sendAll(fd: self.fd, bytes: pkt)
+        }
+    }
+}
+
+// MARK: - MPEG-TS Demuxer (Video PID 0x1011 H.264 + Audio PID 0x1100 LPCM)
+
+final class WFDTSStreamDemuxer {
+    private weak var displayLayer: AVSampleBufferDisplayLayer?
+    let audioPlayer = LPCMAudioPlayer()
+    private var videoPESBuffer = [UInt8]()
+    private var audioPESBuffer = [UInt8]()
+    private var sps: [UInt8]?
+    private var pps: [UInt8]?
+    private var formatDesc: CMVideoFormatDescription?
+    private(set) var decodedFrames: Int = 0
+    private(set) var decodedAudioPackets: Int = 0
+    private(set) var totalBytes: Int = 0
+
+    init(displayLayer: AVSampleBufferDisplayLayer) {
+        self.displayLayer = displayLayer
+    }
+
+    func stop() {
+        audioPlayer.stop()
+    }
+
+    func feedRTPPayload(_ tsBytes: ArraySlice<UInt8>) {
+        totalBytes += tsBytes.count
+        var idx = tsBytes.startIndex
+        while idx < tsBytes.endIndex && tsBytes[idx] != 0x47 {
+            idx += 1
+        }
+        while idx + 188 <= tsBytes.endIndex {
+            if tsBytes[idx] != 0x47 {
+                idx += 1
+                continue
+            }
+            let b1 = tsBytes[idx + 1]
+            let b2 = tsBytes[idx + 2]
+            let b3 = tsBytes[idx + 3]
+            let pusi = (b1 & 0x40) != 0
+            let pid = (Int(b1 & 0x1F) << 8) | Int(b2)
+            let afc = (Int(b3) >> 4) & 0x03
+
+            if (afc & 0x01) != 0 {
+                var payloadOffset = 4
+                if (afc & 0x02) != 0 {
+                    let adaptLen = Int(tsBytes[idx + 4])
+                    payloadOffset = 5 + adaptLen
+                }
+                if payloadOffset < 188 {
+                    let payload = tsBytes[(idx + payloadOffset)..<(idx + 188)]
+                    if pid == 0x1011 {
+                        if pusi {
+                            if !videoPESBuffer.isEmpty {
+                                processVideoPES(videoPESBuffer)
+                                videoPESBuffer.removeAll(keepingCapacity: true)
+                            }
+                            videoPESBuffer.append(contentsOf: payload)
+                        } else if !videoPESBuffer.isEmpty {
+                            videoPESBuffer.append(contentsOf: payload)
+                        }
+                    } else if pid == 0x1100 {
+                        if pusi {
+                            if !audioPESBuffer.isEmpty {
+                                processAudioPES(audioPESBuffer)
+                                audioPESBuffer.removeAll(keepingCapacity: true)
+                            }
+                            audioPESBuffer.append(contentsOf: payload)
+                        } else if !audioPESBuffer.isEmpty {
+                            audioPESBuffer.append(contentsOf: payload)
+                        }
+                    }
+                }
+            }
+            idx += 188
+        }
+    }
+
+    private func processAudioPES(_ pes: [UInt8]) {
+        guard pes.count > 14 else { return }
+        guard pes[0] == 0x00 && pes[1] == 0x00 && pes[2] == 0x01 else { return }
+        let pesHdrLen = Int(pes[8])
+        // After 9-byte fixed PES header + pesHdrLen comes the 4-byte WFD LPCM sub-header (0xA0 0x06 0x00 0x11)
+        let pcmStart = 9 + pesHdrLen + 4
+        guard pcmStart < pes.count else { return }
+        decodedAudioPackets += 1
+        audioPlayer.enqueueLPCM(pes[pcmStart..<pes.count])
+    }
+
+    private func processVideoPES(_ pes: [UInt8]) {
+        guard pes.count > 9 else { return }
+        var esOffset = 0
+        if pes[0] == 0x00 && pes[1] == 0x00 && pes[2] == 0x01 {
+            let hdrLen = Int(pes[8])
+            esOffset = 9 + hdrLen
+        }
+        guard esOffset < pes.count else { return }
+
+        var nalRanges = [(start: Int, end: Int)]()
+        var i = esOffset
+        let end = pes.count
+        var currentNALStart: Int?
+
+        while i + 3 <= end {
+            if pes[i] == 0x00 && pes[i + 1] == 0x00 {
+                if pes[i + 2] == 0x01 {
+                    if let s = currentNALStart, i > s {
+                        var nalEnd = i
+                        if nalEnd > s && pes[nalEnd - 1] == 0x00 {
+                            nalEnd -= 1
+                        }
+                        nalRanges.append((s, nalEnd))
+                    }
+                    currentNALStart = i + 3
+                    i += 3
+                    continue
+                } else if i + 4 <= end && pes[i + 2] == 0x00 && pes[i + 3] == 0x01 {
+                    if let s = currentNALStart, i > s {
+                        nalRanges.append((s, i))
+                    }
+                    currentNALStart = i + 4
+                    i += 4
+                    continue
+                }
+            }
+            i += 1
+        }
+        if let s = currentNALStart, s < end {
+            nalRanges.append((s, end))
+        }
+
+        var vclNALs = [[UInt8]]()
+        var formatUpdated = false
+
+        for r in nalRanges where r.end > r.start {
+            let nalType = pes[r.start] & 0x1F
+            if nalType == 7 {
+                let newSPS = Array(pes[r.start..<r.end])
+                if sps != newSPS {
+                    sps = newSPS
+                    formatUpdated = true
+                }
+            } else if nalType == 8 {
+                let newPPS = Array(pes[r.start..<r.end])
+                if pps != newPPS {
+                    pps = newPPS
+                    formatUpdated = true
+                }
+            } else if nalType == 5 || nalType == 1 {
+                vclNALs.append(Array(pes[r.start..<r.end]))
+            }
+        }
+
+        if (formatUpdated || formatDesc == nil), let spsBytes = sps, let ppsBytes = pps {
+            spsBytes.withUnsafeBufferPointer { spsBuf in
+                ppsBytes.withUnsafeBufferPointer { ppsBuf in
+                    guard let spsPtr = spsBuf.baseAddress, let ppsPtr = ppsBuf.baseAddress else { return }
+                    let pointers: [UnsafePointer<UInt8>] = [spsPtr, ppsPtr]
+                    let sizes: [Int] = [spsBytes.count, ppsBytes.count]
+                    var desc: CMFormatDescription?
+                    let status = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                        allocator: kCFAllocatorDefault,
+                        parameterSetCount: 2,
+                        parameterSetPointers: pointers,
+                        parameterSetSizes: sizes,
+                        nalUnitHeaderLength: 4,
+                        formatDescriptionOut: &desc
+                    )
+                    if status == noErr, let validDesc = desc {
+                        self.formatDesc = validDesc
+                    }
+                }
+            }
+        }
+
+        guard !vclNALs.isEmpty, let fmt = formatDesc else { return }
+
+        var avccData = [UInt8]()
+        for nal in vclNALs {
+            var lenBE = UInt32(nal.count).bigEndian
+            withUnsafeBytes(of: &lenBE) { avccData.append(contentsOf: $0) }
+            avccData.append(contentsOf: nal)
+        }
+
+        var blockBuf: CMBlockBuffer?
+        let createStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: avccData.count,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: avccData.count,
+            flags: 0,
+            blockBufferOut: &blockBuf
+        )
+        guard createStatus == kCMBlockBufferNoErr, let validBlock = blockBuf else { return }
+
+        let replaceStatus = avccData.withUnsafeBytes { rawBuf -> OSStatus in
+            guard let base = rawBuf.baseAddress else { return -1 }
+            return CMBlockBufferReplaceDataBytes(
+                with: base,
+                blockBuffer: validBlock,
+                offsetIntoDestination: 0,
+                dataLength: avccData.count
+            )
+        }
+        guard replaceStatus == kCMBlockBufferNoErr else { return }
+
+        var sampleBuf: CMSampleBuffer?
+        let sampleSizeArray = [avccData.count]
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 60),
+            presentationTimeStamp: CMTime(value: Int64(decodedFrames), timescale: 60),
+            decodeTimeStamp: .invalid
+        )
+        let sbStatus = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: validBlock,
+            formatDescription: fmt,
+            sampleCount: 1,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: sampleSizeArray,
+            sampleBufferOut: &sampleBuf
+        )
+        guard sbStatus == noErr, let validSample = sampleBuf else { return }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(validSample, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0,
+           let rawDict = CFArrayGetValueAtIndex(attachments, 0) {
+            let dict = Unmanaged<CFMutableDictionary>.fromOpaque(rawDict).takeUnretainedValue()
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            )
+        }
+
+        decodedFrames += 1
+        weak var weakLayer = self.displayLayer
+        DispatchQueue.main.async {
+            guard let layer = weakLayer else { return }
+            if layer.status == .failed {
+                layer.flush()
+            }
+            layer.enqueue(validSample)
+        }
+    }
+}
+
+// MARK: - Interactive DeX Desktop Video View (Mouse / Trackpad / Keyboard -> UIBC)
+
+final class DeXInteractiveView: NSView {
+    let displayLayer = AVSampleBufferDisplayLayer()
+    weak var uibc: UIBCClient?
+    var onSpecialKeyEvent: ((Int) -> Void)?
+    private var lastDragTime: TimeInterval = 0
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        displayLayer.videoGravity = .resizeAspect
+        displayLayer.backgroundColor = NSColor.black.cgColor
+        layer?.addSublayer(displayLayer)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        displayLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private func dexCoordinates(for event: NSEvent) -> (x: Int, y: Int) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let bw = max(1.0, bounds.width)
+        let bh = max(1.0, bounds.height)
+        let targetAspect: CGFloat = 1920.0 / 1080.0
+        let currentAspect = bw / bh
+
+        var videoRect = bounds
+        if currentAspect > targetAspect {
+            let vw = bh * targetAspect
+            videoRect = NSRect(x: (bw - vw) / 2.0, y: 0, width: vw, height: bh)
+        } else {
+            let vh = bw / targetAspect
+            videoRect = NSRect(x: 0, y: (bh - vh) / 2.0, width: bw, height: vh)
+        }
+
+        let normX = (pt.x - videoRect.minX) / max(1.0, videoRect.width)
+        let normY = 1.0 - ((pt.y - videoRect.minY) / max(1.0, videoRect.height))
+
+        let dx = max(0, min(1919, Int(normX * 1920.0)))
+        let dy = max(0, min(1079, Int(normY * 1080.0)))
+        return (dx, dy)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        let c = dexCoordinates(for: event)
+        uibc?.sendTouch(action: 0, x: c.x, y: c.y)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastDragTime < 0.008 { return }
+        lastDragTime = now
+        let c = dexCoordinates(for: event)
+        uibc?.sendTouch(action: 2, x: c.x, y: c.y)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let c = dexCoordinates(for: event)
+        uibc?.sendTouch(action: 1, x: c.x, y: c.y)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onSpecialKeyEvent?(4)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let dy = event.scrollingDeltaY
+        let dx = event.scrollingDeltaX
+        if abs(dy) >= abs(dx) && abs(dy) > 0.5 {
+            let dir = dy > 0 ? 1 : 0
+            let amt = max(1, min(12, Int(abs(dy) / 3.0) + 1))
+            uibc?.sendScroll(vertical: true, direction: dir, amount: amt)
+        } else if abs(dx) > 0.5 {
+            let dir = dx > 0 ? 1 : 0
+            let amt = max(1, min(12, Int(abs(dx) / 3.0) + 1))
+            uibc?.sendScroll(vertical: false, direction: dir, amount: amt)
+        }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        handleKeyEvent(event, isDown: true)
+    }
+
+    override func keyUp(with event: NSEvent) {
+        handleKeyEvent(event, isDown: false)
+    }
+
+    private func handleKeyEvent(_ event: NSEvent, isDown: Bool) {
+        let action: UInt8 = isDown ? 3 : 4
+        switch event.keyCode {
+        case 36, 76:
+            uibc?.sendKey(action: action, key1: 13)
+            return
+        case 51:
+            uibc?.sendKey(action: action, key1: 8)
+            return
+        case 48:
+            uibc?.sendKey(action: action, key1: 9)
+            return
+        case 53:
+            uibc?.sendKey(action: action, key1: 27)
+            return
+        case 123:
+            if isDown { onSpecialKeyEvent?(21) }
+            return
+        case 124:
+            if isDown { onSpecialKeyEvent?(22) }
+            return
+        case 125:
+            if isDown { onSpecialKeyEvent?(20) }
+            return
+        case 126:
+            if isDown { onSpecialKeyEvent?(19) }
+            return
+        default:
+            break
+        }
+
+        if let chars = event.characters, let scalar = chars.unicodeScalars.first {
+            let v = scalar.value
+            if v >= 32 && v <= 126 {
+                uibc?.sendKey(action: action, key1: UInt16(v))
+            }
+        }
+    }
+}
+
+// MARK: - Native WFD RTSP + RTP-over-TCP + UIBC Sink Session
+
+final class WFDSinkSession {
+    let useWifiLAN: Bool
+    let phoneIP: String
+    let fps: Int
+    let alreadyTriggeredOnPhone: Bool
+    let uibc = UIBCClient()
+    let demuxer: WFDTSStreamDemuxer
+    let onLog: (String) -> Void
+    let onStatusUpdate: (String) -> Void
+    let onSessionEnded: () -> Void
+    let runADBCommand: ([String]) -> String
+    let sendPhoneUDP: (String, String) -> Void
+
+    private var rtspFD: Int32 = -1
+    private var rtpServerFD: Int32 = -1
+    private var rtpConnFD: Int32 = -1
+    private var sessionID: String?
+    private var myCSeq: Int = 1
+    private let stateLock = NSLock()
+    private var _isRunning = false
+    private var workerThread: Thread?
+    private var keepAliveThread: Thread?
+
+    var isRunning: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _isRunning }
+        set { stateLock.lock(); _isRunning = newValue; stateLock.unlock() }
+    }
+
+    init(
+        useWifiLAN: Bool,
+        phoneIP: String,
+        fps: Int,
+        alreadyTriggeredOnPhone: Bool = false,
+        displayLayer: AVSampleBufferDisplayLayer,
+        runADBCommand: @escaping ([String]) -> String,
+        sendPhoneUDP: @escaping (String, String) -> Void,
+        onLog: @escaping (String) -> Void,
+        onStatusUpdate: @escaping (String) -> Void,
+        onSessionEnded: @escaping () -> Void
+    ) {
+        self.useWifiLAN = useWifiLAN
+        self.phoneIP = phoneIP
+        self.fps = fps
+        self.alreadyTriggeredOnPhone = alreadyTriggeredOnPhone
+        self.demuxer = WFDTSStreamDemuxer(displayLayer: displayLayer)
+        self.runADBCommand = runADBCommand
+        self.sendPhoneUDP = sendPhoneUDP
+        self.onLog = onLog
+        self.onStatusUpdate = onStatusUpdate
+        self.onSessionEnded = onSessionEnded
+    }
+
+    func start() {
+        guard !isRunning else { return }
+        isRunning = true
+        let thread = Thread { [weak self] in
+            autoreleasepool {
+                self?.runLoop()
+            }
+        }
+        thread.name = "Fold8WFDThread"
+        thread.qualityOfService = .userInteractive
+        workerThread = thread
+        thread.start()
+    }
+
+    func stop() {
+        isRunning = false
+        demuxer.stop()
+        uibc.closeSocket()
+        let cFD = rtpConnFD; rtpConnFD = -1
+        let sFD = rtpServerFD; rtpServerFD = -1
+        let rFD = rtspFD; rtspFD = -1
+        if cFD >= 0 { shutdown(cFD, SHUT_RDWR); close(cFD) }
+        if sFD >= 0 { shutdown(sFD, SHUT_RDWR); close(sFD) }
+        if rFD >= 0 { shutdown(rFD, SHUT_RDWR); close(rFD) }
+    }
+
+    func sendUnlockTap() {
+        uibc.sendTouch(action: 0, x: 960, y: 540)
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.045) { [weak self] in
+            self?.uibc.sendTouch(action: 1, x: 960, y: 540)
+        }
+    }
+
+    func requestIDRKeyframe() {
+        let fd = rtspFD
+        guard fd >= 0, let sid = sessionID else { return }
+        let body = "wfd_idr_request\r\n"
+        let msg = "SET_PARAMETER rtsp://\(phoneIP)/wfd1.0 RTSP/1.0\r\nCSeq: \(myCSeq)\r\nSession: \(sid)\r\nContent-Type: text/parameters\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
+        myCSeq += 1
+        _ = sendAll(fd: fd, bytes: Array(msg.utf8))
+    }
+
+    private func startRTSPKeepAliveLoop(initialBuffer: Data) {
+        var rtspBuf = initialBuffer
+        let kaThread = Thread { [weak self] in
+            var tmp = [UInt8](repeating: 0, count: 2048)
+            let delimiter = Data([0x0D, 0x0A, 0x0D, 0x0A])
+            while let self = self, self.isRunning, self.rtspFD >= 0 {
+                autoreleasepool {
+                    let n = recv(self.rtspFD, &tmp, tmp.count, 0)
+                    if n > 0 {
+                        rtspBuf.append(tmp, count: n)
+                        while let range = rtspBuf.range(of: delimiter) {
+                            let hdrData = rtspBuf.subdata(in: 0..<range.lowerBound)
+                            rtspBuf.removeSubrange(0..<range.upperBound)
+                            let hdrStr = String(data: hdrData, encoding: .utf8) ?? ""
+                            var cseq = 1
+                            var contentLen = 0
+                            for line in hdrStr.components(separatedBy: "\r\n") {
+                                let low = line.lowercased()
+                                if low.hasPrefix("cseq:") {
+                                    cseq = Int(line.dropFirst(5).trimmingCharacters(in: .whitespaces)) ?? 1
+                                } else if low.hasPrefix("content-length:") {
+                                    contentLen = Int(line.dropFirst(15).trimmingCharacters(in: .whitespaces)) ?? 0
+                                }
+                            }
+                            if contentLen > 0 && rtspBuf.count >= contentLen {
+                                rtspBuf.removeSubrange(0..<contentLen)
+                            }
+                            if hdrStr.hasPrefix("GET_PARAMETER") || hdrStr.hasPrefix("SET_PARAMETER") || hdrStr.hasPrefix("OPTIONS") {
+                                let ok = "RTSP/1.0 200 OK\r\nCSeq: \(cseq)\r\n\r\n"
+                                _ = sendAll(fd: self.rtspFD, bytes: Array(ok.utf8))
+                            }
+                        }
+                    } else if n == 0 {
+                        self.isRunning = false
+                    } else {
+                        let err = errno
+                        if err != EINTR && err != EAGAIN && err != EWOULDBLOCK {
+                            self.isRunning = false
+                        }
+                    }
+                }
+            }
+        }
+        kaThread.name = "Fold8RTSPKeepAliveThread"
+        kaThread.qualityOfService = .userInitiated
+        self.keepAliveThread = kaThread
+        kaThread.start()
+    }
+
+    private func runLoop() {
+        defer {
+            stop()
+            if useWifiLAN && !phoneIP.isEmpty && phoneIP != "127.0.0.1" {
+                sendPhoneUDP(phoneIP, "MAC_DEX_DISCONNECTED")
+            }
+            if !alreadyTriggeredOnPhone {
+                _ = runADBCommand(["shell", "service call display 15"])
+            }
+            if !useWifiLAN {
+                _ = runADBCommand(["forward", "--remove-all"])
+                _ = runADBCommand(["reverse", "--remove-all"])
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.onSessionEnded()
+            }
+        }
+
+        let listenIP = useWifiLAN ? phoneIP : "127.0.0.1"
+        let connectHost = useWifiLAN ? phoneIP : "127.0.0.1"
+
+        rtpServerFD = createTCPListener(port: 19000)
+        guard rtpServerFD >= 0 else {
+            onLog("[Lỗi] Không thể mở cổng TCP 19000 trên Mac để nhận luồng RTP.")
+            return
+        }
+
+        if alreadyTriggeredOnPhone {
+            onLog("[+] Nhận tín hiệu trực tiếp từ app Fold8 DeX trên điện thoại (\(connectHost):7236) — kết nối ngay không cần ADB!")
+            Thread.sleep(forTimeInterval: 0.35)
+        } else {
+            if useWifiLAN {
+                _ = runADBCommand(["forward", "--remove-all"])
+                _ = runADBCommand(["reverse", "--remove-all"])
+            } else {
+                _ = runADBCommand(["forward", "tcp:7236", "tcp:7236"])
+                _ = runADBCommand(["reverse", "tcp:19000", "tcp:19000"])
+            }
+
+            onLog("[*] Đang kích hoạt engine Samsung Wireless DeX gốc (IDisplayManager Transaction 33, mode=2, ip=\(listenIP):7236)...")
+            _ = runADBCommand(["shell", "service call display 15"])
+            Thread.sleep(forTimeInterval: 0.35)
+            _ = runADBCommand(["shell", "settings", "put", "global", "wifi_display_on", "1"])
+            Thread.sleep(forTimeInterval: 0.25)
+
+            let binderCmd = "service call display 33 i32 1 s16 \"02:11:22:33:44:55\" s16 \"\(listenIP)\" s16 \"7236\" s16 \"MacBook DeX\" i32 2 i32 0 i32 2 i32 2 i32 1 s16 \"connection-type\" s16 \"2\" i32 1 s16 \"mode\" s16 \"2\" i32 0 i32 0 null"
+            _ = runADBCommand(["shell", binderCmd])
+            Thread.sleep(forTimeInterval: 0.75)
+        }
+
+        rtspFD = connectTCPSocket(host: connectHost, port: 7236, timeoutSec: 8)
+        guard rtspFD >= 0 else {
+            onLog("[Lỗi] Không thể kết nối RTSP tới \(connectHost):7236.")
+            return
+        }
+        onLog("[+] Đã kết nối WFD RTSP tới \(connectHost):7236 (\(useWifiLAN ? "Wi-Fi LAN trực tiếp" : "USB Tunnel")).")
+        if useWifiLAN && !phoneIP.isEmpty && phoneIP != "127.0.0.1" {
+            sendPhoneUDP(phoneIP, "MAC_DEX_CONNECTED")
+        }
+
+        var rtspBuf = Data()
+        var uibcPort: UInt16?
+
+        func recvRTSPMessage() -> (headers: String, cseq: Int, body: String)? {
+            let delimiter = Data([0x0D, 0x0A, 0x0D, 0x0A])
+            var tmp = [UInt8](repeating: 0, count: 4096)
+            while rtspBuf.range(of: delimiter) == nil {
+                if !isRunning { return nil }
+                let n = recv(rtspFD, &tmp, tmp.count, 0)
+                if n <= 0 { return nil }
+                rtspBuf.append(tmp, count: n)
+            }
+            guard let range = rtspBuf.range(of: delimiter) else { return nil }
+            let headerData = rtspBuf.subdata(in: 0..<range.lowerBound)
+            rtspBuf.removeSubrange(0..<range.upperBound)
+            let headers = String(data: headerData, encoding: .utf8) ?? ""
+
+            var contentLen = 0
+            var cseq = 1
+            for line in headers.components(separatedBy: "\r\n") {
+                let low = line.lowercased()
+                if low.hasPrefix("content-length:") {
+                    contentLen = Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? 0
+                } else if low.hasPrefix("cseq:") {
+                    cseq = Int(line.dropFirst("cseq:".count).trimmingCharacters(in: .whitespaces)) ?? 1
+                }
+            }
+            while rtspBuf.count < contentLen {
+                if !isRunning { return nil }
+                let n = recv(rtspFD, &tmp, tmp.count, 0)
+                if n <= 0 { return nil }
+                rtspBuf.append(tmp, count: n)
+            }
+            let bodyData = rtspBuf.subdata(in: 0..<contentLen)
+            rtspBuf.removeSubrange(0..<contentLen)
+            let body = String(data: bodyData, encoding: .utf8) ?? ""
+            return (headers, cseq, body)
+        }
+
+        while isRunning {
+            guard let msg = recvRTSPMessage() else {
+                onLog("[*] Kết nối RTSP đã đóng.")
+                return
+            }
+            let firstLine = msg.headers.components(separatedBy: "\r\n").first ?? ""
+            if firstLine.hasPrefix("OPTIONS") {
+                let m1Reply = "RTSP/1.0 200 OK\r\nCSeq: \(msg.cseq)\r\nPublic: org.wfa.wfd1.0, GET_PARAMETER, SET_PARAMETER\r\n\r\n"
+                _ = sendAll(fd: rtspFD, bytes: Array(m1Reply.utf8))
+                let m2Req = "OPTIONS * RTSP/1.0\r\nCSeq: \(myCSeq)\r\nRequire: org.wfa.wfd1.0\r\n\r\n"
+                myCSeq += 1
+                _ = sendAll(fd: rtspFD, bytes: Array(m2Req.utf8))
+            } else if firstLine.hasPrefix("GET_PARAMETER") {
+                if msg.body.contains("wfd_video_formats") {
+                    // Advertise LPCM 00000002 00 (48kHz 16-bit Stereo LPCM) so Fold8 routes all audio to Mac!
+                    let m3Body =
+                        "wfd_video_formats: 38 00 03 1f 0001ffff 0000ffff 0000ffff 00 0000 0000 00 none none\r\n" +
+                        "wfd_audio_codecs: LPCM 00000002 00\r\n" +
+                        "wfd_client_rtp_ports: RTP/AVP/TCP;unicast 19000 0 mode=play\r\n" +
+                        "wfd_content_protection: none\r\n" +
+                        "wfd_uibc_capability: input_category_list=GENERIC, HIDC;generic_cap_list=Keyboard, Mouse, SingleTouch, MultiTouch;hidc_cap_list=Keyboard/USB, Mouse/USB, SingleTouch/USB, MultiTouch/USB;port=none\r\n" +
+                        "wfd_sec_screensharing: yes\r\n" +
+                        "wfd_sec_portrait_display: disable\r\n" +
+                        "wfd_sec_rotation: none\r\n" +
+                        "wfd_sec_hw_rotation: none\r\n" +
+                        "wfd_sec_framerate: \(fps)\r\n"
+                    let m3Reply = "RTSP/1.0 200 OK\r\nCSeq: \(msg.cseq)\r\nContent-Type: text/parameters\r\nContent-Length: \(m3Body.utf8.count)\r\n\r\n\(m3Body)"
+                    _ = sendAll(fd: rtspFD, bytes: Array(m3Reply.utf8))
+                } else {
+                    let ok = "RTSP/1.0 200 OK\r\nCSeq: \(msg.cseq)\r\n\r\n"
+                    _ = sendAll(fd: rtspFD, bytes: Array(ok.utf8))
+                }
+            } else if firstLine.hasPrefix("SET_PARAMETER") {
+                if let range = msg.body.range(of: #"port=(\d+)"#, options: .regularExpression) {
+                    let sub = String(msg.body[range]).replacingOccurrences(of: "port=", with: "")
+                    if let p = UInt16(sub) {
+                        uibcPort = p
+                    }
+                }
+                let ok = "RTSP/1.0 200 OK\r\nCSeq: \(msg.cseq)\r\n\r\n"
+                _ = sendAll(fd: rtspFD, bytes: Array(ok.utf8))
+
+                if msg.body.contains("wfd_trigger_method: SETUP") {
+                    let setupReq = "SETUP rtsp://\(listenIP)/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: \(myCSeq)\r\nTransport: RTP/AVP/TCP;unicast;client_port=19000\r\n\r\n"
+                    myCSeq += 1
+                    _ = sendAll(fd: rtspFD, bytes: Array(setupReq.utf8))
+
+                    var clientAddr = sockaddr_in()
+                    var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                    rtpConnFD = withUnsafeMutablePointer(to: &clientAddr) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            accept(rtpServerFD, $0, &addrLen)
+                        }
+                    }
+                    guard rtpConnFD >= 0 else {
+                        onLog("[Lỗi] Fold8 không kết nối RTP-over-TCP tới cổng 19000.")
+                        return
+                    }
+                    var tv = timeval(tv_sec: 2, tv_usec: 0)
+                    setsockopt(rtpConnFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                    onLog("[+] Đã nhận kết nối RTP-over-TCP (cổng 19000) từ Fold8 (Video H.264 + Audio LPCM 48kHz)!")
+                }
+            } else if firstLine.hasPrefix("RTSP/1.0 200 OK") {
+                if msg.headers.contains("Transport:") && sessionID == nil {
+                    for line in msg.headers.components(separatedBy: "\r\n") {
+                        if line.lowercased().hasPrefix("session:") {
+                            let val = line.dropFirst("session:".count).trimmingCharacters(in: .whitespaces)
+                            sessionID = val.components(separatedBy: ";").first?.trimmingCharacters(in: .whitespaces)
+                        }
+                    }
+                    if let p = uibcPort {
+                        if !useWifiLAN {
+                            _ = runADBCommand(["forward", "tcp:\(p)", "tcp:\(p)"])
+                        }
+                        if uibc.connect(host: connectHost, port: p) {
+                            onLog("[+] Đã kết nối kênh điều khiển chuột/phím UIBC (cổng \(p))!")
+                        }
+                    }
+                    let sid = sessionID ?? "0"
+                    let playReq = "PLAY rtsp://\(listenIP)/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: \(myCSeq)\r\nSession: \(sid)\r\n\r\n"
+                    myCSeq += 1
+                    _ = sendAll(fd: rtspFD, bytes: Array(playReq.utf8))
+                } else if sessionID != nil && msg.cseq >= 3 {
+                    onLog("[+] Bắt đầu phát Video 1080p60 (VideoToolbox) + Âm thanh Stereo 48kHz (CoreAudio) qua Mac!")
+                    break
+                }
+            }
+        }
+
+        // Launch dedicated RTSP Keep-Alive thread so 30s session timeout never drops
+        startRTSPKeepAliveLoop(initialBuffer: rtspBuf)
+
+        let streamStart = ProcessInfo.processInfo.systemUptime
+        var lastStatsTime = streamStart
+        var lastBytes = 0
+        var lastFrames = 0
+        var sentAutoUnlock = false
+
+        while isRunning && rtpConnFD >= 0 {
+            let cont = autoreleasepool { () -> Bool in
+                guard let lenBytes = recvExact(fd: rtpConnFD, count: 2, isRunning: { [weak self] in self?.isRunning ?? false }) else {
+                    return false
+                }
+                let pktLen = (Int(lenBytes[0]) << 8) | Int(lenBytes[1])
+                guard pktLen > 12,
+                      let pkt = recvExact(fd: rtpConnFD, count: pktLen, isRunning: { [weak self] in self?.isRunning ?? false }) else {
+                    return false
+                }
+                demuxer.feedRTPPayload(pkt[12..<pkt.count])
+
+                let now = ProcessInfo.processInfo.systemUptime
+                if !sentAutoUnlock && (now - streamStart) >= 1.1 {
+                    sentAutoUnlock = true
+                    onLog("[*] Tự động gửi gói UIBC Touch (960, 540) để mở khóa màn hình chờ Wireless DeX...")
+                    sendUnlockTap()
+                }
+
+                if now - lastStatsTime >= 1.0 {
+                    let dt = now - lastStatsTime
+                    let dBytes = demuxer.totalBytes - lastBytes
+                    let dFrames = demuxer.decodedFrames - lastFrames
+                    let mbps = (Double(dBytes) * 8.0) / (dt * 1_000_000.0)
+                    let curFps = Int(round(Double(dFrames) / dt))
+                    lastStatsTime = now
+                    lastBytes = demuxer.totalBytes
+                    lastFrames = demuxer.decodedFrames
+                    let audioState = demuxer.audioPlayer.isMuted ? "Tắt tiếng" : "🔊 48kHz Mac"
+                    onStatusUpdate(String(format: "DeX 1920×1080 • %d FPS • %.1f Mbps • %@ • %@", curFps, mbps, audioState, useWifiLAN ? "Wi-Fi LAN" : "USB WFD"))
+                }
+                return true
+            }
+            if !cont { break }
+        }
+    }
+}
+
+// MARK: - Main Controller & Native DeX Window
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    var window: NSWindow!
+    var statusLabel: NSTextField!
+    var toggleButton: NSButton!
+    var toggleBgView: NSView!
+    var toggleTitleField: NSTextField!
+
+    var dexWindow: NSWindow?
+    var dexView: DeXInteractiveView?
+    var wfdSession: WFDSinkSession?
+    var activeSerial: String?
+    var activeWifiIP: String?
+    var phoneApkReachable = false
+    var phoneDaemonAlive = false
+    var autoProvisionedSerial: String?
+    var refreshTimer: Timer?
+    var udpTriggerFD: Int32 = -1
+    var lastTriggerTimestamp: TimeInterval = 0
+
+    func resourceFilePath(_ filename: String) -> String {
+        let bundlePath = Bundle.main.bundlePath
+        let sibling = (bundlePath as NSString).deletingLastPathComponent + "/" + filename
+        if FileManager.default.fileExists(atPath: sibling) {
+            return sibling
+        }
+        if let resDir = Bundle.main.resourcePath {
+            let bundled = resDir + "/" + filename
+            if FileManager.default.fileExists(atPath: bundled) {
+                return bundled
+            }
+        }
+        return "/Users/lechaukha12/Documents/Codex/2026-11-29/t-i/outputs/" + filename
+    }
+
+    func controllerScriptPath() -> String {
+        return resourceFilePath("fold8-dex.py")
+    }
+
+    func apkFilePath() -> String {
+        let samport = resourceFilePath("Samport.apk")
+        if FileManager.default.fileExists(atPath: samport) {
+            return samport
+        }
+        return resourceFilePath("Fold8DeX.apk")
+    }
+
+    func appLogoImage() -> NSImage? {
+        let icns = resourceFilePath("AppIcon.icns")
+        if FileManager.default.fileExists(atPath: icns), let img = NSImage(contentsOfFile: icns) {
+            return img
+        }
+        let png = "/Users/lechaukha12/Documents/Codex/2026-11-29/t-i/work/samport-icon-clean.png"
+        if FileManager.default.fileExists(atPath: png), let img = NSImage(contentsOfFile: png) {
+            return img
+        }
+        return nil
+    }
+
+    func daemonJarPath() -> String {
+        return resourceFilePath("fold8-dex-daemon.jar")
+    }
+
+    func adbBinaryPath() -> String {
+        if FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/adb") {
+            return "/opt/homebrew/bin/adb"
+        }
+        return "/usr/local/bin/adb"
+    }
+
+    func runADB(_ args: [String]) -> String {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: adbBinaryPath())
+        var fullArgs = [String]()
+        if let s = activeSerial, !s.isEmpty {
+            fullArgs.append(contentsOf: ["-s", s])
+        }
+        fullArgs.append(contentsOf: args)
+        proc.arguments = fullArgs
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            return String(data: data, encoding: .utf8) ?? ""
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func getLocalBroadcastAddresses() -> [String] {
+        var result = ["255.255.255.255"]
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return result }
+        defer { freeifaddrs(ifaddr) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            let flags = Int32(cur.pointee.ifa_flags)
+            if (flags & IFF_UP) != 0, (flags & IFF_BROADCAST) != 0, (flags & IFF_LOOPBACK) == 0,
+               let dst = cur.pointee.ifa_dstaddr, dst.pointee.sa_family == sa_family_t(AF_INET) {
+                var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(dst, socklen_t(dst.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let bcast = String(cString: hostBuf)
+                    if !bcast.isEmpty && !result.contains(bcast) {
+                        result.insert(bcast, at: 0)
+                    }
+                }
+            }
+            ptr = cur.pointee.ifa_next
+        }
+        return result
+    }
+
+    func sendUDPToPhoneAPK(phoneIP: String, message: String) {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var targets = getLocalBroadcastAddresses()
+        if !phoneIP.isEmpty && phoneIP != "127.0.0.1" && !targets.contains(phoneIP) {
+            targets.insert(phoneIP, at: 0)
+        }
+
+        let bytes = Array(message.utf8)
+        for host in targets {
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = UInt16(7238).bigEndian
+            guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else { continue }
+            bytes.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        _ = sendto(fd, base, bytes.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+        }
+    }
+
+    func probePhoneAPKOverUDP() -> (ip: String, hasPerm: Bool, daemonAlive: Bool)? {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: 0, tv_usec: 350_000)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var targets = getLocalBroadcastAddresses()
+        if let ip = activeWifiIP, !ip.isEmpty, !targets.contains(ip) {
+            targets.insert(ip, at: 0)
+        }
+        let msg = Array("MAC_DISCOVER".utf8)
+        for host in targets {
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = UInt16(7238).bigEndian
+            guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else { continue }
+            msg.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        _ = sendto(fd, base, msg.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+        }
+
+        var buf = [UInt8](repeating: 0, count: 512)
+        var srcAddr = sockaddr_in()
+        var srcLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let n = withUnsafeMutablePointer(to: &srcAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                recvfrom(fd, &buf, buf.count, 0, sa, &srcLen)
+            }
+        }
+        guard n > 0 else { return nil }
+        let reply = String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard reply.hasPrefix("FOLD8_APK_HERE:") else { return nil }
+        let parts = reply.components(separatedBy: ":")
+        guard parts.count >= 4 else { return nil }
+        let ip = parts[1]
+        let hasPerm = (parts[2] == "1")
+        let daemonAlive = (parts[3] == "1")
+        return (ip, hasPerm, daemonAlive)
+    }
+
+    func startMacUdpTriggerListener() {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(7237).bigEndian
+        addr.sin_addr.s_addr = INADDR_ANY.bigEndian
+
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0 else {
+            close(fd)
+            return
+        }
+        self.udpTriggerFD = fd
+
+        let t = Thread { [weak self] in
+            var buf = [UInt8](repeating: 0, count: 1024)
+            while let self = self, self.udpTriggerFD >= 0 {
+                autoreleasepool {
+                    var src = sockaddr_in()
+                    var srcLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                    let n = withUnsafeMutablePointer(to: &src) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                            recvfrom(self.udpTriggerFD, &buf, buf.count, 0, sa, &srcLen)
+                        }
+                    }
+                    if n > 0 {
+                        let msg = String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        self.handleIncomingPhoneUDP(msg)
+                    }
+                }
+            }
+        }
+        t.name = "Fold8MacUDPTriggerListener"
+        t.qualityOfService = .userInteractive
+        t.start()
+    }
+
+    private func handleIncomingPhoneUDP(_ msg: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if msg.hasPrefix("FOLD8_WFD_READY:") {
+            guard now - lastTriggerTimestamp > 1.5 else { return }
+            lastTriggerTimestamp = now
+            let parts = msg.components(separatedBy: ":")
+            guard parts.count >= 2 else { return }
+            let ip = parts[1]
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.activeWifiIP = ip
+                if self.wfdSession == nil {
+                    self.openDeXDisplayWindow(useWifiLAN: true, phoneIP: ip, fps: 60, alreadyTriggeredOnPhone: true)
+                } else {
+                    self.dexWindow?.makeKeyAndOrderFront(nil)
+                }
+                self.updateToggleUI()
+            }
+        } else if msg.hasPrefix("FOLD8_NEED_BOOTSTRAP:") {
+            guard now - lastTriggerTimestamp > 2.5 else { return }
+            lastTriggerTimestamp = now
+            let parts = msg.components(separatedBy: ":")
+            guard parts.count >= 3 else { return }
+            let ip = parts[1]
+            let port = Int(parts[2]) ?? 0
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.bootstrapAfterRebootAndStartDeX(phoneIP: ip, tlsPort: port)
+            }
+        } else if msg.hasPrefix("FOLD8_STOP_DEX:") {
+            guard now - lastTriggerTimestamp > 1.0 else { return }
+            lastTriggerTimestamp = now
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                let s = self.wfdSession
+                self.wfdSession = nil
+                s?.stop()
+                self.closeDeXWindowSafely()
+                self.updateToggleUI()
+            }
+        }
+    }
+
+    private func bootstrapAfterRebootAndStartDeX(phoneIP: String, tlsPort: Int) {
+        var targetPort = tlsPort
+        if targetPort <= 0 {
+            targetPort = discoverBonjourAdbTlsPort(forIP: phoneIP)
+        }
+        if targetPort > 0 {
+            let target = "\(phoneIP):\(targetPort)"
+            let prevSerial = activeSerial
+            activeSerial = nil
+            _ = runADB(["connect", target])
+            activeSerial = target
+            ensurePhoneDaemonRunning()
+            _ = runADB(["shell", "settings", "put", "global", "adb_wifi_enabled", "0"])
+            activeSerial = prevSerial
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.activeWifiIP = phoneIP
+            self.sendUDPToPhoneAPK(phoneIP: phoneIP, message: "MAC_REQUEST_START")
+        }
+    }
+
+    private func discoverBonjourAdbTlsPort(forIP phoneIP: String) -> Int {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-c", " (dns-sd -Z _adb-tls-connect._tcp local. 2>/dev/null & pid=$!; sleep 1.2; kill $pid 2>/dev/null) "]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            for line in out.components(separatedBy: "\n") {
+                if line.contains("SRV"),
+                   let range = line.range(of: #"\b([1-9]\d{3,4})\b"#, options: .regularExpression),
+                   let p = Int(line[range]), p > 1024 {
+                    return p
+                }
+            }
+        } catch {}
+        return 0
+    }
+
+    func ensurePhoneDaemonRunning() {
+        let jar = daemonJarPath()
+        guard FileManager.default.fileExists(atPath: jar) else { return }
+        _ = runADB(["push", jar, "/data/local/tmp/fold8-dex-daemon.jar"])
+        let startCmd = "nohup setsid app_process -Djava.class.path=/data/local/tmp/fold8-dex-daemon.jar /data/local/tmp com.fold8.dex.Fold8DeXDaemon >/dev/null 2>&1 < /dev/null &"
+        _ = runADB(["shell", startCmd])
+        Thread.sleep(forTimeInterval: 0.35)
+    }
+
+    func provisionPhoneAppAndDaemon(launchOnPhone: Bool) {
+        let apk = apkFilePath()
+        guard FileManager.default.fileExists(atPath: apk) else { return }
+        _ = runADB(["install", "-r", apk])
+        _ = runADB(["shell", "pm", "grant", "com.fold8.dex", "android.permission.WRITE_SECURE_SETTINGS"])
+        _ = runADB(["shell", "pm", "grant", "com.fold8.dex", "android.permission.POST_NOTIFICATIONS"])
+        _ = runADB(["shell", "dumpsys", "deviceidle", "whitelist", "+com.fold8.dex"])
+        _ = runADB(["shell", "settings", "put", "global", "adb_allowed_connection_time", "0"])
+        ensurePhoneDaemonRunning()
+        if launchOnPhone {
+            _ = runADB(["shell", "am", "start", "-n", "com.fold8.dex/.MainActivity"])
+        }
+        refreshStatus()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        if let logo = appLogoImage() {
+            NSApp.applicationIconImage = logo
+        }
+        buildWindow()
+        startMacUdpTriggerListener()
+        refreshStatus()
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+            guard let self = self, self.wfdSession == nil else { return }
+            self.refreshStatus()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if udpTriggerFD >= 0 {
+            close(udpTriggerFD)
+            udpTriggerFD = -1
+        }
+        wfdSession?.stop()
+        _ = runController(["cleanup", "--json"])
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        return true
+    }
+
+    func buildWindow() {
+        let rect = NSRect(x: 0, y: 0, width: 320, height: 320)
+        window = NSWindow(
+            contentRect: rect,
+            styleMask: [.titled, .closable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.title = "Samport"
+        window.backgroundColor = NSColor(calibratedRed: 6.0/255.0, green: 10.0/255.0, blue: 46.0/255.0, alpha: 1.0)
+        window.center()
+
+        guard let content = window.contentView else { return }
+
+        if let logo = appLogoImage() {
+            let iconView = NSImageView(frame: NSRect(x: (rect.width - 88) / 2, y: 196, width: 88, height: 88))
+            iconView.image = logo
+            iconView.imageScaling = .scaleProportionallyUpOrDown
+            content.addSubview(iconView)
+        }
+
+        let titleLabel = NSTextField(labelWithString: "Samport")
+        titleLabel.font = NSFont.boldSystemFont(ofSize: 24)
+        titleLabel.textColor = .white
+        titleLabel.alignment = .center
+        titleLabel.frame = NSRect(x: 20, y: 152, width: rect.width - 40, height: 30)
+        content.addSubview(titleLabel)
+
+        statusLabel = NSTextField(labelWithString: "Đang tắt")
+        statusLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        statusLabel.textColor = NSColor(calibratedWhite: 0.65, alpha: 1.0)
+        statusLabel.alignment = .center
+        statusLabel.frame = NSRect(x: 20, y: 122, width: rect.width - 40, height: 20)
+        content.addSubview(statusLabel)
+
+        let btnFrame = NSRect(x: (rect.width - 200) / 2, y: 44, width: 200, height: 50)
+        toggleBgView = NSView(frame: btnFrame)
+        toggleBgView.wantsLayer = true
+        toggleBgView.layer?.cornerRadius = 25
+        toggleBgView.layer?.backgroundColor = NSColor(calibratedRed: 37.0/255.0, green: 99.0/255.0, blue: 235.0/255.0, alpha: 1.0).cgColor
+        content.addSubview(toggleBgView)
+
+        toggleTitleField = NSTextField(labelWithString: "Bật")
+        toggleTitleField.font = NSFont.boldSystemFont(ofSize: 17)
+        toggleTitleField.textColor = .white
+        toggleTitleField.alignment = .center
+        toggleTitleField.frame = NSRect(x: 0, y: 13, width: btnFrame.width, height: 24)
+        toggleBgView.addSubview(toggleTitleField)
+
+        toggleButton = NSButton(frame: btnFrame)
+        toggleButton.title = ""
+        toggleButton.isTransparent = true
+        toggleButton.isBordered = false
+        toggleButton.keyEquivalent = "\r"
+        toggleButton.target = self
+        toggleButton.action = #selector(toggleDeXClicked)
+        content.addSubview(toggleButton)
+
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func updateToggleUI() {
+        DispatchQueue.main.async {
+            let active = (self.wfdSession != nil)
+            if active {
+                self.statusLabel.stringValue = "Đang phát Samsung DeX"
+                self.statusLabel.textColor = .systemGreen
+                self.toggleTitleField.stringValue = "Tắt"
+                self.toggleBgView.layer?.backgroundColor = NSColor(calibratedRed: 218.0/255.0, green: 54.0/255.0, blue: 51.0/255.0, alpha: 1.0).cgColor
+            } else {
+                self.statusLabel.stringValue = "Đang tắt"
+                self.statusLabel.textColor = NSColor(calibratedWhite: 0.65, alpha: 1.0)
+                self.toggleTitleField.stringValue = "Bật"
+                self.toggleBgView.layer?.backgroundColor = NSColor(calibratedRed: 37.0/255.0, green: 99.0/255.0, blue: 235.0/255.0, alpha: 1.0).cgColor
+            }
+        }
+    }
+
+    func runController(_ args: [String]) -> (code: Int32, out: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        proc.arguments = [controllerScriptPath()] + args
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        proc.environment = env
+
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let str = String(data: data, encoding: .utf8) ?? ""
+            return (proc.terminationStatus, str)
+        } catch {
+            return (-1, error.localizedDescription)
+        }
+    }
+
+    func refreshStatus() {
+        DispatchQueue.global(qos: .utility).async {
+            let udpProbe = self.probePhoneAPKOverUDP()
+            let res = self.runController(["status", "--json"])
+            guard let data = res.out.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return
+            }
+            let connected = (obj["connected"] as? Bool) ?? false
+
+            if connected, let dev = obj["selected_device"] as? [String: Any],
+               let serial = dev["serial"] as? String, !serial.isEmpty,
+               self.autoProvisionedSerial != serial {
+                self.autoProvisionedSerial = serial
+                self.activeSerial = serial
+                self.provisionPhoneAppAndDaemon(launchOnPhone: true)
+            }
+
+            DispatchQueue.main.async {
+                if let probe = udpProbe {
+                    self.phoneApkReachable = true
+                    self.phoneDaemonAlive = probe.daemonAlive
+                    if !probe.ip.isEmpty {
+                        self.activeWifiIP = probe.ip
+                    }
+                } else {
+                    self.phoneApkReachable = false
+                }
+
+                if connected, let dev = obj["selected_device"] as? [String: Any] {
+                    let serial = (dev["serial"] as? String) ?? ""
+                    let wifiIp = (obj["wifi_ip"] as? String) ?? (self.activeWifiIP ?? "")
+                    self.activeSerial = serial
+                    if !wifiIp.isEmpty {
+                        self.activeWifiIP = wifiIp
+                    }
+                } else {
+                    self.activeSerial = nil
+                }
+                self.updateToggleUI()
+            }
+        }
+    }
+
+    @objc func toggleDeXClicked() {
+        if wfdSession != nil {
+            stopDeXSession()
+        } else {
+            startDeXSession()
+        }
+    }
+
+    private func startDeXSession() {
+        let phoneIP = activeWifiIP ?? ""
+        if let serial = activeSerial, !serial.isEmpty {
+            let useWifi = !phoneIP.isEmpty
+            openDeXDisplayWindow(useWifiLAN: useWifi, phoneIP: useWifi ? phoneIP : "127.0.0.1", fps: 60, alreadyTriggeredOnPhone: false)
+            updateToggleUI()
+            return
+        }
+        statusLabel.stringValue = "Đang kết nối..."
+        sendUDPToPhoneAPK(phoneIP: phoneIP, message: "MAC_REQUEST_START")
+    }
+
+    private func stopDeXSession() {
+        let s = wfdSession
+        wfdSession = nil
+        s?.stop()
+        closeDeXWindowSafely()
+        if let ip = activeWifiIP, !ip.isEmpty {
+            sendUDPToPhoneAPK(phoneIP: ip, message: "MAC_REQUEST_STOP")
+        }
+        updateToggleUI()
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let serial = self.activeSerial, !serial.isEmpty {
+                _ = self.runController(["cleanup", "--json"])
+            }
+            self.refreshStatus()
+        }
+    }
+
+    private func closeDeXWindowSafely() {
+        guard let win = dexWindow else { return }
+        dexWindow = nil
+        dexView = nil
+        win.delegate = nil
+        win.orderOut(nil)
+    }
+
+    private func openDeXDisplayWindow(useWifiLAN: Bool, phoneIP: String, fps: Int, alreadyTriggeredOnPhone: Bool = false) {
+        closeDeXWindowSafely()
+
+        let winRect = NSRect(x: 0, y: 0, width: 1360, height: 765)
+        let dWin = NSWindow(
+            contentRect: winRect,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        dWin.isReleasedWhenClosed = false
+        dWin.title = "Samport"
+        dWin.minSize = NSSize(width: 800, height: 450)
+        dWin.backgroundColor = .black
+        dWin.delegate = self
+        dWin.center()
+
+        guard let content = dWin.contentView else { return }
+
+        let vView = DeXInteractiveView(frame: NSRect(x: 0, y: 0, width: winRect.width, height: winRect.height))
+        vView.autoresizingMask = [.width, .height]
+        vView.onSpecialKeyEvent = { [weak self] keyCode in
+            self?.sendDeXKeyEvent(keyCode)
+        }
+
+        content.addSubview(vView)
+
+        self.dexWindow = dWin
+        self.dexView = vView
+        dWin.makeKeyAndOrderFront(nil)
+        dWin.makeFirstResponder(vView)
+
+        let session = WFDSinkSession(
+            useWifiLAN: useWifiLAN,
+            phoneIP: phoneIP,
+            fps: fps,
+            alreadyTriggeredOnPhone: alreadyTriggeredOnPhone,
+            displayLayer: vView.displayLayer,
+            runADBCommand: { [weak self] args in
+                self?.runADB(args) ?? ""
+            },
+            sendPhoneUDP: { [weak self] ip, msg in
+                self?.sendUDPToPhoneAPK(phoneIP: ip, message: msg)
+            },
+            onLog: { _ in },
+            onStatusUpdate: { _ in },
+            onSessionEnded: { [weak self] in
+                guard let self = self else { return }
+                self.wfdSession = nil
+                self.closeDeXWindowSafely()
+                self.updateToggleUI()
+                self.refreshStatus()
+            }
+        )
+        session.demuxer.audioPlayer.isMuted = false
+        vView.uibc = session.uibc
+        self.wfdSession = session
+        session.start()
+        updateToggleUI()
+    }
+
+    private func sendDeXKeyEvent(_ keyCode: Int) {
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            guard let self = self else { return }
+            let out = self.runADB(["shell", "cmd", "display", "get-displays", "-i"])
+            let nums = out.components(separatedBy: CharacterSet.decimalDigits.inverted)
+                .compactMap { Int($0) }
+                .filter { $0 > 0 }
+            let dexId = nums.max() ?? 0
+            if dexId > 0 {
+                _ = self.runADB(["shell", "input", "-d", "\(dexId)", "keyevent", "\(keyCode)"])
+            } else {
+                _ = self.runADB(["shell", "input", "keyevent", "\(keyCode)"])
+            }
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if let closedWin = notification.object as? NSWindow, closedWin == dexWindow {
+            dexWindow = nil
+            dexView = nil
+            let s = wfdSession
+            wfdSession = nil
+            s?.stop()
+            if let ip = activeWifiIP, !ip.isEmpty {
+                sendUDPToPhoneAPK(phoneIP: ip, message: "MAC_REQUEST_STOP")
+            }
+            updateToggleUI()
+        }
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()
