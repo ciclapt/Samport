@@ -136,6 +136,50 @@ public final class DeXController {
         return resp != null && resp.startsWith("PONG");
     }
 
+    public static boolean isMacUsbCableConnected(Context context) {
+        try (DatagramSocket sock = new DatagramSocket()) {
+            sock.setBroadcast(true);
+            sock.setSoTimeout(160);
+            byte[] data = "FOLD8_QUERY_USB".getBytes(StandardCharsets.UTF_8);
+            List<InetAddress> targets = new ArrayList<>();
+            String savedMac = getSavedMacIP(context);
+            if (!savedMac.isEmpty()) {
+                try { targets.add(InetAddress.getByName(savedMac)); } catch (Throwable ignored) {}
+            }
+            try { targets.add(InetAddress.getByName("255.255.255.255")); } catch (Throwable ignored) {}
+            try {
+                Enumeration<NetworkInterface> en = NetworkInterface.getNetworkInterfaces();
+                while (en != null && en.hasMoreElements()) {
+                    NetworkInterface nif = en.nextElement();
+                    if (!nif.isUp() || nif.isLoopback()) continue;
+                    for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
+                        InetAddress bcast = ia.getBroadcast();
+                        if (bcast != null) targets.add(bcast);
+                    }
+                }
+            } catch (Throwable ignored) {}
+
+            for (InetAddress target : targets) {
+                try {
+                    DatagramPacket pkt = new DatagramPacket(data, data.length, target, MAC_UDP_PORT);
+                    sock.send(pkt);
+                } catch (Throwable ignored) {}
+            }
+
+            byte[] buf = new byte[256];
+            DatagramPacket resp = new DatagramPacket(buf, buf.length);
+            sock.receive(resp);
+            String reply = new String(resp.getData(), 0, resp.getLength(), StandardCharsets.UTF_8).trim();
+            String senderIP = resp.getAddress().getHostAddress();
+            if (senderIP != null && !senderIP.isEmpty() && !"127.0.0.1".equals(senderIP)) {
+                saveMacIP(context, senderIP);
+            }
+            return "MAC_USB_STATUS:1".equals(reply);
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
     public static String sendLocalDaemonCommand(String cmd, int timeoutMs) {
         try (DatagramSocket sock = new DatagramSocket()) {
             sock.setSoTimeout(timeoutMs);
@@ -208,13 +252,19 @@ public final class DeXController {
 
             // Fast path: UID 2000 local daemon is already alive in memory
             if (isLocalDaemonAlive()) {
-                postLog(mainHandler, cb, "[+] Daemon nội bộ (UID 2000) đang hoạt động. Kích hoạt thẳng Wireless DeX (mode=2)...");
-                String res = sendLocalDaemonCommand("START_WFD_DEX:" + phoneIP, 3200);
+                boolean useUsbCable = isMacUsbCableConnected(context);
+                String targetListenIP = useUsbCable ? "127.0.0.1" : phoneIP;
+                postLog(mainHandler, cb, "[+] Daemon nội bộ (UID 2000) đang hoạt động. Kích hoạt DeX (" + (useUsbCable ? "Có dây USB-C" : "Không dây Wi-Fi") + ")...");
+                String res = sendLocalDaemonCommand("START_WFD_DEX:" + targetListenIP, 3200);
                 postLog(mainHandler, cb, "[+] Kết quả kích hoạt DeX trên máy: " + res);
                 setDeXMarkedActive(context, true);
-                postLog(mainHandler, cb, "[*] Đang bắn tín hiệu UDP gọi Fold8 DeX.app trên MacBook kết nối vào " + phoneIP + ":7236...");
-                sendUdpToMac(context, "FOLD8_WFD_READY:" + phoneIP + ":7236");
-                postState(mainHandler, cb, true, "Đang phát Samsung DeX (" + phoneIP + ":7236)");
+                if (useUsbCable) {
+                    sendUdpToMac(context, "FOLD8_WFD_USB_READY:" + phoneIP + ":7236");
+                    postState(mainHandler, cb, true, "Đang phát Samsung DeX (Có dây USB-C)");
+                } else {
+                    sendUdpToMac(context, "FOLD8_WFD_READY:" + phoneIP + ":7236");
+                    postState(mainHandler, cb, true, "Đang phát Samsung DeX (" + phoneIP + ":7236)");
+                }
                 DeXBridgeService.notifyTileUpdate(context);
                 return;
             }

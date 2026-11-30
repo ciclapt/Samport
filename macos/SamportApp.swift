@@ -789,8 +789,10 @@ final class DeXInteractiveView: NSView {
 final class WFDSinkSession {
     let useWifiLAN: Bool
     let phoneIP: String
+    let notifyPhoneIP: String
     let fps: Int
     let alreadyTriggeredOnPhone: Bool
+    var suppressDisconnectCleanup = false
     let uibc = UIBCClient()
     let demuxer: WFDTSStreamDemuxer
     let onLog: (String) -> Void
@@ -817,6 +819,7 @@ final class WFDSinkSession {
     init(
         useWifiLAN: Bool,
         phoneIP: String,
+        notifyPhoneIP: String = "",
         fps: Int,
         alreadyTriggeredOnPhone: Bool = false,
         displayLayer: AVSampleBufferDisplayLayer,
@@ -828,6 +831,7 @@ final class WFDSinkSession {
     ) {
         self.useWifiLAN = useWifiLAN
         self.phoneIP = phoneIP
+        self.notifyPhoneIP = notifyPhoneIP.isEmpty ? phoneIP : notifyPhoneIP
         self.fps = fps
         self.alreadyTriggeredOnPhone = alreadyTriggeredOnPhone
         self.demuxer = WFDTSStreamDemuxer(displayLayer: displayLayer)
@@ -932,15 +936,17 @@ final class WFDSinkSession {
     private func runLoop() {
         defer {
             stop()
-            if useWifiLAN && !phoneIP.isEmpty && phoneIP != "127.0.0.1" {
-                sendPhoneUDP(phoneIP, "MAC_DEX_DISCONNECTED")
-            }
-            if !alreadyTriggeredOnPhone {
-                _ = runADBCommand(["shell", "service call display 15; settings put secure show_ime_with_hard_keyboard 1"])
-            }
-            if !useWifiLAN {
-                _ = runADBCommand(["forward", "--remove-all"])
-                _ = runADBCommand(["reverse", "--remove-all"])
+            if !suppressDisconnectCleanup {
+                if !notifyPhoneIP.isEmpty && notifyPhoneIP != "127.0.0.1" {
+                    sendPhoneUDP(notifyPhoneIP, "MAC_DEX_DISCONNECTED")
+                }
+                if !alreadyTriggeredOnPhone {
+                    _ = runADBCommand(["shell", "service call display 15; settings put secure show_ime_with_hard_keyboard 1"])
+                }
+                if !useWifiLAN {
+                    _ = runADBCommand(["forward", "--remove-all"])
+                    _ = runADBCommand(["reverse", "--remove-all"])
+                }
             }
             DispatchQueue.main.async { [weak self] in
                 self?.onSessionEnded()
@@ -956,19 +962,23 @@ final class WFDSinkSession {
             return
         }
 
-        if alreadyTriggeredOnPhone {
-            onLog("[+] Nhận tín hiệu trực tiếp từ app Fold8 DeX trên điện thoại (\(connectHost):7236) — kết nối ngay không cần ADB!")
-            Thread.sleep(forTimeInterval: 0.35)
-        } else {
-            if useWifiLAN {
+        if useWifiLAN {
+            if !alreadyTriggeredOnPhone {
                 _ = runADBCommand(["forward", "--remove-all"])
                 _ = runADBCommand(["reverse", "--remove-all"])
-            } else {
-                _ = runADBCommand(["forward", "tcp:7236", "tcp:7236"])
-                _ = runADBCommand(["reverse", "tcp:19000", "tcp:19000"])
             }
+        } else {
+            _ = runADBCommand(["forward", "--remove-all"])
+            _ = runADBCommand(["reverse", "--remove-all"])
+            _ = runADBCommand(["forward", "tcp:7236", "tcp:7236"])
+            _ = runADBCommand(["reverse", "tcp:19000", "tcp:19000"])
+        }
 
-            onLog("[*] Đang kích hoạt engine Samsung Wireless DeX gốc (IDisplayManager Transaction 33, mode=2, ip=\(listenIP):7236)...")
+        if alreadyTriggeredOnPhone {
+            onLog("[+] Nhận tín hiệu trực tiếp từ app Samport trên điện thoại (\(connectHost):7236)!")
+            Thread.sleep(forTimeInterval: 0.35)
+        } else {
+            onLog("[*] Đang kích hoạt engine Samsung DeX gốc (IDisplayManager Transaction 33, mode=2, ip=\(listenIP):7236)...")
             _ = runADBCommand(["shell", "settings put global touch_keyboard 1; settings put global keyboard_dex 1; settings put secure show_ime_with_hard_keyboard 0"])
             _ = runADBCommand(["shell", "service call display 15"])
             Thread.sleep(forTimeInterval: 0.65)
@@ -985,9 +995,9 @@ final class WFDSinkSession {
             onLog("[Lỗi] Không thể kết nối RTSP tới \(connectHost):7236.")
             return
         }
-        onLog("[+] Đã kết nối WFD RTSP tới \(connectHost):7236 (\(useWifiLAN ? "Wi-Fi LAN trực tiếp" : "USB Tunnel")).")
-        if useWifiLAN && !phoneIP.isEmpty && phoneIP != "127.0.0.1" {
-            sendPhoneUDP(phoneIP, "MAC_DEX_CONNECTED")
+        onLog("[+] Đã kết nối WFD RTSP tới \(connectHost):7236 (\(useWifiLAN ? "Wi-Fi LAN trực tiếp" : "Có dây USB-C Tunnel")).")
+        if !notifyPhoneIP.isEmpty && notifyPhoneIP != "127.0.0.1" {
+            sendPhoneUDP(notifyPhoneIP, "MAC_DEX_CONNECTED")
         }
 
         var rtspBuf = Data()
@@ -1185,6 +1195,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var refreshTimer: Timer?
     var udpTriggerFD: Int32 = -1
     var lastTriggerTimestamp: TimeInterval = 0
+    var isSwitchingTransport = false
+    var userInitiatedStop = false
 
     func resourceFilePath(_ filename: String) -> String {
         let bundlePath = Bundle.main.bundlePath
@@ -1234,6 +1246,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return "/opt/homebrew/bin/adb"
         }
         return "/usr/local/bin/adb"
+    }
+
+    /// Fast (<15ms) check for whether the phone is physically plugged into the Mac via a USB-C cable.
+    /// Returns the USB serial (e.g. "R5GLA2F191A") if a physical USB device is connected, or nil if wireless-only.
+    func detectPhysicalUSBCableSerial() -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: adbBinaryPath())
+        proc.arguments = ["devices"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let out = String(data: data, encoding: .utf8) ?? ""
+            for line in out.components(separatedBy: "\n").dropFirst() {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty { continue }
+                let parts = trimmed.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+                if parts.count >= 2 && parts[1] == "device" && !parts[0].contains(":") {
+                    return parts[0]
+                }
+            }
+        } catch {}
+        return nil
     }
 
     func runADB(_ args: [String]) -> String {
@@ -1397,7 +1435,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     }
                     if n > 0 {
                         let msg = String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                        self.handleIncomingPhoneUDP(msg)
+                        if msg.hasPrefix("FOLD8_QUERY_USB") {
+                            let hasUsb = (self.detectPhysicalUSBCableSerial() != nil)
+                            let replyBytes = Array("MAC_USB_STATUS:\(hasUsb ? 1 : 0)".utf8)
+                            replyBytes.withUnsafeBytes { raw in
+                                guard let base = raw.baseAddress else { return }
+                                withUnsafePointer(to: &src) {
+                                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                                        _ = sendto(self.udpTriggerFD, base, replyBytes.count, 0, sa, srcLen)
+                                    }
+                                }
+                            }
+                        } else {
+                            self.handleIncomingPhoneUDP(msg)
+                        }
                     }
                 }
             }
@@ -1409,16 +1460,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func handleIncomingPhoneUDP(_ msg: String) {
         let now = ProcessInfo.processInfo.systemUptime
-        if msg.hasPrefix("FOLD8_WFD_READY:") {
-            guard now - lastTriggerTimestamp > 1.5 else { return }
+        if msg.hasPrefix("FOLD8_WFD_USB_READY:") {
+            guard now - lastTriggerTimestamp > 1.0 else { return }
+            lastTriggerTimestamp = now
+            let parts = msg.components(separatedBy: ":")
+            let ip = parts.count >= 2 ? parts[1] : ""
+            let usbSerial = detectPhysicalUSBCableSerial()
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if !ip.isEmpty {
+                    self.activeWifiIP = ip
+                }
+                self.userInitiatedStop = false
+                if let serial = usbSerial {
+                    self.activeSerial = serial
+                    self.openDeXDisplayWindow(useWifiLAN: false, phoneIP: "127.0.0.1", fps: 60, alreadyTriggeredOnPhone: true)
+                } else if !ip.isEmpty {
+                    self.openDeXDisplayWindow(useWifiLAN: true, phoneIP: ip, fps: 60, alreadyTriggeredOnPhone: false)
+                }
+                self.updateToggleUI()
+            }
+        } else if msg.hasPrefix("FOLD8_WFD_READY:") {
+            guard now - lastTriggerTimestamp > 1.2 else { return }
             lastTriggerTimestamp = now
             let parts = msg.components(separatedBy: ":")
             guard parts.count >= 2 else { return }
             let ip = parts[1]
+            let usbSerial = detectPhysicalUSBCableSerial()
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 self.activeWifiIP = ip
-                if self.wfdSession == nil {
+                self.userInitiatedStop = false
+                if let serial = usbSerial {
+                    // USB-C cable is plugged in -> always prioritize wired USB-C transport
+                    self.activeSerial = serial
+                    if self.wfdSession == nil || (self.wfdSession?.useWifiLAN ?? true) {
+                        self.openDeXDisplayWindow(useWifiLAN: false, phoneIP: "127.0.0.1", fps: 60, alreadyTriggeredOnPhone: false)
+                    } else {
+                        self.dexWindow?.makeKeyAndOrderFront(nil)
+                    }
+                } else if self.wfdSession == nil {
                     self.openDeXDisplayWindow(useWifiLAN: true, phoneIP: ip, fps: 60, alreadyTriggeredOnPhone: true)
                 } else {
                     self.dexWindow?.makeKeyAndOrderFront(nil)
@@ -1440,6 +1521,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             lastTriggerTimestamp = now
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
+                self.userInitiatedStop = true
                 let s = self.wfdSession
                 self.wfdSession = nil
                 s?.stop()
@@ -1526,11 +1608,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         buildWindow()
         startMacUdpTriggerListener()
         refreshStatus()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
-            guard let self = self, self.wfdSession == nil else { return }
-            self.refreshStatus()
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            if self.wfdSession == nil {
+                self.refreshStatus()
+            } else {
+                self.checkActiveSessionTransportSwitch()
+            }
         }
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func checkActiveSessionTransportSwitch() {
+        guard !isSwitchingTransport, let curSession = wfdSession, curSession.isRunning else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self, !self.isSwitchingTransport, let active = self.wfdSession, active.isRunning else { return }
+            let usbSerial = self.detectPhysicalUSBCableSerial()
+            if active.useWifiLAN, let serial = usbSerial {
+                // USB-C cable was plugged in while running wirelessly -> switch immediately to wired USB-C
+                DispatchQueue.main.async {
+                    guard !self.isSwitchingTransport, let s = self.wfdSession, s.useWifiLAN else { return }
+                    self.isSwitchingTransport = true
+                    self.activeSerial = serial
+                    self.statusLabel.stringValue = "Đang chuyển sang Có dây USB-C..."
+                    self.openDeXDisplayWindow(useWifiLAN: false, phoneIP: "127.0.0.1", fps: 60, alreadyTriggeredOnPhone: false)
+                    self.isSwitchingTransport = false
+                }
+            }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -1610,9 +1715,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func updateToggleUI() {
         DispatchQueue.main.async {
-            let active = (self.wfdSession != nil)
-            if active {
-                self.statusLabel.stringValue = "Đang phát Samsung DeX"
+            if let s = self.wfdSession {
+                self.statusLabel.stringValue = s.useWifiLAN ? "Đang phát DeX (Không dây)" : "Đang phát DeX (Có dây USB-C)"
                 self.statusLabel.textColor = .systemGreen
                 self.toggleTitleField.stringValue = "Tắt"
                 self.toggleBgView.layer?.backgroundColor = NSColor(calibratedRed: 218.0/255.0, green: 54.0/255.0, blue: 51.0/255.0, alpha: 1.0).cgColor
@@ -1700,10 +1804,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func startDeXSession() {
+        userInitiatedStop = false
         let phoneIP = activeWifiIP ?? ""
-        if let serial = activeSerial, !serial.isEmpty {
-            let useWifi = !phoneIP.isEmpty
-            openDeXDisplayWindow(useWifiLAN: useWifi, phoneIP: useWifi ? phoneIP : "127.0.0.1", fps: 60, alreadyTriggeredOnPhone: false)
+        if let usbSerial = detectPhysicalUSBCableSerial() {
+            activeSerial = usbSerial
+            openDeXDisplayWindow(useWifiLAN: false, phoneIP: "127.0.0.1", fps: 60, alreadyTriggeredOnPhone: false)
+            updateToggleUI()
+            return
+        }
+        if let serial = activeSerial, !serial.isEmpty, !phoneIP.isEmpty {
+            openDeXDisplayWindow(useWifiLAN: true, phoneIP: phoneIP, fps: 60, alreadyTriggeredOnPhone: false)
             updateToggleUI()
             return
         }
@@ -1712,6 +1822,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func stopDeXSession() {
+        userInitiatedStop = true
         let s = wfdSession
         wfdSession = nil
         s?.stop()
@@ -1737,11 +1848,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func openDeXDisplayWindow(useWifiLAN: Bool, phoneIP: String, fps: Int, alreadyTriggeredOnPhone: Bool = false) {
+        if let prevSession = wfdSession {
+            wfdSession = nil
+            prevSession.suppressDisconnectCleanup = true
+            prevSession.stop()
+        }
+        let previousFrame = dexWindow?.frame
         closeDeXWindowSafely()
 
-        let winRect = NSRect(x: 0, y: 0, width: 1360, height: 765)
+        let winRect = previousFrame ?? NSRect(x: 0, y: 0, width: 1360, height: 765)
         let dWin = NSWindow(
-            contentRect: winRect,
+            contentRect: NSRect(x: 0, y: 0, width: winRect.width, height: winRect.height),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
@@ -1751,11 +1868,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         dWin.minSize = NSSize(width: 800, height: 450)
         dWin.backgroundColor = .black
         dWin.delegate = self
-        dWin.center()
+        if let prev = previousFrame {
+            dWin.setFrame(prev, display: true)
+        } else {
+            dWin.center()
+        }
 
         guard let content = dWin.contentView else { return }
 
-        let vView = DeXInteractiveView(frame: NSRect(x: 0, y: 0, width: winRect.width, height: winRect.height))
+        let vView = DeXInteractiveView(frame: NSRect(x: 0, y: 0, width: content.bounds.width, height: content.bounds.height))
         vView.autoresizingMask = [.width, .height]
         vView.onSpecialKeyEvent = { [weak self] keyCode in
             self?.sendDeXKeyEvent(keyCode)
@@ -1768,9 +1889,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         dWin.makeKeyAndOrderFront(nil)
         dWin.makeFirstResponder(vView)
 
+        var sessionRef: WFDSinkSession?
         let session = WFDSinkSession(
             useWifiLAN: useWifiLAN,
             phoneIP: phoneIP,
+            notifyPhoneIP: activeWifiIP ?? phoneIP,
             fps: fps,
             alreadyTriggeredOnPhone: alreadyTriggeredOnPhone,
             displayLayer: vView.displayLayer,
@@ -1784,12 +1907,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             onStatusUpdate: { _ in },
             onSessionEnded: { [weak self] in
                 guard let self = self else { return }
+                guard let endedSession = sessionRef, self.wfdSession === endedSession else { return }
+                let wasWiredUSB = !endedSession.useWifiLAN
+                let wasUserStop = self.userInitiatedStop
                 self.wfdSession = nil
                 self.closeDeXWindowSafely()
                 self.updateToggleUI()
-                self.refreshStatus()
+
+                if wasWiredUSB && !wasUserStop && !self.isSwitchingTransport {
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        if self.detectPhysicalUSBCableSerial() == nil {
+                            // USB-C cable was unplugged mid-session -> automatically hand over to Wireless DeX
+                            let wifiIP = self.activeWifiIP ?? (self.probePhoneAPKOverUDP()?.ip ?? "")
+                            DispatchQueue.main.async {
+                                if !wifiIP.isEmpty {
+                                    self.activeWifiIP = wifiIP
+                                }
+                                self.statusLabel.stringValue = "Đang chuyển sang Không dây..."
+                                self.sendUDPToPhoneAPK(phoneIP: wifiIP, message: "MAC_REQUEST_START")
+                            }
+                            return
+                        }
+                        self.refreshStatus()
+                    }
+                } else {
+                    self.refreshStatus()
+                }
             }
         )
+        sessionRef = session
         session.demuxer.audioPlayer.isMuted = false
         vView.uibc = session.uibc
         self.wfdSession = session
@@ -1815,6 +1961,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         if let closedWin = notification.object as? NSWindow, closedWin == dexWindow {
+            userInitiatedStop = true
             dexWindow = nil
             dexView = nil
             let s = wfdSession
