@@ -28,10 +28,13 @@ import subprocess
 import sys
 import threading
 import time
+import webbrowser
 from pathlib import Path
 from typing import Callable, Optional
 
 from PySide6.QtCore import (
+    QBuffer,
+    QIODevice,
     QMimeData,
     QPoint,
     QRect,
@@ -62,7 +65,10 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
+    QMessageBox,
     QPushButton,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
@@ -945,6 +951,16 @@ class DeXInteractiveWidget(QWidget):
         mods = event.modifiers()
         if mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
             key = event.key()
+            if mods & Qt.KeyboardModifier.ShiftModifier:
+                if key == Qt.Key.Key_S:
+                    self.on_command_shortcut("CAPTURE_SCREENSHOT")
+                    return
+                elif key == Qt.Key.Key_C:
+                    self.on_command_shortcut("PULL_LATEST_IMAGE")
+                    return
+                elif key == Qt.Key.Key_U:
+                    self.on_command_shortcut("HANDOFF_URL_TO_PHONE")
+                    return
             if key == Qt.Key.Key_A:
                 self.on_command_shortcut("SELECT_ALL")
                 return
@@ -1059,6 +1075,11 @@ class BridgeSignals(QObject):
     session_ended = Signal()
     udp_trigger = Signal(str)
     status_updated = Signal()
+    continuity_updated = Signal()
+    incoming_notif = Signal(str)
+    incoming_handoff = Signal(str)
+    incoming_call = Signal(str)
+    toast_message = Signal(str, str)
 
 
 class SamportMainWindow(QMainWindow):
@@ -1070,6 +1091,11 @@ class SamportMainWindow(QMainWindow):
         self.signals.session_ended.connect(self._on_session_ended)
         self.signals.udp_trigger.connect(self._on_udp_trigger)
         self.signals.status_updated.connect(self._update_toggle_ui)
+        self.signals.continuity_updated.connect(self._update_tray_ui)
+        self.signals.incoming_notif.connect(self._process_incoming_notification)
+        self.signals.incoming_handoff.connect(self._process_incoming_handoff_url)
+        self.signals.incoming_call.connect(self._present_incoming_call_dialog)
+        self.signals.toast_message.connect(self._show_tray_toast)
 
         self.wfd_session: Optional[WFDSinkSession] = None
         self.display_win: Optional[QMainWindow] = None
@@ -1087,7 +1113,27 @@ class SamportMainWindow(QMainWindow):
         self.is_switching_transport = False
         self._last_trigger_ts = 0.0
 
+        # Samport Continuity Suite State
+        self.tray_icon: Optional[QSystemTrayIcon] = None
+        self.phone_battery = -1
+        self.phone_charging = False
+        self.phone_dnd = False
+        self.phone_hotspot = False
+        self.phone_call_state = 0
+        self.last_presented_call_state = 0
+        self.phone_caller = ""
+        self.phone_media_title = ""
+        self.phone_media_artist = ""
+        self.proximity_lock_enabled = False
+        self.has_ever_connected_phone = False
+        self.last_phone_seen_ts = 0.0
+        self.did_trigger_proximity_lock = False
+        self._recent_notif_keys: list[str] = []
+        self._last_handoff_url = ""
+        self._last_handoff_ts = 0.0
+
         self._build_launcher_ui()
+        self._build_system_tray()
         self._setup_audio_output()
         self._start_udp_listener()
 
@@ -1568,6 +1614,10 @@ class SamportMainWindow(QMainWindow):
                 self._open_display_window(use_wifi_lan=True, phone_ip=self.active_wifi_ip, already_triggered=True)
         elif msg.startswith("FOLD8_STOP_DEX:"):
             self._stop_session()
+        elif msg.startswith("FOLD8_NOTIF:"):
+            self._process_incoming_notification(msg[len("FOLD8_NOTIF:"):])
+        elif msg.startswith("FOLD8_HANDOFF_URL:"):
+            self._process_incoming_handoff_url(msg[len("FOLD8_HANDOFF_URL:"):])
 
     def _periodic_check(self) -> None:
         def worker() -> None:
@@ -1591,6 +1641,11 @@ class SamportMainWindow(QMainWindow):
                     return
                 if self.wfd_session.wfd_mode == 0:
                     self._poll_phone_display_size()
+            elif usb_serial:
+                self.active_serial = usb_serial
+                run_adb(["forward", "tcp:7240", "tcp:7240"], usb_serial)
+
+            self._poll_continuity_state()
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1649,11 +1704,25 @@ class SamportMainWindow(QMainWindow):
         ).start()
 
     def _handle_command_shortcut(self, action: str) -> None:
-        if action in ("SELECT_ALL", "UNDO", "REDO"):
+        if action == "CAPTURE_SCREENSHOT":
+            self._capture_screenshot_to_clipboard()
+            return
+        elif action == "PULL_LATEST_IMAGE":
+            self._pull_latest_image_to_clipboard()
+            return
+        elif action == "HANDOFF_URL_TO_PHONE":
+            self._handoff_url_to_phone()
+            return
+        elif action in ("SELECT_ALL", "UNDO", "REDO"):
             threading.Thread(target=lambda: self.send_daemon_cmd_sync(action), daemon=True).start()
         elif action == "PASTE":
             cb = QGuiApplication.clipboard()
             text = cb.text() if cb else ""
+            if not text and cb is not None:
+                img = cb.image()
+                if not img.isNull():
+                    self._paste_qimage_to_phone(img)
+                    return
             if text:
                 b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
                 threading.Thread(
@@ -1701,6 +1770,446 @@ class SamportMainWindow(QMainWindow):
                         pass
 
         threading.Thread(target=upload_worker, daemon=True).start()
+
+    # -----------------------------------------------------------------------
+    # Samport Continuity Suite (System Tray, Auto-OTP, Screenshot/Image Clipboard, Calls, Media & Web Handoff)
+    # -----------------------------------------------------------------------
+
+    def _build_system_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(self)
+        icon_path = find_resource("samport-icon.png")
+        if icon_path.exists():
+            tray.setIcon(QIcon(str(icon_path)))
+        tray.setToolTip("Samport Continuity Suite")
+
+        menu = QMenu(self)
+        self.act_header = QAction(tr("Galaxy Z Fold8 • Đang chờ kết nối", "Galaxy Z Fold8 • Waiting for phone"), self)
+        self.act_header.setEnabled(False)
+        menu.addAction(self.act_header)
+
+        act_show = QAction(tr("🖥 Mở bảng điều khiển Samport", "🖥 Open Samport Control Panel"), self)
+        act_show.triggered.connect(lambda: (self.showNormal(), self.raise_(), self.activateWindow()))
+        menu.addAction(act_show)
+
+        menu.addSeparator()
+
+        act_dex = QAction(tr("🚀 Bật / Tắt Samsung DeX (1080p60)", "🚀 Toggle Samsung DeX (1080p60)"), self)
+        act_dex.triggered.connect(lambda: (setattr(self, "selected_wfd_mode", 2), self._update_toggle_ui(), self._on_toggle_clicked()))
+        menu.addAction(act_dex)
+
+        act_mirror_out = QAction(tr("📱 Chiếu màn hình Fold8 (Màn ngoài)", "📱 Phone Mirror (Cover Screen)"), self)
+        act_mirror_out.triggered.connect(lambda: (setattr(self, "selected_wfd_mode", 0), self._switch_fold_screen(False), self._start_session() if self.wfd_session is None else None))
+        menu.addAction(act_mirror_out)
+
+        act_mirror_in = QAction(tr("📖 Chiếu màn hình Fold8 (Màn trong)", "📖 Phone Mirror (Inner Screen)"), self)
+        act_mirror_in.triggered.connect(lambda: (setattr(self, "selected_wfd_mode", 0), self._switch_fold_screen(True), self._start_session() if self.wfd_session is None else None))
+        menu.addAction(act_mirror_in)
+
+        menu.addSeparator()
+
+        self.act_now_playing = QAction(tr("🎵 Điều khiển Nhạc trên Fold8", "🎵 Fold8 Media Controls"), self)
+        self.act_now_playing.setEnabled(False)
+        menu.addAction(self.act_now_playing)
+
+        act_play = QAction(tr("⏯ Phát / Tạm dừng (Play / Pause)", "⏯ Play / Pause"), self)
+        act_play.triggered.connect(lambda: threading.Thread(target=lambda: self.send_daemon_cmd_sync("MEDIA_CTRL:PLAY_PAUSE"), daemon=True).start())
+        menu.addAction(act_play)
+
+        act_next = QAction(tr("⏭ Bài tiếp theo (Next Track)", "⏭ Next Track"), self)
+        act_next.triggered.connect(lambda: threading.Thread(target=lambda: self.send_daemon_cmd_sync("MEDIA_CTRL:NEXT"), daemon=True).start())
+        menu.addAction(act_next)
+
+        act_prev = QAction(tr("⏮ Bài trước đó (Previous Track)", "⏮ Previous Track"), self)
+        act_prev.triggered.connect(lambda: threading.Thread(target=lambda: self.send_daemon_cmd_sync("MEDIA_CTRL:PREV"), daemon=True).start())
+        menu.addAction(act_prev)
+
+        menu.addSeparator()
+
+        act_scrn = QAction(tr("📸 Chụp màn hình Fold8 vào Clipboard (Ctrl+Shift+S)", "📸 Capture Fold8 Screenshot to Clipboard (Ctrl+Shift+S)"), self)
+        act_scrn.triggered.connect(self._capture_screenshot_to_clipboard)
+        menu.addAction(act_scrn)
+
+        act_pull_img = QAction(tr("🖼 Lấy ảnh vừa chụp từ Fold8 vào Clipboard (Ctrl+Shift+C)", "🖼 Pull Latest Fold8 Photo to Clipboard (Ctrl+Shift+C)"), self)
+        act_pull_img.triggered.connect(self._pull_latest_image_to_clipboard)
+        menu.addAction(act_pull_img)
+
+        act_push_img = QAction(tr("📤 Gửi ảnh trong Clipboard PC sang Fold8", "📤 Send PC Clipboard Image to Fold8"), self)
+        act_push_img.triggered.connect(self._send_clipboard_image_menu)
+        menu.addAction(act_push_img)
+
+        menu.addSeparator()
+
+        act_handoff = QAction(tr("🌐 Mở Link trong Clipboard PC trên Fold8 (Ctrl+Shift+U)", "🌐 Open PC Clipboard URL on Fold8 (Ctrl+Shift+U)"), self)
+        act_handoff.triggered.connect(self._handoff_url_to_phone)
+        menu.addAction(act_handoff)
+
+        act_pull_url = QAction(tr("📲 Mở trang web đang xem từ Fold8 lên PC", "📲 Open Active Fold8 Web Page on PC"), self)
+        act_pull_url.triggered.connect(self._pull_browser_url_from_phone)
+        menu.addAction(act_pull_url)
+
+        menu.addSeparator()
+
+        self.act_hotspot = QAction(tr("📡 Điểm phát sóng 5G (Instant Hotspot)", "📡 5G Instant Wi-Fi Hotspot"), self)
+        self.act_hotspot.setCheckable(True)
+        self.act_hotspot.triggered.connect(self._toggle_hotspot_menu)
+        menu.addAction(self.act_hotspot)
+
+        self.act_dnd = QAction(tr("🌙 Không làm phiền (Do Not Disturb)", "🌙 Do Not Disturb (Focus Sync)"), self)
+        self.act_dnd.setCheckable(True)
+        self.act_dnd.triggered.connect(self._toggle_dnd_menu)
+        menu.addAction(self.act_dnd)
+
+        act_ring = QAction(tr("🔔 Đổ chuông tìm điện thoại (Find My Fold8)", "🔔 Ring My Fold8 at Max Volume"), self)
+        act_ring.triggered.connect(self._ring_phone_menu)
+        menu.addAction(act_ring)
+
+        self.act_prox_lock = QAction(tr("🔒 Tự động khóa PC khi cầm điện thoại đi xa", "🔒 Auto-Lock PC When Fold8 Leaves Proximity"), self)
+        self.act_prox_lock.setCheckable(True)
+        self.act_prox_lock.triggered.connect(self._toggle_proximity_lock_menu)
+        menu.addAction(self.act_prox_lock)
+
+        menu.addSeparator()
+
+        act_quit = QAction(tr("Thoát Samport", "Quit Samport"), self)
+        act_quit.triggered.connect(QApplication.instance().quit)
+        menu.addAction(act_quit)
+
+        tray.setContextMenu(menu)
+        tray.show()
+        self.tray_icon = tray
+
+    def _update_tray_ui(self) -> None:
+        if self.tray_icon is None:
+            return
+        if self.phone_battery >= 0:
+            bolt = " ⚡" if self.phone_charging else ""
+            self.tray_icon.setToolTip(f"Samport • Galaxy Z Fold8 ({self.phone_battery}%{bolt})")
+            charge_txt = tr(" (Đang sạc)", " (Charging)") if self.phone_charging else ""
+            self.act_header.setText(f"Galaxy Z Fold8 • Pin {self.phone_battery}%{charge_txt}")
+        else:
+            self.tray_icon.setToolTip("Samport Continuity Suite")
+            self.act_header.setText(tr("Galaxy Z Fold8 • Chưa kết nối", "Galaxy Z Fold8 • Disconnected"))
+
+        if self.phone_media_title:
+            artist = f" — {self.phone_media_artist}" if self.phone_media_artist else ""
+            self.act_now_playing.setText(f"🎵 {self.phone_media_title}{artist}")
+        else:
+            self.act_now_playing.setText(tr("🎵 Điều khiển Nhạc trên Fold8", "🎵 Fold8 Media Controls"))
+
+        self.act_hotspot.setChecked(self.phone_hotspot)
+        self.act_dnd.setChecked(self.phone_dnd)
+        self.act_prox_lock.setChecked(self.proximity_lock_enabled)
+
+    def _show_tray_toast(self, title: str, message: str) -> None:
+        if self.tray_icon is not None:
+            self.tray_icon.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, 4500)
+
+    def _decode_b64_utf8(self, b64: str) -> str:
+        if not b64:
+            return ""
+        try:
+            return base64.b64decode(b64).decode("utf-8", errors="replace")
+        except Exception:
+            return ""
+
+    def _poll_continuity_state(self) -> None:
+        now = time.monotonic()
+        resp = self.send_daemon_cmd_sync("GET_CONTINUITY_STATE")
+        if not resp or not resp.startswith("STATE:"):
+            if self.last_phone_seen_ts > 0 and (now - self.last_phone_seen_ts) > 10.0:
+                self.phone_battery = -1
+                self.signals.continuity_updated.emit()
+            if (
+                self.proximity_lock_enabled
+                and self.has_ever_connected_phone
+                and not self.did_trigger_proximity_lock
+                and self.last_phone_seen_ts > 0
+                and (now - self.last_phone_seen_ts) > 30.0
+            ):
+                self.did_trigger_proximity_lock = True
+                self._lock_pc_screen_now()
+            return
+
+        self.last_phone_seen_ts = now
+        self.has_ever_connected_phone = True
+        self.did_trigger_proximity_lock = False
+
+        parts = resp[len("STATE:"):].split(":")
+        if len(parts) < 8:
+            return
+        try:
+            self.phone_battery = int(parts[0])
+        except Exception:
+            self.phone_battery = -1
+        self.phone_charging = parts[1] == "1"
+        self.phone_dnd = parts[2] == "1"
+        self.phone_hotspot = parts[3] == "1"
+        try:
+            call_st = int(parts[4])
+        except Exception:
+            call_st = 0
+        caller = self._decode_b64_utf8(parts[5])
+        self.phone_media_title = self._decode_b64_utf8(parts[6])
+        self.phone_media_artist = self._decode_b64_utf8(parts[7])
+        pending_notif_b64 = parts[9] if len(parts) >= 10 else ""
+        pending_handoff_b64 = parts[10] if len(parts) >= 11 else ""
+
+        self.signals.continuity_updated.emit()
+
+        if pending_notif_b64:
+            payload = self._decode_b64_utf8(pending_notif_b64)
+            if payload:
+                self.signals.incoming_notif.emit(payload)
+        if pending_handoff_b64:
+            self.signals.incoming_handoff.emit(pending_handoff_b64)
+
+        prev_call = self.last_presented_call_state
+        self.phone_call_state = call_st
+        self.phone_caller = caller
+        self.last_presented_call_state = call_st
+        if call_st == 1 and prev_call != 1:
+            self.signals.incoming_call.emit(caller)
+
+    def _process_incoming_notification(self, payload: str) -> None:
+        parts = payload.split(":")
+        if len(parts) < 3:
+            return
+        app_label = self._decode_b64_utf8(parts[0])
+        title = self._decode_b64_utf8(parts[1])
+        text = self._decode_b64_utf8(parts[2])
+        otp = self._decode_b64_utf8(parts[3]) if len(parts) >= 4 else ""
+
+        dedup_key = f"{app_label}|{title}|{text}|{otp}"
+        if dedup_key in self._recent_notif_keys:
+            return
+        self._recent_notif_keys.append(dedup_key)
+        if len(self._recent_notif_keys) > 30:
+            self._recent_notif_keys.pop(0)
+
+        if otp:
+            cb = QGuiApplication.clipboard()
+            if cb is not None:
+                cb.setText(otp)
+            self.status_lbl.setText(tr(f"🔑 Đã tự copy OTP: {otp}", f"🔑 Auto-copied OTP: {otp}"))
+            self._show_tray_toast(
+                tr(f"🔑 Đã tự động copy mã OTP: {otp}", f"🔑 Auto-Copied OTP Code: {otp}"),
+                f"{app_label} — {title}: {text}",
+            )
+        else:
+            hdr = f"{app_label} — {title}" if app_label else title
+            self._show_tray_toast(hdr, text)
+
+    def _process_incoming_handoff_url(self, b64_url: str) -> None:
+        url = self._decode_b64_utf8(b64_url).strip()
+        if not url:
+            return
+        now = time.monotonic()
+        if url == self._last_handoff_url and (now - self._last_handoff_ts) < 4.0:
+            return
+        self._last_handoff_url = url
+        self._last_handoff_ts = now
+        webbrowser.open(url)
+        self._show_tray_toast(
+            tr("🌐 Đã mở liên kết từ Galaxy Z Fold8", "🌐 Opened Link from Galaxy Z Fold8"),
+            url,
+        )
+
+    def _present_incoming_call_dialog(self, caller: str) -> None:
+        disp = caller or tr("Số đang gọi đến", "Incoming Caller")
+        box = QMessageBox(self)
+        box.setWindowTitle(tr("📞 Cuộc gọi đến trên Galaxy Z Fold8", "📞 Incoming Call on Galaxy Z Fold8"))
+        box.setText(tr(f"Người gọi: {disp}\nBạn muốn xử lý cuộc gọi này như thế nào?", f"Caller: {disp}\nHow would you like to handle this call?"))
+        btn_ans = box.addButton(tr("📞 Nghe máy (Loa ngoài)", "📞 Answer (Speakerphone)"), QMessageBox.ButtonRole.AcceptRole)
+        btn_rej = box.addButton(tr("📵 Từ chối cuộc gọi", "📵 Reject Call"), QMessageBox.ButtonRole.DestructiveRole)
+        btn_sms = box.addButton(tr("💬 Từ chối & Nhắn SMS bận", "💬 Reject & Send Busy SMS"), QMessageBox.ButtonRole.ActionRole)
+        box.addButton(tr("Đóng", "Dismiss"), QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked == btn_ans:
+            threading.Thread(target=lambda: self.send_daemon_cmd_sync("CALL_ACTION:ANSWER_SPEAKER"), daemon=True).start()
+        elif clicked == btn_rej:
+            threading.Thread(target=lambda: self.send_daemon_cmd_sync("CALL_ACTION:REJECT"), daemon=True).start()
+        elif clicked == btn_sms:
+            threading.Thread(target=lambda: self.send_daemon_cmd_sync("CALL_ACTION:REJECT_SMS"), daemon=True).start()
+
+    def _request_phone_binary_image(self, magic4: bytes) -> Optional[bytes]:
+        for host in self._daemon_target_hosts():
+            try:
+                with socket.create_connection((host, 7240), timeout=4.0) as s:
+                    s.sendall(magic4)
+                    hdr = bytearray()
+                    while len(hdr) < 8:
+                        c = s.recv(8 - len(hdr))
+                        if not c:
+                            break
+                        hdr.extend(c)
+                    if len(hdr) < 8 or bytes(hdr[:4]) != b"OKIM":
+                        continue
+                    length = struct.unpack(">I", bytes(hdr[4:8]))[0]
+                    if length <= 64 or length > 35 * 1024 * 1024:
+                        continue
+                    buf = bytearray()
+                    while len(buf) < length:
+                        chunk = s.recv(min(65536, length - len(buf)))
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                    if len(buf) == length:
+                        return bytes(buf)
+            except Exception:
+                pass
+        return None
+
+    def _capture_screenshot_to_clipboard(self) -> None:
+        self.status_lbl.setText(tr("📸 Đang chụp màn hình Fold8...", "📸 Capturing Fold8 screenshot..."))
+
+        def worker() -> None:
+            raw = self._request_phone_binary_image(b"SCRN")
+            if not raw:
+                return
+            img = QImage.fromData(raw)
+            if not img.isNull():
+                QTimer.singleShot(
+                    0,
+                    lambda: (
+                        QGuiApplication.clipboard().setImage(img),
+                        self.status_lbl.setText(tr("📸 Đã copy ảnh chụp màn hình Fold8!", "📸 Fold8 screenshot copied!")),
+                        self._show_tray_toast(
+                            tr("📸 Đã chụp màn hình Fold8 vào Clipboard!", "📸 Fold8 Screenshot Copied to Clipboard!"),
+                            tr("Nhấn Ctrl+V để dán ngay vào Zalo, Messenger, Word...", "Press Ctrl+V to paste into any app"),
+                        ),
+                    ),
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _pull_latest_image_to_clipboard(self) -> None:
+        self.status_lbl.setText(tr("🖼 Đang lấy ảnh mới nhất từ Fold8...", "🖼 Pulling latest image from Fold8..."))
+
+        def worker() -> None:
+            raw = self._request_phone_binary_image(b"GIMG")
+            if not raw:
+                return
+            img = QImage.fromData(raw)
+            if not img.isNull():
+                QTimer.singleShot(
+                    0,
+                    lambda: (
+                        QGuiApplication.clipboard().setImage(img),
+                        self.status_lbl.setText(tr("🖼 Đã copy ảnh từ Fold8 vào Clipboard!", "🖼 Fold8 photo copied to Clipboard!")),
+                        self._show_tray_toast(
+                            tr("🖼 Đã lấy ảnh mới nhất từ Fold8 vào Clipboard!", "🖼 Latest Fold8 Photo Copied to Clipboard!"),
+                            tr("Nhấn Ctrl+V để dán ngay vào ứng dụng trên PC", "Press Ctrl+V to paste into any app"),
+                        ),
+                    ),
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _send_clipboard_image_menu(self) -> None:
+        cb = QGuiApplication.clipboard()
+        if cb is not None and not cb.image().isNull():
+            self._paste_qimage_to_phone(cb.image())
+
+    def _paste_qimage_to_phone(self, img: QImage) -> None:
+        qbuf = QBuffer()
+        qbuf.open(QIODevice.OpenModeFlag.WriteOnly)
+        img.save(qbuf, "PNG")
+        png_bytes = bytes(qbuf.data())
+        if not png_bytes:
+            return
+
+        def worker() -> None:
+            for host in self._daemon_target_hosts():
+                try:
+                    with socket.create_connection((host, 7240), timeout=4.0) as s:
+                        s.sendall(b"PIMG" + struct.pack(">I", len(png_bytes)) + png_bytes)
+                        resp = s.recv(512).decode("utf-8", errors="replace")
+                        if resp.startswith("OK:"):
+                            self.signals.toast_message.emit(
+                                tr("📤 Đã gửi ảnh từ Clipboard PC sang Fold8!", "📤 Sent PC Clipboard Image to Fold8!"),
+                                tr("Đã lưu vào Bộ sưu tập (Pictures/Samport) & Download", "Saved to Gallery (Pictures/Samport) & Download"),
+                            )
+                            break
+                except Exception:
+                    pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _handoff_url_to_phone(self) -> None:
+        cb = QGuiApplication.clipboard()
+        url = cb.text().strip() if cb else ""
+        if not (url.startswith("https://") or url.startswith("http://")):
+            self._show_tray_toast(
+                tr("Hãy copy URL (http/https) vào Clipboard trước", "Copy a URL to Clipboard first"),
+                tr("Nhấn Ctrl+C vào thanh địa chỉ trình duyệt rồi bấm Ctrl+Shift+U", "Copy browser address bar URL then press Ctrl+Shift+U"),
+            )
+            return
+        b64 = base64.b64encode(url.encode("utf-8")).decode("ascii")
+        threading.Thread(
+            target=lambda: (
+                self.send_daemon_cmd_sync(f"OPEN_URL:{b64}"),
+                self.signals.toast_message.emit(
+                    tr("🌐 Đã mở trang web trên Galaxy Z Fold8!", "🌐 Opened Web Page on Galaxy Z Fold8!"),
+                    url,
+                ),
+            ),
+            daemon=True,
+        ).start()
+
+    def _pull_browser_url_from_phone(self) -> None:
+        def worker() -> None:
+            resp = self.send_daemon_cmd_sync("GET_BROWSER_URL")
+            if resp and resp.startswith("BROWSER_URL:"):
+                url = self._decode_b64_utf8(resp[len("BROWSER_URL:"):]).strip()
+                if url:
+                    webbrowser.open(url)
+                    self.signals.toast_message.emit(
+                        tr("📲 Đã mở trang web từ Fold8 lên PC!", "📲 Opened Fold8 Web Page on PC!"),
+                        url,
+                    )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _toggle_hotspot_menu(self) -> None:
+        val = "0" if self.phone_hotspot else "1"
+        self.phone_hotspot = not self.phone_hotspot
+        self._update_tray_ui()
+        threading.Thread(target=lambda: self.send_daemon_cmd_sync(f"TOGGLE_HOTSPOT:{val}"), daemon=True).start()
+
+    def _toggle_dnd_menu(self) -> None:
+        val = "0" if self.phone_dnd else "1"
+        self.phone_dnd = not self.phone_dnd
+        self._update_tray_ui()
+        threading.Thread(target=lambda: self.send_daemon_cmd_sync(f"SET_DND:{val}"), daemon=True).start()
+
+    def _ring_phone_menu(self) -> None:
+        threading.Thread(
+            target=lambda: (
+                self.send_daemon_cmd_sync("RING_PHONE:AUTO"),
+                self.signals.toast_message.emit(
+                    tr("🔔 Đã gửi lệnh đổ chuông tìm Galaxy Z Fold8!", "🔔 Triggered Find My Fold8 Ring!"),
+                    tr("Nhấn lại mục này để tắt chuông sớm", "Click again to stop ringing early"),
+                ),
+            ),
+            daemon=True,
+        ).start()
+
+    def _toggle_proximity_lock_menu(self) -> None:
+        self.proximity_lock_enabled = not self.proximity_lock_enabled
+        self.did_trigger_proximity_lock = False
+        self._update_tray_ui()
+
+    def _lock_pc_screen_now(self) -> None:
+        try:
+            if platform.system() == "Windows":
+                subprocess.Popen(["rundll32.exe", "user32.dll,LockWorkStation"])
+            else:
+                subprocess.Popen(["loginctl", "lock-session"])
+        except Exception:
+            pass
 
 
 def main() -> None:

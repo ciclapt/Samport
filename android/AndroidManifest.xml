@@ -37,6 +37,28 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ShareToMacActivity"
+            android:label="Mở trên Mac / PC (Samport)"
+            android:exported="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".SamportNotificationService"
+            android:label="Samport Notification &amp; OTP Sync"
+            android:exported="true"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
         <service
             android:name=".DeXBridgeService"
             android:exported="false"

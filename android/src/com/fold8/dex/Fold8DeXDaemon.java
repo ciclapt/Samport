@@ -11,9 +11,14 @@ import android.view.MotionEvent;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.FileReader;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.lang.reflect.Field;
@@ -24,6 +29,8 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Lightweight UID 2000 (shell) local & LAN daemon:
@@ -60,10 +67,27 @@ public final class Fold8DeXDaemon {
     private static volatile int sSavedMusicVolume = -1;
     private static volatile boolean sDeviceStateOverridden = false;
 
+    // Samport Continuity Suite volatile telemetry & queues
+    private static volatile int sBatteryPct = 100;
+    private static volatile int sIsCharging = 0;
+    private static volatile int sDndActive = 0;
+    private static volatile int sHotspotActive = 0;
+    private static volatile int sCallState = 0; // 0 = IDLE, 1 = RINGING, 2 = OFFHOOK
+    private static volatile String sCallerNumber = "";
+    private static volatile String sMediaTitle = "";
+    private static volatile String sMediaArtist = "";
+    private static volatile int sMediaPlaying = 0;
+    private static volatile String sPendingNotifPayload = "";
+    private static volatile String sPendingHandoffUrlB64 = "";
+    private static volatile boolean sIsRingingFindPhone = false;
+    private static final Object sQueueLock = new Object();
+    private static final Pattern URL_EXTRACT_PATTERN = Pattern.compile("(https?://[^\\s\"'<>]+)");
+
     public static void main(String[] args) {
         System.out.println("[Fold8DeXDaemon] Starting on UDP :" + DAEMON_PORT + " and TCP :" + TCP_PORT);
         initReflectionHandles();
         startTcpServerThread();
+        startContinuityMonitorThread();
 
         try (DatagramSocket socket = new DatagramSocket(DAEMON_PORT, InetAddress.getByName("0.0.0.0"))) {
             byte[] buf = new byte[65507];
@@ -192,6 +216,55 @@ public final class Fold8DeXDaemon {
                 String cmd = br.readLine();
                 String reply = (cmd != null) ? handleCommand(cmd.trim()) : "ERR:EMPTY";
                 out.write((reply + "\n").getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                return;
+            }
+
+            if ("SCRN".equals(header)) {
+                // 1-Click Native Screenshot (Cmd+Shift+S) -> stream lossless PNG bytes back to Mac/PC Clipboard
+                int displayId = getDeXDisplayId();
+                byte[] pngBytes = captureDisplayPngBytes(displayId);
+                DataOutputStream dos = new DataOutputStream(out);
+                if (pngBytes != null && pngBytes.length > 64) {
+                    dos.writeBytes("OKIM");
+                    dos.writeInt(pngBytes.length);
+                    dos.write(pngBytes);
+                } else {
+                    dos.writeBytes("ERIM");
+                    dos.writeInt(0);
+                }
+                dos.flush();
+                return;
+            }
+
+            if ("GIMG".equals(header)) {
+                // Get latest Screenshot / Copied Image from Fold8 -> stream bytes to Mac/PC Clipboard
+                byte[] imgBytes = readLatestPhoneImageBytes();
+                DataOutputStream dos = new DataOutputStream(out);
+                if (imgBytes != null && imgBytes.length > 64) {
+                    dos.writeBytes("OKIM");
+                    dos.writeInt(imgBytes.length);
+                    dos.write(imgBytes);
+                } else {
+                    dos.writeBytes("ERIM");
+                    dos.writeInt(0);
+                }
+                dos.flush();
+                return;
+            }
+
+            if ("PIMG".equals(header)) {
+                // Paste Image from Mac/PC Clipboard onto Fold8
+                int imgLen = in.readInt();
+                if (imgLen <= 0 || imgLen > 50 * 1024 * 1024) {
+                    out.write("ERR:BAD_IMG_LEN\n".getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                    return;
+                }
+                byte[] imgBytes = new byte[imgLen];
+                in.readFully(imgBytes);
+                String savedPath = saveAndPasteClipboardImageOnPhone(imgBytes);
+                out.write(("OK:" + savedPath + "\n").getBytes(StandardCharsets.UTF_8));
                 out.flush();
                 return;
             }
@@ -462,6 +535,92 @@ public final class Fold8DeXDaemon {
                 }
             }
             return "OK:COMMITTED";
+        }
+        if ("GET_CONTINUITY_STATE".equals(cmd)) {
+            String notif;
+            String handoff;
+            synchronized (sQueueLock) {
+                notif = sPendingNotifPayload;
+                sPendingNotifPayload = "";
+                handoff = sPendingHandoffUrlB64;
+                sPendingHandoffUrlB64 = "";
+            }
+            return "STATE:" + sBatteryPct + ":" + sIsCharging + ":" + sDndActive + ":" + sHotspotActive
+                    + ":" + sCallState + ":" + encodeBase64Utf8(sCallerNumber)
+                    + ":" + encodeBase64Utf8(sMediaTitle) + ":" + encodeBase64Utf8(sMediaArtist)
+                    + ":" + sMediaPlaying
+                    + ":" + encodeBase64Utf8(notif)
+                    + ":" + (handoff != null ? handoff : "");
+        }
+        if (cmd.startsWith("PUSH_NOTIF:")) {
+            String payload = cmd.substring("PUSH_NOTIF:".length()).trim();
+            if (!payload.isEmpty()) {
+                synchronized (sQueueLock) {
+                    sPendingNotifPayload = payload;
+                }
+            }
+            return "OK:NOTIF_QUEUED";
+        }
+        if (cmd.startsWith("PUSH_HANDOFF_URL:")) {
+            String b64Url = cmd.substring("PUSH_HANDOFF_URL:".length()).trim();
+            if (!b64Url.isEmpty()) {
+                synchronized (sQueueLock) {
+                    sPendingHandoffUrlB64 = b64Url;
+                }
+            }
+            return "OK:HANDOFF_QUEUED";
+        }
+        if (cmd.startsWith("TOGGLE_HOTSPOT:")) {
+            String val = cmd.substring("TOGGLE_HOTSPOT:".length()).trim();
+            boolean enable = "1".equals(val) || ("AUTO".equalsIgnoreCase(val) && sHotspotActive == 0);
+            setWifiHotspotEnabled(enable);
+            return "OK:HOTSPOT:" + (enable ? 1 : 0);
+        }
+        if (cmd.startsWith("SET_DND:")) {
+            String val = cmd.substring("SET_DND:".length()).trim();
+            boolean enable = "1".equals(val) || ("AUTO".equalsIgnoreCase(val) && sDndActive == 0);
+            setDoNotDisturbEnabled(enable);
+            return "OK:DND:" + (enable ? 1 : 0);
+        }
+        if (cmd.startsWith("RING_PHONE:")) {
+            String val = cmd.substring("RING_PHONE:".length()).trim();
+            boolean startRing = "1".equals(val) || ("AUTO".equalsIgnoreCase(val) && !sIsRingingFindPhone);
+            triggerFindMyPhoneRing(startRing);
+            return "OK:RING:" + (startRing ? 1 : 0);
+        }
+        if (cmd.startsWith("MEDIA_CTRL:")) {
+            String action = cmd.substring("MEDIA_CTRL:".length()).trim().toUpperCase();
+            int kc = 85; // KEYCODE_MEDIA_PLAY_PAUSE
+            if ("NEXT".equals(action)) kc = 87;
+            else if ("PREV".equals(action)) kc = 88;
+            else if ("VOL_UP".equals(action)) kc = 24;
+            else if ("VOL_DOWN".equals(action)) kc = 25;
+            sendKeyTapOnDisplay(0, kc, 0);
+            return "OK:MEDIA_CTRL:" + action;
+        }
+        if (cmd.startsWith("CALL_ACTION:")) {
+            String action = cmd.substring("CALL_ACTION:".length()).trim().toUpperCase();
+            handleIncomingCallAction(action);
+            return "OK:CALL_ACTION:" + action;
+        }
+        if (cmd.startsWith("OPEN_URL:")) {
+            String b64 = cmd.substring("OPEN_URL:".length()).trim();
+            String url = decodeBase64Utf8(b64).trim();
+            if (!url.isEmpty()) {
+                if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                    url = "https://" + url;
+                }
+                final String safeUrl = url.replace("\"", "");
+                new Thread(() -> {
+                    runShell("input keyevent 224; am start -a android.intent.action.VIEW -d \"" + safeUrl + "\" >/dev/null 2>&1");
+                }).start();
+                return "OK:OPENED_URL";
+            }
+            return "ERR:EMPTY_URL";
+        }
+        if ("GET_BROWSER_URL".equals(cmd)) {
+            String url = detectActivePhoneUrl();
+            return "BROWSER_URL:" + encodeBase64Utf8(url);
         }
         return "ERR:UNKNOWN";
     }
@@ -847,6 +1006,311 @@ public final class Fold8DeXDaemon {
             t.printStackTrace();
         }
         return "";
+    }
+
+    // -----------------------------------------------------------------------
+    // Samport Continuity Suite Engine (Telemetry, Calls, Media, Hotspot, DND, Screenshot & Image Clipboard)
+    // -----------------------------------------------------------------------
+
+    private static void startContinuityMonitorThread() {
+        Thread t = new Thread(() -> {
+            try {
+                // Auto-grant NotificationListenerService permission to Samport APK
+                runShell("cmd notification allow_listener com.fold8.dex/com.fold8.dex.SamportNotificationService >/dev/null 2>&1");
+            } catch (Throwable ignored) {}
+
+            int tick = 0;
+            while (true) {
+                try {
+                    updateFastSysfsTelemetry();
+                    if (tick % 2 == 0) {
+                        updateDndAndCallAndMediaTelemetry();
+                    }
+                    tick++;
+                    Thread.sleep(1500);
+                } catch (Throwable ignored) {
+                    try { Thread.sleep(2000); } catch (InterruptedException ignored2) {}
+                }
+            }
+        }, "SamportContinuityMonitor");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static String readFirstLineFast(String path) {
+        File f = new File(path);
+        if (!f.exists() || !f.canRead()) return "";
+        try (BufferedReader br = new BufferedReader(new FileReader(f))) {
+            String line = br.readLine();
+            return line != null ? line.trim() : "";
+        } catch (Throwable e) {
+            return "";
+        }
+    }
+
+    private static void updateFastSysfsTelemetry() {
+        String cap = readFirstLineFast("/sys/class/power_supply/battery/capacity");
+        if (!cap.isEmpty()) {
+            try {
+                int v = Integer.parseInt(cap);
+                if (v >= 0 && v <= 100) sBatteryPct = v;
+            } catch (Throwable ignored) {}
+        }
+        String st = readFirstLineFast("/sys/class/power_supply/battery/status").toLowerCase();
+        if (!st.isEmpty()) {
+            sIsCharging = (st.contains("charging") || st.contains("full")) ? 1 : 0;
+        }
+        boolean apUp = "up".equalsIgnoreCase(readFirstLineFast("/sys/class/net/swlan0/operstate"))
+                || "up".equalsIgnoreCase(readFirstLineFast("/sys/class/net/ap0/operstate"))
+                || "up".equalsIgnoreCase(readFirstLineFast("/sys/class/net/wlan1/operstate"));
+        sHotspotActive = apUp ? 1 : 0;
+    }
+
+    private static void updateDndAndCallAndMediaTelemetry() {
+        try {
+            String zen = runShell("settings get global zen_mode").trim();
+            if (!zen.isEmpty()) {
+                int z = Integer.parseInt(zen);
+                sDndActive = (z > 0) ? 1 : 0;
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            String callOut = runShell("dumpsys telephony.registry | grep -E 'mCallState=|mCallIncomingNumber=' | head -n 4");
+            int foundState = 0;
+            String foundNum = "";
+            for (String token : callOut.split("\\s+")) {
+                if (token.startsWith("mCallState=")) {
+                    try {
+                        int st = Integer.parseInt(token.substring("mCallState=".length()).trim());
+                        if (st > foundState) foundState = st;
+                    } catch (Throwable ignored) {}
+                } else if (token.startsWith("mCallIncomingNumber=")) {
+                    String num = token.substring("mCallIncomingNumber=".length()).trim();
+                    if (!num.isEmpty()) foundNum = num;
+                }
+            }
+            sCallState = foundState;
+            if (foundState == 1) {
+                sCallerNumber = foundNum.isEmpty() ? "Cuộc gọi đến (Fold8)" : foundNum;
+            } else if (foundState == 0) {
+                sCallerNumber = "";
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            String mediaOut = runShell("dumpsys media_session | grep -E 'state=PlaybackState|description=' | head -n 6");
+            int playing = 0;
+            if (mediaOut.contains("state=3") || mediaOut.contains("state=PLAYING")) {
+                playing = 1;
+            }
+            String title = "";
+            String artist = "";
+            int descIdx = mediaOut.indexOf("description=");
+            if (descIdx >= 0) {
+                String sub = mediaOut.substring(descIdx + "description=".length()).trim();
+                String[] parts = sub.split(",");
+                if (parts.length >= 1) title = parts[0].trim();
+                if (parts.length >= 2) artist = parts[1].trim();
+            }
+            sMediaPlaying = playing;
+            if (!title.isEmpty() && !"null".equalsIgnoreCase(title)) {
+                sMediaTitle = title;
+                sMediaArtist = (!"null".equalsIgnoreCase(artist)) ? artist : "";
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void setWifiHotspotEnabled(boolean enable) {
+        sHotspotActive = enable ? 1 : 0;
+        new Thread(() -> {
+            if (enable) {
+                runShell("cmd connectivity start-tethering wifi >/dev/null 2>&1 || cmd wifi start-softap >/dev/null 2>&1");
+            } else {
+                runShell("cmd connectivity stop-tethering wifi >/dev/null 2>&1; cmd wifi stop-softap >/dev/null 2>&1");
+            }
+        }, "SamportHotspotToggle").start();
+    }
+
+    private static void setDoNotDisturbEnabled(boolean enable) {
+        sDndActive = enable ? 1 : 0;
+        new Thread(() -> {
+            if (enable) {
+                runShell("cmd notification set_dnd priority >/dev/null 2>&1 || settings put global zen_mode 1");
+            } else {
+                runShell("cmd notification set_dnd off >/dev/null 2>&1; settings put global zen_mode 0");
+            }
+        }, "SamportDndToggle").start();
+    }
+
+    private static void triggerFindMyPhoneRing(boolean startRing) {
+        if (!startRing) {
+            sIsRingingFindPhone = false;
+            return;
+        }
+        if (sIsRingingFindPhone) return;
+        sIsRingingFindPhone = true;
+        new Thread(() -> {
+            saveOriginalMusicVolumeIfNeeded();
+            runShell("cmd media_session volume --stream 3 --set 15 >/dev/null 2>&1; cmd media_session volume --stream 2 --set 15 >/dev/null 2>&1");
+            for (int i = 0; i < 6 && sIsRingingFindPhone; i++) {
+                runShell("input keyevent 224; cmd vibrator_manager synced -d 800 oneshot 800 255 >/dev/null 2>&1; "
+                        + "am start -a android.intent.action.VIEW -d \"content://settings/system/ringtone\" >/dev/null 2>&1 || "
+                        + "cmd notification post -S bigtext -t \"Samport Find My Fold8\" \"samport_ring\" \"Đang đổ chuông tìm điện thoại từ máy tính!\" >/dev/null 2>&1");
+                try { Thread.sleep(1500); } catch (InterruptedException ignored) {}
+            }
+            sIsRingingFindPhone = false;
+        }, "SamportFindPhoneThread").start();
+    }
+
+    private static void handleIncomingCallAction(final String action) {
+        new Thread(() -> {
+            if ("ANSWER_SPEAKER".equals(action)) {
+                runShell("cmd telecom accept-ringing-call >/dev/null 2>&1 || input keyevent 5");
+                try { Thread.sleep(450); } catch (InterruptedException ignored) {}
+                if (sAudioService != null) {
+                    try {
+                        Method setSpeaker = sAudioService.getClass().getMethod("setSpeakerphoneOn", boolean.class);
+                        setSpeaker.invoke(sAudioService, true);
+                    } catch (Throwable ignored) {}
+                }
+            } else if ("REJECT".equals(action)) {
+                runShell("cmd telecom end-call >/dev/null 2>&1 || input keyevent 6");
+            } else if ("REJECT_SMS".equals(action)) {
+                String caller = sCallerNumber;
+                runShell("cmd telecom end-call >/dev/null 2>&1 || input keyevent 6");
+                if (caller != null && !caller.isEmpty() && caller.matches("^[+0-9\\- ]+$")) {
+                    String cleanNum = caller.replaceAll("\\s+", "");
+                    runShell("am start -a android.intent.action.SENDTO -d \"smsto:" + cleanNum
+                            + "\" --es sms_body \"Tôi đang họp, sẽ gọi lại cho bạn ngay sau nhé!\" >/dev/null 2>&1");
+                }
+            }
+        }, "SamportCallAction").start();
+    }
+
+    private static String detectActivePhoneUrl() {
+        String clip = getClipboardText();
+        if (clip != null && !clip.isEmpty()) {
+            Matcher m = URL_EXTRACT_PATTERN.matcher(clip);
+            if (m.find()) {
+                return m.group(1);
+            }
+        }
+        String hist = runShell("dumpsys activity activities | grep -Eo 'https?://[^ \"<>]+' | head -n 1").trim();
+        if (!hist.isEmpty()) {
+            return hist;
+        }
+        return "";
+    }
+
+    private static byte[] captureDisplayPngBytes(int displayId) {
+        try {
+            runShell("rm -f /data/local/tmp/samport_sc*.png; /system/bin/screencap -a -p /data/local/tmp/samport_sc.png >/dev/null 2>&1");
+            File tmpDir = new File("/data/local/tmp");
+            File[] files = tmpDir.listFiles();
+            File bestFile = null;
+            long bestSize = 0L;
+            if (files != null) {
+                for (File f : files) {
+                    String name = f.getName();
+                    if (name.startsWith("samport_sc") && name.endsWith(".png") && f.isFile()) {
+                        long len = f.length();
+                        if (len > bestSize) {
+                            bestSize = len;
+                            bestFile = f;
+                        }
+                    }
+                }
+            }
+            if (bestFile != null && bestSize > 64) {
+                ByteArrayOutputStream bos = new ByteArrayOutputStream((int) bestSize);
+                try (FileInputStream fis = new FileInputStream(bestFile)) {
+                    byte[] buf = new byte[65536];
+                    int r;
+                    while ((r = fis.read(buf)) >= 0) {
+                        bos.write(buf, 0, r);
+                    }
+                }
+                runShell("rm -f /data/local/tmp/samport_sc*.png");
+                byte[] out = bos.toByteArray();
+                if (out.length > 64 && out[0] == (byte) 0x89 && out[1] == (byte) 0x50) {
+                    return out;
+                }
+            }
+            runShell("rm -f /data/local/tmp/samport_sc*.png");
+        } catch (Throwable t) {
+            t.printStackTrace();
+        }
+        return null;
+    }
+
+    private static byte[] readLatestPhoneImageBytes() {
+        String[] dirs = new String[]{
+            "/sdcard/Pictures/Samport",
+            "/sdcard/DCIM/Screenshots",
+            "/sdcard/Pictures/Screenshots",
+            "/sdcard/Download"
+        };
+        File newest = null;
+        long newestTime = 0L;
+        for (String d : dirs) {
+            File dir = new File(d);
+            if (!dir.exists() || !dir.isDirectory()) continue;
+            File[] files = dir.listFiles();
+            if (files == null) continue;
+            for (File f : files) {
+                if (!f.isFile()) continue;
+                String low = f.getName().toLowerCase();
+                if (low.endsWith(".png") || low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".webp")) {
+                    long mtime = f.lastModified();
+                    if (mtime > newestTime && f.length() > 64 && f.length() < 35 * 1024 * 1024) {
+                        newestTime = mtime;
+                        newest = f;
+                    }
+                }
+            }
+        }
+        if (newest == null) {
+            return captureDisplayPngBytes(getDeXDisplayId());
+        }
+        try (FileInputStream fis = new FileInputStream(newest);
+             ByteArrayOutputStream bos = new ByteArrayOutputStream((int) newest.length())) {
+            byte[] buf = new byte[65536];
+            int r;
+            while ((r = fis.read(buf)) >= 0) {
+                bos.write(buf, 0, r);
+            }
+            return bos.toByteArray();
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    private static String saveAndPasteClipboardImageOnPhone(byte[] imgBytes) {
+        try {
+            File dir = new File("/sdcard/Pictures/Samport");
+            if (!dir.exists()) dir.mkdirs();
+            String fileName = "Samport_Clipboard_" + System.currentTimeMillis() + ".png";
+            File dest = new File(dir, fileName);
+            try (FileOutputStream fos = new FileOutputStream(dest)) {
+                fos.write(imgBytes);
+                fos.flush();
+            }
+            File latest = new File("/sdcard/Download/Samport_Clipboard.png");
+            try (FileOutputStream fos2 = new FileOutputStream(latest)) {
+                fos2.write(imgBytes);
+                fos2.flush();
+            }
+            final String absPath = dest.getAbsolutePath();
+            new Thread(() -> {
+                runShell("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d \"file://" + absPath + "\" >/dev/null 2>&1");
+                runShell("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d \"file:///sdcard/Download/Samport_Clipboard.png\" >/dev/null 2>&1");
+            }).start();
+            return absPath;
+        } catch (Throwable t) {
+            t.printStackTrace();
+            return "";
+        }
     }
 
     private static String encodeBase64Utf8(String s) {

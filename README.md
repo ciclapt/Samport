@@ -5,8 +5,8 @@
 <h1 align="center">Samport</h1>
 
 <p align="center">
-  <strong>Native Samsung Wireless &amp; Wired DeX + Phone Mirroring Client for macOS, Windows &amp; Linux (One UI 7 / 8 / 9 &amp; Android 15–17)</strong><br/>
-  Dual-Engine (<code>DeX</code> &amp; <code>Phone Mirror</code> like iPhone Mirroring) • 1-Click Fold <code>Cover | Inner</code> Screen Switcher • Physical AMOLED Screen Power-Off (0 nits) • 1080p60 Hardware Decoding • 48kHz Stereo Desktop Audio • Universal Clipboard &amp; Vietnamese IME • Automatic USB-C ↔ Wi-Fi Handover
+  <strong>Native Samsung Wireless &amp; Wired DeX + Phone Mirroring + Ecosystem Continuity Suite for macOS, Windows &amp; Linux (One UI 7 / 8 / 9 &amp; Android 15–17)</strong><br/>
+  Dual-Engine (<code>DeX</code> &amp; <code>Phone Mirror</code> like iPhone Mirroring) • 1-Click Fold <code>Cover | Inner</code> Screen Switcher • Physical AMOLED Screen Power-Off (0 nits) • 1080p60 High-Bitrate Hardware Decoding • 48kHz Stereo Desktop Audio • Menu Bar / System Tray Continuity Suite (Live Battery, 1-Click 5G Hotspot, DND, Find My Fold8, Media Control, Proximity Lock) • Real-Time Notification Sync &amp; Auto-OTP Clipboard Extractor • 2-Way Text &amp; Image Clipboard + 1-Click Native Screenshot (<code>Cmd/Ctrl+Shift+S</code>) • Incoming Call Popup &amp; 2-Way Web Handoff
 </p>
 
 <p align="center">
@@ -36,7 +36,12 @@ Samsung discontinued the official **DeX for Mac** client years ago, never releas
 | **Full-Scale 48 kHz 16-bit Stereo Audio on Desktop** | Negotiates `wfd_audio_codecs: LPCM 00000002 00` (MPEG-TS PID `0x1100`), forces non-attenuated 0 dB `r_submix` routing (`forceRemoteSubmixFullVolume` + `l_dex_key;path=dex`), and plays through **macOS `AudioToolbox`**, **Windows `WASAPI`**, or **Linux `PipeWire / PulseAudio`** (`Qt6 QAudioSink`). |
 | **Native UIBC Mouse, PC Right-Click, 2-Finger Scroll &amp; Pinch-to-Zoom** | Zero-lag cursor movement, left-click, drag, **native PC Right-Click Context Menu** in DeX (`MotionEvent.BUTTON_SECONDARY`; right-click acts as Android `BACK` in Phone Mirror mode, or `Cmd/Ctrl + [`), smooth **2-finger trackpad scrolling** with native Android `OverScroller` fling, and **2-finger Trackpad Pinch-to-Zoom** (`UIBC MultiTouch`). |
 | **Virtual USB HID Keyboard (`"DeX keyboard"`) &amp; Local IME Policy** | Registers a real kernel `/dev/uhid` USB keyboard via `HIDC` (`inputCategory = 1`) and sets `touch_keyboard = 1`, `keyboard_dex = 1`, `show_ime_with_hard_keyboard = 0` so **your phone screen never wakes up or pops up the on-screen soft keyboard** when typing on your computer. |
-| **2-Way Universal Clipboard &amp; Shortcuts (`Cmd/Ctrl + C/V/X/A/Z`)** | Press `Cmd/Ctrl + C` or `Cmd/Ctrl + X` in DeX/Phone Mirror (or switch focus back to your computer) to copy text to your desktop clipboard; press `Cmd/Ctrl + V` to paste any UTF-8 text directly onto the phone (`Cmd/Ctrl + A` Select All and `Cmd/Ctrl + Z` / `Shift + Z` Undo/Redo also work natively). |
+| **2-Way Universal Text &amp; Image Clipboard (`Cmd/Ctrl + C/V/X/A/Z`)** | Copy/Paste UTF-8 text OR **images (`PNG` / `TIFF`)** bi-directionally between your computer and your Galaxy phone. Press `Cmd/Ctrl + V` while an image is in your Mac/PC clipboard to save it straight into the phone's Gallery (`Pictures/Samport`), or press `Cmd/Ctrl + Shift + C` to pull the latest phone photo/screenshot directly into your desktop clipboard. |
+| **1-Click Native Lossless Screenshot to Clipboard (`Cmd/Ctrl + Shift + S`)** | Press `Cmd + Shift + S` (macOS) or `Ctrl + Shift + S` (Windows/Linux) to capture a raw lossless PNG screenshot directly from the active Fold8 / DeX display (`/system/bin/screencap -p`) straight into your computer's Clipboard — ready to `Cmd/Ctrl + V` paste into Slack, Zalo, Messenger, Figma, or Word in under 0.5s. |
+| **Real-Time Notification Sync &amp; Auto-OTP Extractor** | Zero-config `NotificationListenerService` (auto-authorized by `Fold8DeXDaemon` UID 2000) pushes phone notifications to macOS / Desktop with a floating HUD toast banner. Automatically extracts **4–8 digit SMS/App OTP codes** (`OTP`, `code`, `mã xác thực`, `PIN`) and **auto-copies the OTP directly to your Mac/PC Clipboard** so you just press `Cmd/Ctrl + V`! |
+| **Menu Bar / System Tray Continuity Center** | Persistent macOS Menu Bar Extra (`NSStatusItem`) &amp; Windows/Linux System Tray showing **Live Phone Battery % &amp; Charging (`📱 95% ⚡`)**, **1-Click 5G Wi-Fi Hotspot Toggle**, **1-Click Do Not Disturb (DND) Sync**, **Find My Fold8 (Max-Volume Ring)**, **Now Playing Media Controller (`⏯ / ⏭ / ⏮`)**, and **Proximity Auto-Lock** (automatically locks your Mac/PC screen 30s after you walk away with your phone). |
+| **Incoming Call Popup &amp; Quick Call Actions** | Displays an instant incoming call alert on your Mac/PC with caller ID and 3 actions — **📞 Answer on Speakerphone**, **📵 Reject Call**, or **💬 Reject &amp; Send Busy SMS** — even when the DeX/Mirror window is closed. |
+| **2-Way Browser &amp; Link Handoff (`Cmd/Ctrl + Shift + U`)** | Press `Cmd/Ctrl + Shift + U` on Mac/PC to open your active **Safari / Chrome tab** immediately on your Galaxy phone. On your phone, share any link from Samsung Internet, Chrome, YouTube, or TikTok to **"Mở trên Mac / PC (Samport)"** (or click *"Open Active Fold8 Web Page on Mac"* in the Menu Bar) to open it instantly in your computer's default browser. |
 | **Native Vietnamese (Telex / VNI / OpenKey / EVKey) &amp; Unicode IME** | Full `NSTextInputClient` (macOS) &amp; `QInputMethodEvent` (Windows/Linux) integration with real-time longest-common-prefix diff composition (`COMMIT_TEXT`) so you can type Vietnamese with full diacritics and emojis seamlessly. |
 | **Drag &amp; Drop File Transfer to `/sdcard/Download/`** | Drag any file(s) from macOS Finder, Windows Explorer, or Linux File Manager and drop them onto the Samport window to stream them directly into `/sdcard/Download/` (auto-indexed by Android MediaScanner). |
 | **Auto English / Vietnamese UI &amp; Post-Reboot Self-Healing** | Minimalist dark-navy UI (`#060A2E`) automatically localized to English or Vietnamese, plus an Android Quick Settings Tile (**"Samport DeX"**). Survives phone reboots permanently via `WRITE_SECURE_SETTINGS`. |
@@ -112,8 +117,11 @@ For full binary-level reverse-engineering details (Binder parcel layouts, RTSP M
 | **Middle Click** | **Middle Click** | Android `BACK` navigation |
 | **2-Finger Trackpad / Wheel Scroll** | **Mouse Wheel / Touchpad Scroll** | Smooth 60fps cursor-anchored scrolling with inertial fling |
 | **2-Finger Trackpad Pinch** | **Trackpad Pinch** | Multi-touch Pinch-to-Zoom in browsers, Gallery &amp; Maps |
-| **`Cmd + C` / `Cmd + X`** | **`Ctrl + C` / `Ctrl + X`** | Copy / Cut from phone to Desktop Clipboard |
-| **`Cmd + V`** | **`Ctrl + V`** | Paste from Desktop Clipboard to phone |
+| **`Cmd + C` / `Cmd + X`** | **`Ctrl + C` / `Ctrl + X`** | Copy / Cut text from phone to Desktop Clipboard |
+| **`Cmd + V`** | **`Ctrl + V`** | Paste text OR image from Desktop Clipboard to phone |
+| **`Cmd + Shift + S`** | **`Ctrl + Shift + S`** | Capture raw lossless PNG screenshot of phone/DeX directly into Desktop Clipboard |
+| **`Cmd + Shift + C`** | **`Ctrl + Shift + C`** | Pull latest phone photo / screenshot directly into Desktop Clipboard |
+| **`Cmd + Shift + U`** | **`Ctrl + Shift + U`** | Handoff active Safari / Chrome tab (or Clipboard URL) to open on phone |
 | **`Cmd + A`** | **`Ctrl + A`** | Select All on phone |
 | **`Cmd + Z` / `Cmd + Shift + Z`** | **`Ctrl + Z` / `Ctrl + Shift + Z`** | Undo / Redo on phone |
 | **`Ctrl + Cmd + F`** | **`F11` / `Ctrl + F`** | Toggle Native Full Screen |

@@ -188,7 +188,11 @@ public final class DeXBridgeService extends Service {
                 || msg.equals("UNDO") || msg.equals("REDO") || msg.startsWith("COMMIT_TEXT:")
                 || msg.startsWith("KEYEVENT:") || msg.startsWith("RIGHT_CLICK:")
                 || msg.equals("GET_PHONE_DISPLAY_SIZE") || msg.startsWith("SET_FOLD_SCREEN:")
-                || msg.equals("ENSURE_WFD_AUDIO")) {
+                || msg.equals("ENSURE_WFD_AUDIO") || msg.equals("GET_CONTINUITY_STATE")
+                || msg.startsWith("TOGGLE_HOTSPOT:") || msg.startsWith("SET_DND:")
+                || msg.startsWith("RING_PHONE:") || msg.startsWith("MEDIA_CTRL:")
+                || msg.startsWith("CALL_ACTION:") || msg.startsWith("OPEN_URL:")
+                || msg.equals("GET_BROWSER_URL")) {
             String daemonResp = DeXController.sendLocalDaemonCommand(msg, 1800);
             sendReply(sock, pkt, daemonResp != null ? daemonResp : "ERR:DAEMON_UNREACHABLE");
         }
