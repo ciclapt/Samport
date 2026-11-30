@@ -51,6 +51,9 @@ public final class Fold8DeXDaemon {
     private static volatile Object sClipboardService;
     private static volatile Object sAudioService;
     private static volatile IBinder sAudioBinderToken = new android.os.Binder();
+    private static volatile Method sGetPhysicalDisplayIdsMethod;
+    private static volatile Method sGetPhysicalDisplayTokenMethod;
+    private static volatile Method sSetDisplayPowerModeMethod;
     private static volatile int sSavedBrightness = -1;
     private static volatile int sSavedBrightnessMode = -1;
     private static volatile int sSavedScreenOffTimeout = -1;
@@ -136,6 +139,23 @@ public final class Fold8DeXDaemon {
                 Class<?> audioStub = Class.forName("android.media.IAudioService$Stub");
                 sAudioService = audioStub.getMethod("asInterface", IBinder.class).invoke(null, audioBinder);
             }
+        } catch (Throwable t) {
+            t.printStackTrace();
+        }
+
+        try {
+            Class<?> scClass = Class.forName("android.view.SurfaceControl");
+            sSetDisplayPowerModeMethod = scClass.getMethod("setDisplayPowerMode", IBinder.class, int.class);
+            ClassLoader cl = new dalvik.system.PathClassLoader(
+                    "/system/framework/services.jar",
+                    ClassLoader.getSystemClassLoader()
+            );
+            Class<?> dcClass = cl.loadClass("com.android.server.display.DisplayControl");
+            Method loadLib0 = Runtime.class.getDeclaredMethod("loadLibrary0", Class.class, String.class);
+            loadLib0.setAccessible(true);
+            loadLib0.invoke(Runtime.getRuntime(), dcClass, "android_servers");
+            sGetPhysicalDisplayIdsMethod = dcClass.getMethod("getPhysicalDisplayIds");
+            sGetPhysicalDisplayTokenMethod = dcClass.getMethod("getPhysicalDisplayToken", long.class);
         } catch (Throwable t) {
             t.printStackTrace();
         }
@@ -262,7 +282,7 @@ public final class Fold8DeXDaemon {
             try { Thread.sleep(650); } catch (InterruptedException ignored) {}
             if ("0".equals(wfdMode)) {
                 // Phone Mirror mode: apply requested fold screen (Outer cover vs Inner main screen),
-                // keep Display 0 awake so SurfaceFlinger & r_submix audio never sleep, and dim physical OLED backlight to 2.
+                // wake logical Display 0 so SurfaceFlinger & r_submix audio never sleep, then power off physical AMOLED panel (POWER_MODE_OFF = 0).
                 if ("INNER".equals(foldScreenMode)) {
                     sDeviceStateOverridden = true;
                     runShell("cmd device_state state 3 >/dev/null 2>&1");
@@ -272,8 +292,9 @@ public final class Fold8DeXDaemon {
                     runShell("cmd device_state state 0 >/dev/null 2>&1");
                     try { Thread.sleep(250); } catch (InterruptedException ignored) {}
                 }
-                saveAndDimPhoneBrightness();
                 runShell("input keyevent 224; wm dismiss-keyguard >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7");
+                try { Thread.sleep(150); } catch (InterruptedException ignored) {}
+                saveAndDimPhoneBrightness();
             } else {
                 restorePhoneBrightnessIfNeeded();
             }
@@ -286,7 +307,7 @@ public final class Fold8DeXDaemon {
             String res = runShell(binderCmd);
             // Turn off wireless debugging notification if it was temporarily turned on for bootstrap
             runShell("settings put global adb_wifi_enabled 0");
-            scheduleWfdAudioUnmute();
+            scheduleWfdAudioUnmute("0".equals(wfdMode));
             return "OK:STARTED:" + wfdMode + ":" + res;
         }
         if ("STOP_WFD_DEX".equals(cmd)) {
@@ -480,6 +501,24 @@ public final class Fold8DeXDaemon {
         return "1248x1972";
     }
 
+    private static void setPhysicalScreensPowerMode(int powerMode) {
+        try {
+            if (sGetPhysicalDisplayIdsMethod != null && sGetPhysicalDisplayTokenMethod != null && sSetDisplayPowerModeMethod != null) {
+                long[] ids = (long[]) sGetPhysicalDisplayIdsMethod.invoke(null);
+                if (ids != null) {
+                    for (long id : ids) {
+                        IBinder token = (IBinder) sGetPhysicalDisplayTokenMethod.invoke(null, id);
+                        if (token != null) {
+                            sSetDisplayPowerModeMethod.invoke(null, token, powerMode);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            t.printStackTrace();
+        }
+    }
+
     private static void saveAndDimPhoneBrightness() {
         try {
             if (sSavedBrightness < 0) {
@@ -492,12 +531,16 @@ public final class Fold8DeXDaemon {
                 String curT = runShell("settings get system screen_off_timeout").trim();
                 try { sSavedScreenOffTimeout = Integer.parseInt(curT); } catch (Throwable ignored) {}
             }
-            runShell("settings put system screen_brightness_mode 0; settings put system screen_brightness 2; settings put system screen_off_timeout 1800000; svc power stayon true >/dev/null 2>&1");
+            runShell("settings put system screen_brightness_mode 0; settings put system screen_brightness 0; settings put system screen_off_timeout 1800000; svc power stayon true >/dev/null 2>&1");
+            // Turn physical AMOLED hardware panels 100% OFF (POWER_MODE_OFF = 0) while Display 0 stays awake in SurfaceFlinger
+            setPhysicalScreensPowerMode(0);
         } catch (Throwable ignored) {}
     }
 
     private static void restorePhoneBrightnessIfNeeded() {
         try {
+            // Turn physical AMOLED hardware panels back ON (POWER_MODE_NORMAL = 2)
+            setPhysicalScreensPowerMode(2);
             if (sSavedBrightness >= 0) {
                 runShell("settings put system screen_brightness " + sSavedBrightness);
                 sSavedBrightness = -1;
@@ -550,12 +593,15 @@ public final class Fold8DeXDaemon {
         } catch (Throwable ignored) {}
     }
 
-    private static void scheduleWfdAudioUnmute() {
+    private static void scheduleWfdAudioUnmute(final boolean powerOffPhysicalScreen) {
         new Thread(() -> {
             int[] delaysMs = new int[]{ 800, 1700, 3000 };
             for (int d : delaysMs) {
                 try { Thread.sleep(d); } catch (InterruptedException ignored) {}
                 ensureWfdAudioRoutedAndUnmuted();
+                if (powerOffPhysicalScreen) {
+                    setPhysicalScreensPowerMode(0);
+                }
             }
         }, "SamportWfdAudioUnmute").start();
     }
