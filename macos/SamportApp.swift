@@ -248,6 +248,8 @@ final class LPCMAudioPlayer {
 final class UIBCClient {
     private var fd: Int32 = -1
     private let queue = DispatchQueue(label: "com.fold8.dex.uibc", qos: .userInteractive)
+    var streamWidth: Int = 1920
+    var streamHeight: Int = 1080
 
     func connect(host: String, port: UInt16) -> Bool {
         closeSocket()
@@ -287,8 +289,10 @@ final class UIBCClient {
     }
 
     func sendTouch(action: UInt8, pointerId: UInt8 = 0, x: Int, y: Int) {
-        let cx = UInt16(max(0, min(1919, x)))
-        let cy = UInt16(max(0, min(1079, y)))
+        let maxW = max(1, streamWidth - 1)
+        let maxH = max(1, streamHeight - 1)
+        let cx = UInt16(max(0, min(maxW, x)))
+        let cy = UInt16(max(0, min(maxH, y)))
         let pkt: [UInt8] = [
             0x00, 0x00, 0x00, 14,
             action, 0x00, 6,
@@ -340,11 +344,14 @@ final class UIBCClient {
 final class WFDTSStreamDemuxer {
     private weak var displayLayer: AVSampleBufferDisplayLayer?
     let audioPlayer = LPCMAudioPlayer()
+    var onVideoDimensionsChanged: ((Int, Int) -> Void)?
     private var videoPESBuffer = [UInt8]()
     private var audioPESBuffer = [UInt8]()
     private var sps: [UInt8]?
     private var pps: [UInt8]?
     private var formatDesc: CMVideoFormatDescription?
+    private(set) var streamWidth: Int = 1920
+    private(set) var streamHeight: Int = 1080
     private(set) var decodedFrames: Int = 0
     private(set) var decodedAudioPackets: Int = 0
     private(set) var totalBytes: Int = 0
@@ -392,6 +399,17 @@ final class WFDTSStreamDemuxer {
                             videoPESBuffer.append(contentsOf: payload)
                         } else if !videoPESBuffer.isEmpty {
                             videoPESBuffer.append(contentsOf: payload)
+                        }
+                        // Zero-Delay PES Flush: Samsung's TSPacketizer writes exact 16-bit PES_packet_length
+                        // at bytes [4..5] for frames < 64KB and pads the last TS packet of each frame.
+                        // Flushing immediately here eliminates 16.7-33.3ms of frame latency and prevents
+                        // the final frame of scrolls/animations from stalling until the next frame arrives.
+                        if videoPESBuffer.count >= 6 {
+                            let pesPayloadLen = (Int(videoPESBuffer[4]) << 8) | Int(videoPESBuffer[5])
+                            if pesPayloadLen > 0 && videoPESBuffer.count >= 6 + pesPayloadLen {
+                                processVideoPES(videoPESBuffer)
+                                videoPESBuffer.removeAll(keepingCapacity: true)
+                            }
                         }
                     } else if pid == 0x1100 {
                         if pusi {
@@ -513,6 +531,17 @@ final class WFDTSStreamDemuxer {
                     )
                     if status == noErr, let validDesc = desc {
                         self.formatDesc = validDesc
+                        let dims = CMVideoFormatDescriptionGetDimensions(validDesc)
+                        let w = Int(dims.width)
+                        let h = Int(dims.height)
+                        if w > 0 && h > 0 && (w != self.streamWidth || h != self.streamHeight) {
+                            self.streamWidth = w
+                            self.streamHeight = h
+                            let cb = self.onVideoDimensionsChanged
+                            DispatchQueue.main.async {
+                                cb?(w, h)
+                            }
+                        }
                     }
                 }
             }
@@ -609,12 +638,17 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
     var isPhoneMirrorMode = false
     var phoneDisplayWidth: CGFloat = 1248.0
     var phoneDisplayHeight: CGFloat = 1972.0
+    var streamWidth: CGFloat = 1920.0
+    var streamHeight: CGFloat = 1080.0
 
     private var lastDragTime: TimeInterval = 0
     private var isScrollDragging = false
     private var scrollCurrentX: Double = 960.0
     private var scrollCurrentY: Double = 540.0
+    private var scrollVelX: Double = 0.0
+    private var scrollVelY: Double = 0.0
     private var lastScrollSendTime: TimeInterval = 0
+    private var lastSignificantScrollTime: TimeInterval = 0
     private var scrollEndWorkItem: DispatchWorkItem?
 
     // Trackpad 2-finger Pinch-to-Zoom state
@@ -634,10 +668,16 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        let scale = NSScreen.main?.backingScaleFactor ?? 2.0
+        layer?.contentsScale = scale
         layer?.masksToBounds = true
         layer?.backgroundColor = NSColor.black.cgColor
+        displayLayer.contentsScale = scale
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = NSColor.black.cgColor
+        displayLayer.magnificationFilter = .trilinear
+        displayLayer.minificationFilter = .trilinear
+        displayLayer.preventsDisplaySleepDuringVideoPlayback = true
         layer?.addSublayer(displayLayer)
         registerForDraggedTypes([.fileURL])
     }
@@ -646,13 +686,32 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateLayerBackingScale()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateLayerBackingScale()
+    }
+
+    private func updateLayerBackingScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        layer?.contentsScale = scale
+        displayLayer.contentsScale = scale
+    }
+
     override func layout() {
         super.layout()
+        updateLayerBackingScale()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let bw = max(1.0, bounds.width)
         let bh = max(1.0, bounds.height)
-        let wfdAspect: CGFloat = 1920.0 / 1080.0
+        let sw = max(1.0, streamWidth)
+        let sh = max(1.0, streamHeight)
+        let wfdAspect: CGFloat = sw / sh
         let phoneAspect = max(0.2, phoneDisplayWidth / max(1.0, phoneDisplayHeight))
         if isPhoneMirrorMode && phoneAspect < wfdAspect {
             let viewAspect = bw / bh
@@ -679,21 +738,25 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     private var activeXBounds: (min: Double, max: Double) {
-        let wfdAspect: CGFloat = 1920.0 / 1080.0
+        let sw = Double(max(1.0, streamWidth))
+        let sh = Double(max(1.0, streamHeight))
+        let wfdAspect = CGFloat(sw / sh)
         let phoneAspect = max(0.2, phoneDisplayWidth / max(1.0, phoneDisplayHeight))
         if isPhoneMirrorMode && phoneAspect < wfdAspect {
-            let realW = Double(1080.0 * phoneAspect)
-            let pillar = (1920.0 - realW) / 2.0
-            return (pillar + 20.0, 1920.0 - pillar - 20.0)
+            let realW = sh * Double(phoneAspect)
+            let pillar = (sw - realW) / 2.0
+            return (pillar + 20.0, sw - pillar - 20.0)
         }
-        return (40.0, 1880.0)
+        return (40.0, sw - 40.0)
     }
 
     private func dexCoordinates(for event: NSEvent) -> (x: Int, y: Int) {
         let pt = convert(event.locationInWindow, from: nil)
         let bw = max(1.0, bounds.width)
         let bh = max(1.0, bounds.height)
-        let targetAspect: CGFloat = 1920.0 / 1080.0
+        let sw = max(1.0, streamWidth)
+        let sh = max(1.0, streamHeight)
+        let targetAspect: CGFloat = sw / sh
         let phoneAspect = max(0.2, phoneDisplayWidth / max(1.0, phoneDisplayHeight))
 
         var videoRect = bounds
@@ -713,8 +776,10 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
         let normX = (pt.x - videoRect.minX) / max(1.0, videoRect.width)
         let normY = 1.0 - ((pt.y - videoRect.minY) / max(1.0, videoRect.height))
 
-        let dx = max(0, min(1919, Int(normX * 1920.0)))
-        let dy = max(0, min(1079, Int(normY * 1080.0)))
+        let maxW = max(1, Int(sw) - 1)
+        let maxH = max(1, Int(sh) - 1)
+        let dx = max(0, min(maxW, Int(normX * sw)))
+        let dy = max(0, min(maxH, Int(normY * sh)))
         return (dx, dy)
     }
 
@@ -723,7 +788,22 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
         scrollEndWorkItem = nil
         guard isScrollDragging else { return }
         isScrollDragging = false
-        uibc?.sendTouch(action: 1, x: Int(round(scrollCurrentX)), y: Int(round(scrollCurrentY)))
+        let now = ProcessInfo.processInfo.systemUptime
+        let xb = activeXBounds
+        let maxH = Double(max(100.0, streamHeight - 40.0))
+        // Preserve swipe velocity at finger lift-off so Android's VelocityTracker triggers OverScroller inertia fling
+        if (now - lastSignificantScrollTime) < 0.085 && hypot(scrollVelX, scrollVelY) >= 4.0 {
+            let step1X = max(xb.min, min(xb.max, scrollCurrentX + scrollVelX * 0.65))
+            let step1Y = max(40.0, min(maxH, scrollCurrentY + scrollVelY * 0.65))
+            let step2X = max(xb.min, min(xb.max, step1X + scrollVelX * 0.65))
+            let step2Y = max(40.0, min(maxH, step1Y + scrollVelY * 0.65))
+            uibc?.sendTouch(action: 2, x: Int(round(step1X)), y: Int(round(step1Y)))
+            uibc?.sendTouch(action: 1, x: Int(round(step2X)), y: Int(round(step2Y)))
+        } else {
+            uibc?.sendTouch(action: 1, x: Int(round(scrollCurrentX)), y: Int(round(scrollCurrentY)))
+        }
+        scrollVelX = 0.0
+        scrollVelY = 0.0
     }
 
     private func finishPinchIfNeeded() {
@@ -734,10 +814,11 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
         let xb = activeXBounds
         let minX = Int(round(xb.min))
         let maxX = Int(round(xb.max))
+        let maxY = max(100, Int(streamHeight) - 20)
         let cx = Int(round(pinchCenterX))
         let cy = Int(round(pinchCenterY))
         let half = Int(round(pinchSpan))
-        uibc?.sendTouch(action: 1, pointerId: 1, x: min(maxX, cx + half), y: min(1060, cy + half))
+        uibc?.sendTouch(action: 1, pointerId: 1, x: min(maxX, cx + half), y: min(maxY, cy + half))
         uibc?.sendTouch(action: 1, pointerId: 0, x: max(minX, cx - half), y: max(20, cy - half))
     }
 
@@ -752,7 +833,7 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
 
     override func mouseDragged(with event: NSEvent) {
         let now = ProcessInfo.processInfo.systemUptime
-        if now - lastDragTime < 0.008 { return }
+        if now - lastDragTime < 0.004 { return }
         lastDragTime = now
         let c = dexCoordinates(for: event)
         uibc?.sendTouch(action: 2, x: c.x, y: c.y)
@@ -795,19 +876,21 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
         let xb = activeXBounds
         let minX = Int(round(xb.min))
         let maxX = Int(round(xb.max))
+        let sh = Int(max(200.0, streamHeight))
+        let maxY = sh - 20
         let maxSpan = max(80.0, (xb.max - xb.min) * 0.42)
 
         if !isPinching {
             let c = dexCoordinates(for: event)
             pinchCenterX = max(xb.min + 60.0, min(xb.max - 60.0, Double(c.x)))
-            pinchCenterY = Double(max(180, min(900, c.y)))
+            pinchCenterY = Double(max(180, min(sh - 180, c.y)))
             pinchSpan = min(130.0, maxSpan * 0.6)
             isPinching = true
             let cx = Int(round(pinchCenterX))
             let cy = Int(round(pinchCenterY))
             let half = Int(round(pinchSpan))
             uibc?.sendTouch(action: 0, pointerId: 0, x: max(minX, cx - half), y: max(20, cy - half))
-            uibc?.sendTouch(action: 0, pointerId: 1, x: min(maxX, cx + half), y: min(1060, cy + half))
+            uibc?.sendTouch(action: 0, pointerId: 1, x: min(maxX, cx + half), y: min(maxY, cy + half))
         }
 
         pinchSpan = max(30.0, min(maxSpan, pinchSpan * (1.0 + Double(event.magnification) * 1.35)))
@@ -815,7 +898,7 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
         let cy = Int(round(pinchCenterY))
         let half = Int(round(pinchSpan))
         uibc?.sendTouch(action: 2, pointerId: 0, x: max(minX, cx - half), y: max(20, cy - half))
-        uibc?.sendTouch(action: 2, pointerId: 1, x: min(maxX, cx + half), y: min(1060, cy + half))
+        uibc?.sendTouch(action: 2, pointerId: 1, x: min(maxX, cx + half), y: min(maxY, cy + half))
 
         pinchEndWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -826,7 +909,7 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        // Ignore post-release trackpad momentum events so Android's native OverScroller fling runs smoothly
+        // Trigger velocity-preserved lift-off as soon as fingers release so Android's native 60fps OverScroller flings smoothly
         if !event.momentumPhase.isEmpty {
             finishScrollDragIfNeeded()
             return
@@ -841,19 +924,26 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
             return
         }
 
-        let scale: Double = event.hasPreciseScrollingDeltas ? 1.85 : 34.0
+        let scale: Double = event.hasPreciseScrollingDeltas ? 2.05 : 36.0
         let dx = Double(event.scrollingDeltaX) * scale
         let dy = Double(event.scrollingDeltaY) * scale
         let hypotLen = hypot(dx, dy)
         guard hypotLen >= 0.25 else { return }
 
+        let now = ProcessInfo.processInfo.systemUptime
         let xb = activeXBounds
+        let sh = Double(max(200.0, streamHeight))
+        let minY = 40.0
+        let maxY = sh - 40.0
 
         if !isScrollDragging {
             let anchor = dexCoordinates(for: event)
             let startX = max(xb.min + 30.0, min(xb.max - 30.0, Double(anchor.x)))
-            let startY = Double(max(80, min(1000, anchor.y)))
+            let startY = max(80.0, min(sh - 80.0, Double(anchor.y)))
             isScrollDragging = true
+            scrollVelX = dx
+            scrollVelY = dy
+            lastSignificantScrollTime = now
 
             // 1. Send ACTION_DOWN at the current mouse cursor location
             uibc?.sendTouch(action: 0, x: Int(round(startX)), y: Int(round(startY)))
@@ -862,39 +952,44 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
             let ux = dx / hypotLen
             let uy = dy / hypotLen
             let primerX = max(xb.min, min(xb.max, startX + ux * 12.0))
-            let primerY = max(40.0, min(1040.0, startY + uy * 12.0))
+            let primerY = max(minY, min(maxY, startY + uy * 12.0))
             uibc?.sendTouch(action: 2, x: Int(round(primerX)), y: Int(round(primerY)))
 
             // 3. Apply the initial scroll delta immediately
             scrollCurrentX = max(xb.min, min(xb.max, primerX + dx))
-            scrollCurrentY = max(40.0, min(1040.0, primerY + dy))
+            scrollCurrentY = max(minY, min(maxY, primerY + dy))
             uibc?.sendTouch(action: 2, x: Int(round(scrollCurrentX)), y: Int(round(scrollCurrentY)))
-            lastScrollSendTime = ProcessInfo.processInfo.systemUptime
+            lastScrollSendTime = now
         } else {
+            if hypotLen >= 3.0 {
+                scrollVelX = scrollVelX * 0.35 + dx * 0.65
+                scrollVelY = scrollVelY * 0.35 + dy * 0.65
+                lastSignificantScrollTime = now
+            }
+
             var nextX = scrollCurrentX + dx
             var nextY = scrollCurrentY + dy
 
             // Seamlessly wrap around if a long continuous scroll approaches the display edge
-            if nextX < (xb.min + 20.0) || nextX > (xb.max - 20.0) || nextY < 65.0 || nextY > 1015.0 {
+            if nextX < (xb.min + 20.0) || nextX > (xb.max - 20.0) || nextY < 65.0 || nextY > (sh - 65.0) {
                 uibc?.sendTouch(action: 1, x: Int(round(scrollCurrentX)), y: Int(round(scrollCurrentY)))
                 let anchor = dexCoordinates(for: event)
                 let resetX = max(xb.min + 45.0, min(xb.max - 45.0, Double(anchor.x)))
-                let resetY = Double(max(120, min(960, anchor.y)))
+                let resetY = max(120.0, min(sh - 120.0, Double(anchor.y)))
                 uibc?.sendTouch(action: 0, x: Int(round(resetX)), y: Int(round(resetY)))
                 let ux = dx / hypotLen
                 let uy = dy / hypotLen
                 let primerX = max(xb.min, min(xb.max, resetX + ux * 12.0))
-                let primerY = max(40.0, min(1040.0, resetY + uy * 12.0))
+                let primerY = max(minY, min(maxY, resetY + uy * 12.0))
                 uibc?.sendTouch(action: 2, x: Int(round(primerX)), y: Int(round(primerY)))
                 nextX = primerX + dx
                 nextY = primerY + dy
             }
 
             scrollCurrentX = max(xb.min, min(xb.max, nextX))
-            scrollCurrentY = max(40.0, min(1040.0, nextY))
+            scrollCurrentY = max(minY, min(maxY, nextY))
 
-            let now = ProcessInfo.processInfo.systemUptime
-            if !event.hasPreciseScrollingDeltas || (now - lastScrollSendTime >= 0.007) {
+            if !event.hasPreciseScrollingDeltas || (now - lastScrollSendTime >= 0.005) {
                 lastScrollSendTime = now
                 uibc?.sendTouch(action: 2, x: Int(round(scrollCurrentX)), y: Int(round(scrollCurrentY)))
             }
@@ -1352,7 +1447,7 @@ final class WFDSinkSession {
                 }
                 _ = sendDaemonCommand("STOP_WFD_DEX")
                 if !alreadyTriggeredOnPhone {
-                    _ = runADBCommand(["shell", "service call display 15; settings put secure show_ime_with_hard_keyboard 1"])
+                    _ = runADBCommand(["shell", "service call display 15; rm -f /sdcard/Documents/wfd/wfdconfig.txt; settings put secure show_ime_with_hard_keyboard 1"])
                 }
                 if !useWifiLAN {
                     _ = runADBCommand(["forward", "--remove-all"])
@@ -1391,12 +1486,17 @@ final class WFDSinkSession {
             Thread.sleep(forTimeInterval: 0.35)
         } else {
             onLog("[*] Đang kích hoạt engine WFD gốc (IDisplayManager Transaction 33, mode=\(wfdMode), ip=\(listenIP):7236)...")
+            let wfdCfgCmd = "mkdir -p /sdcard/Documents/wfd && printf 'width 1920\\nheight 1080\\nfps 60\\nvideo_codec R1_H.264\\naudio_codec LPCM\\nhdcp 0\\nr2 0\\nbitrate_min 20971520\\nbitrate_init 29360128\\nbitrate_max 37748736\\nqp_min 10\\nqp_max 20\\n' > /sdcard/Documents/wfd/wfdconfig.txt && chmod 644 /sdcard/Documents/wfd/wfdconfig.txt"
+            if !useWifiLAN {
+                _ = runADBCommand(["shell", wfdCfgCmd])
+            }
             let foldSuffix = (wfdMode == 0) ? (foldInnerScreen ? ":INNER" : ":OUTER") : ""
             if let daemonResp = sendDaemonCommand("START_WFD_DEX:\(listenIP):\(wfdMode)\(foldSuffix)"),
                daemonResp.hasPrefix("OK:STARTED:") {
                 Thread.sleep(forTimeInterval: 0.65)
             } else {
                 _ = runADBCommand(["shell", "settings put global touch_keyboard 1; settings put global keyboard_dex 1; settings put secure show_ime_with_hard_keyboard 0"])
+                _ = runADBCommand(["shell", wfdCfgCmd])
                 _ = runADBCommand(["shell", "service call display 15"])
                 Thread.sleep(forTimeInterval: 0.65)
                 if wfdMode == 0 {
@@ -1407,7 +1507,7 @@ final class WFDSinkSession {
                 Thread.sleep(forTimeInterval: 0.25)
 
                 let sinkName = (wfdMode == 0) ? "MacBook Mirror" : "MacBook DeX"
-                let binderCmd = "service call display 33 i32 1 s16 \"02:11:22:33:44:55\" s16 \"\(listenIP)\" s16 \"7236\" s16 \"\(sinkName)\" i32 2 i32 0 i32 \(wfdMode) i32 2 i32 1 s16 \"connection-type\" s16 \"2\" i32 1 s16 \"mode\" s16 \"\(wfdMode)\" i32 0 i32 0 null"
+                let binderCmd = "service call display 33 i32 1 s16 \"02:11:22:33:44:55\" s16 \"\(listenIP)\" s16 \"7236\" s16 \"\(sinkName)\" i32 2 i32 0 i32 \(wfdMode) i32 4 i32 1 s16 \"connection-type\" s16 \"2\" i32 1 s16 \"mode\" s16 \"\(wfdMode)\" i32 1 s16 \"frequency\" s16 \"5180\" i32 1 s16 \"high_resolution_mode\" s16 \"true\" i32 0 i32 0 null"
                 _ = runADBCommand(["shell", binderCmd])
                 Thread.sleep(forTimeInterval: 0.75)
             }
@@ -1476,9 +1576,9 @@ final class WFDSinkSession {
                 _ = sendAll(fd: rtspFD, bytes: Array(m2Req.utf8))
             } else if firstLine.hasPrefix("GET_PARAMETER") {
                 if msg.body.contains("wfd_video_formats") {
-                    // Advertise LPCM 00000002 00 (48kHz 16-bit Stereo LPCM) so Fold8 routes all audio to Mac!
+                    // Advertise LPCM 00000002 00 (48kHz 16-bit Stereo LPCM) + full 1080p60/QHD60 H.264 Level 5.1 mask (3f)
                     let m3Body =
-                        "wfd_video_formats: 38 00 03 1f 0001ffff 0000ffff 0000ffff 00 0000 0000 00 none none\r\n" +
+                        "wfd_video_formats: 38 00 03 3f 003fffff ffffffff 0003ffff 00 0000 0000 00 none none\r\n" +
                         "wfd_audio_codecs: LPCM 00000002 00\r\n" +
                         "wfd_client_rtp_ports: RTP/AVP/TCP;unicast 19000 0 mode=play\r\n" +
                         "wfd_content_protection: none\r\n" +
@@ -1522,6 +1622,10 @@ final class WFDSinkSession {
                     }
                     var tv = timeval(tv_sec: 2, tv_usec: 0)
                     setsockopt(rtpConnFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                    var rcvBuf: Int32 = 4 * 1024 * 1024
+                    setsockopt(rtpConnFD, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+                    var noDelay: Int32 = 1
+                    setsockopt(rtpConnFD, IPPROTO_TCP, TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size))
                     onLog("[+] Đã nhận kết nối RTP-over-TCP (cổng 19000) từ Fold8 (Video H.264 + Audio LPCM 48kHz)!")
                 }
             } else if firstLine.hasPrefix("RTSP/1.0 200 OK") {
@@ -2775,6 +2879,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         sessionRef = session
         session.demuxer.audioPlayer.isMuted = false
+        session.demuxer.onVideoDimensionsChanged = { [weak self, weak session] w, h in
+            session?.uibc.streamWidth = w
+            session?.uibc.streamHeight = h
+            if let v = self?.dexView {
+                v.streamWidth = CGFloat(w)
+                v.streamHeight = CGFloat(h)
+                v.needsLayout = true
+                v.layoutSubtreeIfNeeded()
+            }
+        }
         vView.uibc = session.uibc
         self.wfdSession = session
         session.start()

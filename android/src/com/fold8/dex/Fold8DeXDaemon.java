@@ -278,6 +278,7 @@ public final class Fold8DeXDaemon {
             // Route IME policy so typing on Mac never pops up the soft keyboard on the phone.
             runShell("settings put global touch_keyboard 1; settings put global keyboard_dex 1; settings put secure show_ime_with_hard_keyboard 0");
             saveOriginalMusicVolumeIfNeeded();
+            writeHighQualityWfdConfig();
             runShell("service call display 15");
             try { Thread.sleep(650); } catch (InterruptedException ignored) {}
             if ("0".equals(wfdMode)) {
@@ -302,8 +303,12 @@ public final class Fold8DeXDaemon {
             try { Thread.sleep(200); } catch (InterruptedException ignored) {}
             String sinkName = "0".equals(wfdMode) ? "MacBook Mirror" : "MacBook DeX";
             String binderCmd = "service call display 33 i32 1 s16 \"02:11:22:33:44:55\" s16 \""
-                    + phoneIP + "\" s16 \"7236\" s16 \"" + sinkName + "\" i32 2 i32 0 i32 " + wfdMode + " i32 2 i32 1 "
-                    + "s16 \"connection-type\" s16 \"2\" i32 1 s16 \"mode\" s16 \"" + wfdMode + "\" i32 0 i32 0 null";
+                    + phoneIP + "\" s16 \"7236\" s16 \"" + sinkName + "\" i32 2 i32 0 i32 " + wfdMode + " i32 4 "
+                    + "i32 1 s16 \"connection-type\" s16 \"2\" "
+                    + "i32 1 s16 \"mode\" s16 \"" + wfdMode + "\" "
+                    + "i32 1 s16 \"frequency\" s16 \"5180\" "
+                    + "i32 1 s16 \"high_resolution_mode\" s16 \"true\" "
+                    + "i32 0 i32 0 null";
             String res = runShell(binderCmd);
             // Turn off wireless debugging notification if it was temporarily turned on for bootstrap
             runShell("settings put global adb_wifi_enabled 0");
@@ -312,6 +317,7 @@ public final class Fold8DeXDaemon {
         }
         if ("STOP_WFD_DEX".equals(cmd)) {
             String res = runShell("service call display 15");
+            clearHighQualityWfdConfig();
             restorePhoneBrightnessIfNeeded();
             restoreOriginalMusicVolumeIfNeeded();
             runShell("settings put secure show_ime_with_hard_keyboard 1; settings put global stay_on_while_plugged_in 0; settings put global adb_wifi_enabled 0");
@@ -558,6 +564,52 @@ public final class Fold8DeXDaemon {
                 runShell("cmd device_state state reset >/dev/null 2>&1");
             }
             runShell("svc power stayon false >/dev/null 2>&1");
+        } catch (Throwable ignored) {}
+    }
+
+    private static void writeHighQualityWfdConfig() {
+        String content =
+                "width 1920\n" +
+                "height 1080\n" +
+                "fps 60\n" +
+                "video_codec R1_H.264\n" +
+                "audio_codec LPCM\n" +
+                "hdcp 0\n" +
+                "r2 0\n" +
+                "bitrate_min 20971520\n" +
+                "bitrate_init 29360128\n" +
+                "bitrate_max 37748736\n" +
+                "qp_min 10\n" +
+                "qp_max 20\n";
+        String[] dirs = new String[]{ "/data/media/0/Documents/wfd", "/sdcard/Documents/wfd" };
+        for (String dirPath : dirs) {
+            try {
+                File dir = new File(dirPath);
+                if (!dir.exists()) {
+                    dir.mkdirs();
+                }
+                dir.setReadable(true, false);
+                dir.setExecutable(true, false);
+                File cfg = new File(dir, "wfdconfig.txt");
+                try (FileOutputStream fos = new FileOutputStream(cfg)) {
+                    fos.write(content.getBytes(StandardCharsets.UTF_8));
+                    fos.flush();
+                }
+                cfg.setReadable(true, false);
+                break;
+            } catch (Throwable ignored) {}
+        }
+        runShell("chmod 755 /sdcard/Documents/wfd >/dev/null 2>&1; chmod 644 /sdcard/Documents/wfd/wfdconfig.txt >/dev/null 2>&1");
+    }
+
+    private static void clearHighQualityWfdConfig() {
+        try {
+            File cfg1 = new File("/data/media/0/Documents/wfd/wfdconfig.txt");
+            if (cfg1.exists()) cfg1.delete();
+        } catch (Throwable ignored) {}
+        try {
+            File cfg2 = new File("/sdcard/Documents/wfd/wfdconfig.txt");
+            if (cfg2.exists()) cfg2.delete();
         } catch (Throwable ignored) {}
     }
 

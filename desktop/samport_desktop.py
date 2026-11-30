@@ -184,6 +184,8 @@ class UIBCClient:
     def __init__(self) -> None:
         self._sock: Optional[socket.socket] = None
         self._lock = threading.Lock()
+        self.stream_width = 1920
+        self.stream_height = 1080
 
     def connect(self, host: str, port: int) -> bool:
         self.close()
@@ -233,8 +235,10 @@ class UIBCClient:
         self._send(pkt)
 
     def send_touch(self, action: int, x: int, y: int, pointer_id: int = 0) -> None:
-        cx = max(0, min(1919, int(x)))
-        cy = max(0, min(1079, int(y)))
+        max_w = max(1, self.stream_width - 1)
+        max_h = max(1, self.stream_height - 1)
+        cx = max(0, min(max_w, int(x)))
+        cy = max(0, min(max_h, int(y)))
         pkt = struct.pack(
             ">BBHBHBBHHB",
             0x00, 0x00, 14,
@@ -246,10 +250,12 @@ class UIBCClient:
         self._send(pkt)
 
     def send_multi_touch(self, action: int, p0: tuple[int, int], p1: tuple[int, int]) -> None:
-        x0 = max(0, min(1919, int(p0[0])))
-        y0 = max(0, min(1079, int(p0[1])))
-        x1 = max(0, min(1919, int(p1[0])))
-        y1 = max(0, min(1079, int(p1[1])))
+        max_w = max(1, self.stream_width - 1)
+        max_h = max(1, self.stream_height - 1)
+        x0 = max(0, min(max_w, int(p0[0])))
+        y0 = max(0, min(max_h, int(p0[1])))
+        x1 = max(0, min(max_w, int(p1[0])))
+        y1 = max(0, min(max_h, int(p1[1])))
         # 2 pointers: payload length = 1 + 2 * 5 = 11 bytes -> total = 4 + 3 + 11 = 18 bytes
         pkt = struct.pack(
             ">BBHBHBBHHBHH",
@@ -331,6 +337,11 @@ class WFDStreamDemuxer:
                             self.video_pes.extend(payload)
                         elif self.video_pes:
                             self.video_pes.extend(payload)
+                        if len(self.video_pes) >= 6:
+                            pes_len = (self.video_pes[4] << 8) | self.video_pes[5]
+                            if pes_len > 0 and len(self.video_pes) >= 6 + pes_len:
+                                self._process_video_pes(bytes(self.video_pes))
+                                self.video_pes.clear()
                     elif pid == 0x1100:
                         if pusi:
                             if self.audio_pes:
@@ -493,12 +504,21 @@ class WFDSinkSession:
             if self.already_triggered_on_phone:
                 time.sleep(0.35)
             else:
+                wfd_cfg_cmd = (
+                    "mkdir -p /sdcard/Documents/wfd && "
+                    "printf 'width 1920\\nheight 1080\\nfps 60\\nvideo_codec R1_H.264\\naudio_codec LPCM\\nhdcp 0\\nr2 0\\n"
+                    "bitrate_min 20971520\\nbitrate_init 29360128\\nbitrate_max 37748736\\nqp_min 10\\nqp_max 20\\n' "
+                    "> /sdcard/Documents/wfd/wfdconfig.txt && chmod 644 /sdcard/Documents/wfd/wfdconfig.txt"
+                )
+                if not self.use_wifi_lan and self.serial:
+                    run_adb(["shell", wfd_cfg_cmd], self.serial)
                 fold_suffix = (":INNER" if self.fold_inner_screen else ":OUTER") if self.wfd_mode == 0 else ""
                 resp = self.send_daemon_cmd(f"START_WFD_DEX:{listen_ip}:{self.wfd_mode}{fold_suffix}")
                 if resp and resp.startswith("OK:STARTED:"):
                     time.sleep(0.65)
                 else:
                     run_adb(["shell", "settings put global touch_keyboard 1; settings put global keyboard_dex 1; settings put secure show_ime_with_hard_keyboard 0"], self.serial)
+                    run_adb(["shell", wfd_cfg_cmd], self.serial)
                     run_adb(["shell", "service call display 15"], self.serial)
                     time.sleep(0.65)
                     if self.wfd_mode == 0:
@@ -510,8 +530,11 @@ class WFDSinkSession:
                     binder_cmd = (
                         f'service call display 33 i32 1 s16 "02:11:22:33:44:55" '
                         f's16 "{listen_ip}" s16 "7236" s16 "{sink_name}" '
-                        f'i32 2 i32 0 i32 {self.wfd_mode} i32 2 i32 1 '
-                        f's16 "connection-type" s16 "2" i32 1 s16 "mode" s16 "{self.wfd_mode}" '
+                        f'i32 2 i32 0 i32 {self.wfd_mode} i32 4 '
+                        f'i32 1 s16 "connection-type" s16 "2" '
+                        f'i32 1 s16 "mode" s16 "{self.wfd_mode}" '
+                        f'i32 1 s16 "frequency" s16 "5180" '
+                        f'i32 1 s16 "high_resolution_mode" s16 "true" '
                         f'i32 0 i32 0 null'
                     )
                     run_adb(["shell", binder_cmd], self.serial)
@@ -572,7 +595,7 @@ class WFDSinkSession:
                 elif first_line.startswith("GET_PARAMETER"):
                     if "wfd_video_formats" in body:
                         m3_body = (
-                            "wfd_video_formats: 38 00 03 1f 0001ffff 0000ffff 0000ffff 00 0000 0000 00 none none\r\n"
+                            "wfd_video_formats: 38 00 03 3f 003fffff ffffffff 0003ffff 00 0000 0000 00 none none\r\n"
                             "wfd_audio_codecs: LPCM 00000002 00\r\n"
                             "wfd_client_rtp_ports: RTP/AVP/TCP;unicast 19000 0 mode=play\r\n"
                             "wfd_content_protection: none\r\n"
@@ -602,6 +625,11 @@ class WFDSinkSession:
                         rtsp.sendall(setup_req.encode())
                         conn, _ = srv.accept()
                         conn.settimeout(2.0)
+                        try:
+                            conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+                            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        except Exception:
+                            pass
                         self._rtp_conn_sock = conn
                 elif first_line.startswith("RTSP/1.0 200 OK"):
                     if "Transport:" in headers and session_id is None:
@@ -703,6 +731,8 @@ class DeXInteractiveWidget(QWidget):
         self.is_phone_mirror = is_phone_mirror
         self.phone_display_w = phone_w
         self.phone_display_h = phone_h
+        self.stream_w = 1920.0
+        self.stream_h = 1080.0
         self.uibc = uibc
         self.on_special_key = on_special_key
         self.on_right_click = on_right_click
@@ -715,6 +745,9 @@ class DeXInteractiveWidget(QWidget):
         self._is_scrolling = False
         self._scroll_x = 960.0
         self._scroll_y = 540.0
+        self._scroll_vel_x = 0.0
+        self._scroll_vel_y = 0.0
+        self._last_sig_scroll_ts = 0.0
         self._scroll_timer = QTimer(self)
         self._scroll_timer.setSingleShot(True)
         self._scroll_timer.timeout.connect(self._finish_scroll_drag)
@@ -726,13 +759,22 @@ class DeXInteractiveWidget(QWidget):
         self.setMouseTracking(True)
 
     def update_frame(self, image: QImage) -> None:
+        iw = image.width()
+        ih = image.height()
+        if iw > 0 and ih > 0 and (iw != int(self.stream_w) or ih != int(self.stream_h)):
+            self.stream_w = float(iw)
+            self.stream_h = float(ih)
+            self.uibc.stream_width = iw
+            self.uibc.stream_height = ih
         self._current_image = image
         self.update()
 
     def _compute_video_rect(self) -> QRect:
         bw = max(1.0, float(self.width()))
         bh = max(1.0, float(self.height()))
-        wfd_aspect = 1920.0 / 1080.0
+        sw = max(1.0, self.stream_w)
+        sh = max(1.0, self.stream_h)
+        wfd_aspect = sw / sh
         phone_aspect = max(0.2, self.phone_display_w / max(1.0, self.phone_display_h))
 
         if self.is_phone_mirror and phone_aspect < wfd_aspect:
@@ -762,20 +804,24 @@ class DeXInteractiveWidget(QWidget):
                 return QRect(0, int(round((bh - vh) / 2.0)), int(round(bw)), int(round(vh)))
 
     def _active_x_bounds(self) -> tuple[float, float]:
-        wfd_aspect = 1920.0 / 1080.0
+        sw = max(1.0, self.stream_w)
+        sh = max(1.0, self.stream_h)
+        wfd_aspect = sw / sh
         phone_aspect = max(0.2, self.phone_display_w / max(1.0, self.phone_display_h))
         if self.is_phone_mirror and phone_aspect < wfd_aspect:
-            real_w = 1080.0 * phone_aspect
-            pillar = (1920.0 - real_w) / 2.0
-            return pillar + 20.0, 1920.0 - pillar - 20.0
-        return 40.0, 1880.0
+            real_w = sh * phone_aspect
+            pillar = (sw - real_w) / 2.0
+            return pillar + 20.0, sw - pillar - 20.0
+        return 40.0, sw - 40.0
 
     def _dex_coords(self, pos: QPoint) -> tuple[int, int]:
         vrect = self._compute_video_rect()
+        sw = max(1.0, self.stream_w)
+        sh = max(1.0, self.stream_h)
         norm_x = (pos.x() - vrect.x()) / max(1.0, float(vrect.width()))
         norm_y = (pos.y() - vrect.y()) / max(1.0, float(vrect.height()))
-        dx = max(0, min(1919, int(norm_x * 1920.0)))
-        dy = max(0, min(1079, int(norm_y * 1080.0)))
+        dx = max(0, min(int(sw) - 1, int(norm_x * sw)))
+        dy = max(0, min(int(sh) - 1, int(norm_y * sh)))
         return dx, dy
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
@@ -790,7 +836,20 @@ class DeXInteractiveWidget(QWidget):
         if not self._is_scrolling:
             return
         self._is_scrolling = False
-        self.uibc.send_touch(1, int(round(self._scroll_x)), int(round(self._scroll_y)))
+        now = time.monotonic()
+        xb_min, xb_max = self._active_x_bounds()
+        max_y = max(100.0, self.stream_h - 40.0)
+        if (now - self._last_sig_scroll_ts) < 0.085 and (self._scroll_vel_x ** 2 + self._scroll_vel_y ** 2) ** 0.5 >= 4.0:
+            s1x = max(xb_min, min(xb_max, self._scroll_x + self._scroll_vel_x * 0.65))
+            s1y = max(40.0, min(max_y, self._scroll_y + self._scroll_vel_y * 0.65))
+            s2x = max(xb_min, min(xb_max, s1x + self._scroll_vel_x * 0.65))
+            s2y = max(40.0, min(max_y, s1y + self._scroll_vel_y * 0.65))
+            self.uibc.send_touch(2, int(round(s1x)), int(round(s1y)))
+            self.uibc.send_touch(1, int(round(s2x)), int(round(s2y)))
+        else:
+            self.uibc.send_touch(1, int(round(self._scroll_x)), int(round(self._scroll_y)))
+        self._scroll_vel_x = 0.0
+        self._scroll_vel_y = 0.0
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
         self._finish_scroll_drag()
@@ -810,7 +869,7 @@ class DeXInteractiveWidget(QWidget):
         if not (event.buttons() & Qt.MouseButton.LeftButton):
             return
         now = time.monotonic()
-        if now - self._last_drag_time < 0.008:
+        if now - self._last_drag_time < 0.004:
             return
         self._last_drag_time = now
         x, y = self._dex_coords(event.position().toPoint())
@@ -825,51 +884,62 @@ class DeXInteractiveWidget(QWidget):
         pixel_delta = event.pixelDelta()
         angle_delta = event.angleDelta()
         if not pixel_delta.isNull():
-            dx = float(pixel_delta.x()) * 1.85
-            dy = float(pixel_delta.y()) * 1.85
+            dx = float(pixel_delta.x()) * 2.05
+            dy = float(pixel_delta.y()) * 2.05
         else:
-            dx = (float(angle_delta.x()) / 120.0) * 68.0
-            dy = (float(angle_delta.y()) / 120.0) * 68.0
+            dx = (float(angle_delta.x()) / 120.0) * 72.0
+            dy = (float(angle_delta.y()) / 120.0) * 72.0
         hypot_len = (dx * dx + dy * dy) ** 0.5
         if hypot_len < 0.25:
             return
 
+        now = time.monotonic()
         xb_min, xb_max = self._active_x_bounds()
+        sh = max(200.0, self.stream_h)
+        min_y = 40.0
+        max_y = sh - 40.0
         anchor_x, anchor_y = self._dex_coords(event.position().toPoint())
 
         if not self._is_scrolling:
             start_x = max(xb_min + 30.0, min(xb_max - 30.0, float(anchor_x)))
-            start_y = max(80.0, min(1000.0, float(anchor_y)))
+            start_y = max(80.0, min(sh - 80.0, float(anchor_y)))
             self._is_scrolling = True
+            self._scroll_vel_x = dx
+            self._scroll_vel_y = dy
+            self._last_sig_scroll_ts = now
             self.uibc.send_touch(0, int(round(start_x)), int(round(start_y)))
             ux = dx / hypot_len
             uy = dy / hypot_len
             primer_x = max(xb_min, min(xb_max, start_x + ux * 12.0))
-            primer_y = max(40.0, min(1040.0, start_y + uy * 12.0))
+            primer_y = max(min_y, min(max_y, start_y + uy * 12.0))
             self.uibc.send_touch(2, int(round(primer_x)), int(round(primer_y)))
             self._scroll_x = max(xb_min, min(xb_max, primer_x + dx))
-            self._scroll_y = max(40.0, min(1040.0, primer_y + dy))
+            self._scroll_y = max(min_y, min(max_y, primer_y + dy))
             self.uibc.send_touch(2, int(round(self._scroll_x)), int(round(self._scroll_y)))
         else:
+            if hypot_len >= 3.0:
+                self._scroll_vel_x = self._scroll_vel_x * 0.35 + dx * 0.65
+                self._scroll_vel_y = self._scroll_vel_y * 0.35 + dy * 0.65
+                self._last_sig_scroll_ts = now
             next_x = self._scroll_x + dx
             next_y = self._scroll_y + dy
-            if next_x < xb_min + 20.0 or next_x > xb_max - 20.0 or next_y < 65.0 or next_y > 1015.0:
+            if next_x < xb_min + 20.0 or next_x > xb_max - 20.0 or next_y < 65.0 or next_y > (sh - 65.0):
                 self.uibc.send_touch(1, int(round(self._scroll_x)), int(round(self._scroll_y)))
                 reset_x = max(xb_min + 45.0, min(xb_max - 45.0, float(anchor_x)))
-                reset_y = max(120.0, min(960.0, float(anchor_y)))
+                reset_y = max(120.0, min(sh - 120.0, float(anchor_y)))
                 self.uibc.send_touch(0, int(round(reset_x)), int(round(reset_y)))
                 ux = dx / hypot_len
                 uy = dy / hypot_len
                 primer_x = max(xb_min, min(xb_max, reset_x + ux * 12.0))
-                primer_y = max(40.0, min(1040.0, reset_y + uy * 12.0))
+                primer_y = max(min_y, min(max_y, reset_y + uy * 12.0))
                 self.uibc.send_touch(2, int(round(primer_x)), int(round(primer_y)))
                 next_x = primer_x + dx
                 next_y = primer_y + dy
             self._scroll_x = max(xb_min, min(xb_max, next_x))
-            self._scroll_y = max(40.0, min(1040.0, next_y))
+            self._scroll_y = max(min_y, min(max_y, next_y))
             self.uibc.send_touch(2, int(round(self._scroll_x)), int(round(self._scroll_y)))
 
-        self._scroll_timer.start(160)
+        self._scroll_timer.start(140)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
         mods = event.modifiers()
