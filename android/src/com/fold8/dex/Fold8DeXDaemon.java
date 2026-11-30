@@ -49,8 +49,13 @@ public final class Fold8DeXDaemon {
     private static volatile Field sDisplayInfoLogicalWidthField;
     private static volatile Field sDisplayInfoLogicalHeightField;
     private static volatile Object sClipboardService;
+    private static volatile Object sAudioService;
+    private static volatile IBinder sAudioBinderToken = new android.os.Binder();
     private static volatile int sSavedBrightness = -1;
     private static volatile int sSavedBrightnessMode = -1;
+    private static volatile int sSavedScreenOffTimeout = -1;
+    private static volatile int sSavedMusicVolume = -1;
+    private static volatile boolean sDeviceStateOverridden = false;
 
     public static void main(String[] args) {
         System.out.println("[Fold8DeXDaemon] Starting on UDP :" + DAEMON_PORT + " and TCP :" + TCP_PORT);
@@ -125,6 +130,11 @@ public final class Fold8DeXDaemon {
             if (binder != null) {
                 Class<?> stubClass = Class.forName("android.content.IClipboard$Stub");
                 sClipboardService = stubClass.getMethod("asInterface", IBinder.class).invoke(null, binder);
+            }
+            IBinder audioBinder = (IBinder) smClass.getMethod("getService", String.class).invoke(null, "audio");
+            if (audioBinder != null) {
+                Class<?> audioStub = Class.forName("android.media.IAudioService$Stub");
+                sAudioService = audioStub.getMethod("asInterface", IBinder.class).invoke(null, audioBinder);
             }
         } catch (Throwable t) {
             t.printStackTrace();
@@ -231,20 +241,37 @@ public final class Fold8DeXDaemon {
             }
             String phoneIP = arg;
             String wfdMode = "2"; // Default: 2 = Samsung DeX, 0 = Phone Mirror (iPhone Mirroring style)
-            int colonIdx = arg.indexOf(':');
-            if (colonIdx > 0) {
-                phoneIP = arg.substring(0, colonIdx).trim();
-                String m = arg.substring(colonIdx + 1).trim();
+            String foldScreenMode = ""; // Optional: "INNER" (state 3) or "OUTER" (state 0)
+            String[] startParts = arg.split(":");
+            if (startParts.length >= 1) {
+                phoneIP = startParts[0].trim();
+            }
+            if (startParts.length >= 2) {
+                String m = startParts[1].trim();
                 if ("0".equals(m) || "2".equals(m)) {
                     wfdMode = m;
                 }
             }
+            if (startParts.length >= 3) {
+                foldScreenMode = startParts[2].trim().toUpperCase();
+            }
             // Route IME policy so typing on Mac never pops up the soft keyboard on the phone.
             runShell("settings put global touch_keyboard 1; settings put global keyboard_dex 1; settings put secure show_ime_with_hard_keyboard 0");
+            saveOriginalMusicVolumeIfNeeded();
             runShell("service call display 15");
             try { Thread.sleep(650); } catch (InterruptedException ignored) {}
             if ("0".equals(wfdMode)) {
-                // Phone Mirror mode: wake Display 0 so SurfaceFlinger composites at 60fps, and dim physical backlight to save battery
+                // Phone Mirror mode: apply requested fold screen (Outer cover vs Inner main screen),
+                // keep Display 0 awake so SurfaceFlinger & r_submix audio never sleep, and dim physical OLED backlight to 2.
+                if ("INNER".equals(foldScreenMode)) {
+                    sDeviceStateOverridden = true;
+                    runShell("cmd device_state state 3 >/dev/null 2>&1");
+                    try { Thread.sleep(250); } catch (InterruptedException ignored) {}
+                } else if ("OUTER".equals(foldScreenMode)) {
+                    sDeviceStateOverridden = true;
+                    runShell("cmd device_state state 0 >/dev/null 2>&1");
+                    try { Thread.sleep(250); } catch (InterruptedException ignored) {}
+                }
                 saveAndDimPhoneBrightness();
                 runShell("input keyevent 224; wm dismiss-keyguard >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7");
             } else {
@@ -259,13 +286,43 @@ public final class Fold8DeXDaemon {
             String res = runShell(binderCmd);
             // Turn off wireless debugging notification if it was temporarily turned on for bootstrap
             runShell("settings put global adb_wifi_enabled 0");
+            scheduleWfdAudioUnmute();
             return "OK:STARTED:" + wfdMode + ":" + res;
         }
         if ("STOP_WFD_DEX".equals(cmd)) {
             String res = runShell("service call display 15");
             restorePhoneBrightnessIfNeeded();
+            restoreOriginalMusicVolumeIfNeeded();
             runShell("settings put secure show_ime_with_hard_keyboard 1; settings put global stay_on_while_plugged_in 0; settings put global adb_wifi_enabled 0");
             return "OK:STOPPED:" + res;
+        }
+        if ("ENSURE_WFD_AUDIO".equals(cmd)) {
+            ensureWfdAudioRoutedAndUnmuted();
+            return "OK:AUDIO_UNMUTED";
+        }
+        if (cmd.startsWith("SET_FOLD_SCREEN:")) {
+            String target = cmd.substring("SET_FOLD_SCREEN:".length()).trim().toUpperCase();
+            if ("INNER".equals(target) || "3".equals(target)) {
+                sDeviceStateOverridden = true;
+                runShell("cmd device_state state 3 >/dev/null 2>&1; input keyevent 224; wm dismiss-keyguard >/dev/null 2>&1");
+                try { Thread.sleep(380); } catch (InterruptedException ignored) {}
+                saveAndDimPhoneBrightness();
+                runShell("am broadcast -a com.samsung.intent.action.ROTATION_CHANGED >/dev/null 2>&1");
+            } else if ("OUTER".equals(target) || "0".equals(target)) {
+                sDeviceStateOverridden = true;
+                runShell("cmd device_state state 0 >/dev/null 2>&1; input keyevent 224; wm dismiss-keyguard >/dev/null 2>&1");
+                try { Thread.sleep(380); } catch (InterruptedException ignored) {}
+                saveAndDimPhoneBrightness();
+                runShell("am broadcast -a com.samsung.intent.action.ROTATION_CHANGED >/dev/null 2>&1");
+            } else {
+                sDeviceStateOverridden = false;
+                runShell("cmd device_state state reset >/dev/null 2>&1; input keyevent 224; wm dismiss-keyguard >/dev/null 2>&1");
+                try { Thread.sleep(380); } catch (InterruptedException ignored) {}
+                saveAndDimPhoneBrightness();
+                runShell("am broadcast -a com.samsung.intent.action.ROTATION_CHANGED >/dev/null 2>&1");
+            }
+            ensureWfdAudioRoutedAndUnmuted();
+            return "DISPLAY_SIZE:" + getPrimaryDisplaySizeString();
         }
         if ("GET_PHONE_DISPLAY_SIZE".equals(cmd)) {
             return "DISPLAY_SIZE:" + getPrimaryDisplaySizeString();
@@ -431,7 +488,11 @@ public final class Fold8DeXDaemon {
                 try { sSavedBrightness = Integer.parseInt(curB); } catch (Throwable ignored) {}
                 try { sSavedBrightnessMode = Integer.parseInt(curM); } catch (Throwable ignored) {}
             }
-            runShell("settings put system screen_brightness_mode 0; settings put system screen_brightness 2");
+            if (sSavedScreenOffTimeout < 0) {
+                String curT = runShell("settings get system screen_off_timeout").trim();
+                try { sSavedScreenOffTimeout = Integer.parseInt(curT); } catch (Throwable ignored) {}
+            }
+            runShell("settings put system screen_brightness_mode 0; settings put system screen_brightness 2; settings put system screen_off_timeout 1800000; svc power stayon true >/dev/null 2>&1");
         } catch (Throwable ignored) {}
     }
 
@@ -444,6 +505,91 @@ public final class Fold8DeXDaemon {
             if (sSavedBrightnessMode >= 0) {
                 runShell("settings put system screen_brightness_mode " + sSavedBrightnessMode);
                 sSavedBrightnessMode = -1;
+            }
+            if (sSavedScreenOffTimeout >= 0) {
+                runShell("settings put system screen_off_timeout " + sSavedScreenOffTimeout);
+                sSavedScreenOffTimeout = -1;
+            }
+            if (sDeviceStateOverridden) {
+                sDeviceStateOverridden = false;
+                runShell("cmd device_state state reset >/dev/null 2>&1");
+            }
+            runShell("svc power stayon false >/dev/null 2>&1");
+        } catch (Throwable ignored) {}
+    }
+
+    private static void saveOriginalMusicVolumeIfNeeded() {
+        try {
+            if (sSavedMusicVolume < 0 && sAudioService != null) {
+                Method getVol = sAudioService.getClass().getMethod("getStreamVolume", int.class);
+                Object v = getVol.invoke(sAudioService, 3); // STREAM_MUSIC = 3
+                if (v instanceof Integer) {
+                    sSavedMusicVolume = (Integer) v;
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void restoreOriginalMusicVolumeIfNeeded() {
+        try {
+            if (sAudioService != null) {
+                try {
+                    Method forceSubmix = sAudioService.getClass().getMethod("forceRemoteSubmixFullVolume", boolean.class, IBinder.class);
+                    forceSubmix.invoke(sAudioService, false, sAudioBinderToken);
+                } catch (Throwable ignored) {}
+                if (sSavedMusicVolume >= 0) {
+                    try {
+                        Method setVol = sAudioService.getClass().getMethod("setStreamVolume", int.class, int.class, int.class, String.class);
+                        setVol.invoke(sAudioService, 3, sSavedMusicVolume, 0, "com.android.shell");
+                    } catch (Throwable ignored) {
+                        runShell("cmd media_session volume --stream 3 --set " + sSavedMusicVolume + " >/dev/null 2>&1");
+                    }
+                    sSavedMusicVolume = -1;
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void scheduleWfdAudioUnmute() {
+        new Thread(() -> {
+            int[] delaysMs = new int[]{ 800, 1700, 3000 };
+            for (int d : delaysMs) {
+                try { Thread.sleep(d); } catch (InterruptedException ignored) {}
+                ensureWfdAudioRoutedAndUnmuted();
+            }
+        }, "SamportWfdAudioUnmute").start();
+    }
+
+    private static void ensureWfdAudioRoutedAndUnmuted() {
+        try {
+            try {
+                Class<?> audioSys = Class.forName("android.media.AudioSystem");
+                Method setParams = audioSys.getMethod("setParameters", String.class);
+                setParams.invoke(null, "screen_state=on");
+            } catch (Throwable ignored) {}
+            try {
+                Class<?> semAudio = Class.forName("com.samsung.android.media.SemAudioSystem");
+                Method setPolicy = semAudio.getMethod("setPolicyParameters", String.class);
+                setPolicy.invoke(null, "l_dex_key;path=dex");
+            } catch (Throwable ignored) {}
+            if (sAudioService != null) {
+                try {
+                    Method forceSubmix = sAudioService.getClass().getMethod("forceRemoteSubmixFullVolume", boolean.class, IBinder.class);
+                    forceSubmix.invoke(sAudioService, true, sAudioBinderToken);
+                } catch (Throwable ignored) {}
+                try {
+                    // Device 25 / 0x8000 = AUDIO_DEVICE_OUT_REMOTE_SUBMIX
+                    Method semSetVol = sAudioService.getClass().getMethod("semSetStreamVolume", int.class, int.class, int.class, int.class);
+                    semSetVol.invoke(sAudioService, 3, 15, 0, 25);
+                } catch (Throwable ignored) {}
+                try {
+                    Method setVol = sAudioService.getClass().getMethod("setStreamVolume", int.class, int.class, int.class, String.class);
+                    setVol.invoke(sAudioService, 3, 15, 0, "com.android.shell");
+                } catch (Throwable ignored) {
+                    runShell("cmd media_session volume --stream 3 --set 15 >/dev/null 2>&1");
+                }
+            } else {
+                runShell("cmd media_session volume --stream 3 --set 15 >/dev/null 2>&1");
             }
         } catch (Throwable ignored) {}
     }

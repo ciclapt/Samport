@@ -22,6 +22,9 @@ public final class MainActivity extends Activity implements DeXController.Status
     private TextView tvStatus;
     private TextView tabDeX;
     private TextView tabPhone;
+    private LinearLayout foldScreenPill;
+    private TextView tabCoverScreen;
+    private TextView tabInnerScreen;
     private Button btnToggleDeX;
 
     private final BroadcastReceiver stateReceiver = new BroadcastReceiver() {
@@ -132,6 +135,32 @@ public final class MainActivity extends Activity implements DeXController.Status
         modePill.addView(tabPhone, tabLp);
         root.addView(modePill, pillLp);
 
+        foldScreenPill = new LinearLayout(this);
+        foldScreenPill.setOrientation(LinearLayout.HORIZONTAL);
+        foldScreenPill.setGravity(Gravity.CENTER);
+        foldScreenPill.setPadding(dp(4), dp(4), dp(4), dp(4));
+        foldScreenPill.setBackground(roundedBg(Color.parseColor("#11183C"), 18));
+        LinearLayout.LayoutParams foldPillLp = new LinearLayout.LayoutParams(dp(240), dp(38));
+        foldPillLp.bottomMargin = dp(20);
+
+        tabCoverScreen = new TextView(this);
+        tabCoverScreen.setText(DeXController.tr("Màn ngoài", "Cover Screen"));
+        tabCoverScreen.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tabCoverScreen.setTypeface(Typeface.DEFAULT_BOLD);
+        tabCoverScreen.setGravity(Gravity.CENTER);
+        tabCoverScreen.setOnClickListener(v -> onFoldScreenSelected(false));
+
+        tabInnerScreen = new TextView(this);
+        tabInnerScreen.setText(DeXController.tr("Màn trong", "Inner Screen"));
+        tabInnerScreen.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tabInnerScreen.setTypeface(Typeface.DEFAULT_BOLD);
+        tabInnerScreen.setGravity(Gravity.CENTER);
+        tabInnerScreen.setOnClickListener(v -> onFoldScreenSelected(true));
+
+        foldScreenPill.addView(tabCoverScreen, tabLp);
+        foldScreenPill.addView(tabInnerScreen, tabLp);
+        root.addView(foldScreenPill, foldPillLp);
+
         btnToggleDeX = new Button(this);
         btnToggleDeX.setAllCaps(false);
         btnToggleDeX.setTextColor(Color.WHITE);
@@ -160,6 +189,18 @@ public final class MainActivity extends Activity implements DeXController.Status
         }
     }
 
+    private void onFoldScreenSelected(boolean inner) {
+        boolean current = DeXController.isFoldInnerScreenSelected(this);
+        if (current == inner) return;
+        DeXController.setFoldInnerScreenSelected(this, inner);
+        refreshUiState();
+        if (DeXController.isDeXMarkedActive(this) && DeXController.getSelectedWfdMode(this) == 0) {
+            new Thread(() -> {
+                DeXController.sendLocalDaemonCommand(inner ? "SET_FOLD_SCREEN:INNER" : "SET_FOLD_SCREEN:OUTER", 2000);
+            }).start();
+        }
+    }
+
     private void onToggleClicked() {
         boolean active = DeXController.isDeXMarkedActive(this);
         btnToggleDeX.setEnabled(false);
@@ -175,6 +216,7 @@ public final class MainActivity extends Activity implements DeXController.Status
     private void refreshUiState() {
         final boolean active = DeXController.isDeXMarkedActive(this);
         final int wfdMode = DeXController.getSelectedWfdMode(this);
+        final boolean foldInner = DeXController.isFoldInnerScreenSelected(this);
         runOnUiThread(() -> {
             btnToggleDeX.setEnabled(true);
             if (wfdMode == 2) {
@@ -182,11 +224,24 @@ public final class MainActivity extends Activity implements DeXController.Status
                 tabDeX.setBackground(roundedBg(Color.parseColor("#2563EB"), 16));
                 tabPhone.setTextColor(Color.parseColor("#8B949E"));
                 tabPhone.setBackground(null);
+                foldScreenPill.setVisibility(android.view.View.GONE);
             } else {
                 tabPhone.setTextColor(Color.WHITE);
                 tabPhone.setBackground(roundedBg(Color.parseColor("#2563EB"), 16));
                 tabDeX.setTextColor(Color.parseColor("#8B949E"));
                 tabDeX.setBackground(null);
+                foldScreenPill.setVisibility(android.view.View.VISIBLE);
+                if (foldInner) {
+                    tabInnerScreen.setTextColor(Color.WHITE);
+                    tabInnerScreen.setBackground(roundedBg(Color.parseColor("#2563EB"), 14));
+                    tabCoverScreen.setTextColor(Color.parseColor("#8B949E"));
+                    tabCoverScreen.setBackground(null);
+                } else {
+                    tabCoverScreen.setTextColor(Color.WHITE);
+                    tabCoverScreen.setBackground(roundedBg(Color.parseColor("#2563EB"), 14));
+                    tabInnerScreen.setTextColor(Color.parseColor("#8B949E"));
+                    tabInnerScreen.setBackground(null);
+                }
             }
             if (active) {
                 tvStatus.setText(wfdMode == 0

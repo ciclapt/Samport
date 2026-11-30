@@ -109,8 +109,9 @@ final class LPCMAudioPlayer {
     private var audioQueue: AudioQueueRef?
     private let lock = NSLock()
     private var freeBuffers = [AudioQueueBufferRef]()
+    private var inFlightBuffers: Int = 0
     private var isStarted = false
-    private let bufferCount = 32
+    private let bufferCount = 48
     private let bufferByteSize: UInt32 = 4096
     var isMuted: Bool = false
 
@@ -151,6 +152,7 @@ final class LPCMAudioPlayer {
             &q
         )
         guard status == noErr, let validQueue = q else { return }
+        AudioQueueSetParameter(validQueue, kAudioQueueParam_Volume, 1.0)
         self.audioQueue = validQueue
 
         lock.lock()
@@ -165,17 +167,23 @@ final class LPCMAudioPlayer {
 
     private func recycleBuffer(_ buffer: AudioQueueBufferRef) {
         lock.lock()
+        if inFlightBuffers > 0 {
+            inFlightBuffers -= 1
+        }
+        if inFlightBuffers == 0 {
+            isStarted = false
+        }
         if freeBuffers.count < bufferCount {
             freeBuffers.append(buffer)
         }
         lock.unlock()
     }
 
-    func enqueueLPCM(_ pcmBytes: ArraySlice<UInt8>) {
-        guard !isMuted, !pcmBytes.isEmpty, let q = audioQueue else { return }
+    func enqueueLPCM(_ pcmBytes: [UInt8]) {
+        guard !isMuted, pcmBytes.count >= 4, let q = audioQueue else { return }
 
-        var offset = pcmBytes.startIndex
-        let end = pcmBytes.endIndex
+        var offset = 0
+        let end = (pcmBytes.count / 4) * 4
 
         while offset < end {
             let chunkLen = min(Int(bufferByteSize), end - offset)
@@ -188,19 +196,32 @@ final class LPCMAudioPlayer {
                 break
             }
 
-            pcmBytes[offset..<(offset + chunkLen)].withUnsafeBytes { raw in
+            pcmBytes.withUnsafeBytes { raw in
                 if let src = raw.baseAddress {
-                    memcpy(buf.pointee.mAudioData, src, chunkLen)
+                    memcpy(buf.pointee.mAudioData, src.advanced(by: offset), chunkLen)
                 }
             }
             buf.pointee.mAudioDataByteSize = UInt32(chunkLen)
             let err = AudioQueueEnqueueBuffer(q, buf, 0, nil)
             if err != noErr {
-                recycleBuffer(buf)
+                lock.lock()
+                if freeBuffers.count < bufferCount {
+                    freeBuffers.append(buf)
+                }
+                lock.unlock()
                 break
             }
-            if !isStarted {
+
+            var shouldStart = false
+            lock.lock()
+            inFlightBuffers += 1
+            if !isStarted && inFlightBuffers >= 2 {
                 isStarted = true
+                shouldStart = true
+            }
+            lock.unlock()
+
+            if shouldStart {
                 AudioQueueStart(q, nil)
             }
             offset += chunkLen
@@ -210,7 +231,10 @@ final class LPCMAudioPlayer {
     func stop() {
         guard let q = audioQueue else { return }
         audioQueue = nil
+        lock.lock()
         isStarted = false
+        inFlightBuffers = 0
+        lock.unlock()
         AudioQueueStop(q, true)
         AudioQueueDispose(q, true)
         lock.lock()
@@ -379,6 +403,13 @@ final class WFDTSStreamDemuxer {
                         } else if !audioPESBuffer.isEmpty {
                             audioPESBuffer.append(contentsOf: payload)
                         }
+                        if audioPESBuffer.count >= 6 {
+                            let pesPayloadLen = (Int(audioPESBuffer[4]) << 8) | Int(audioPESBuffer[5])
+                            if pesPayloadLen > 0 && audioPESBuffer.count >= 6 + pesPayloadLen {
+                                processAudioPES(audioPESBuffer)
+                                audioPESBuffer.removeAll(keepingCapacity: true)
+                            }
+                        }
                     }
                 }
             }
@@ -389,12 +420,16 @@ final class WFDTSStreamDemuxer {
     private func processAudioPES(_ pes: [UInt8]) {
         guard pes.count > 14 else { return }
         guard pes[0] == 0x00 && pes[1] == 0x00 && pes[2] == 0x01 else { return }
+        let pesPayloadLen = (Int(pes[4]) << 8) | Int(pes[5])
+        let pesEnd = (pesPayloadLen > 0) ? min(pes.count, 6 + pesPayloadLen) : pes.count
         let pesHdrLen = Int(pes[8])
         // After 9-byte fixed PES header + pesHdrLen comes the 4-byte WFD LPCM sub-header (0xA0 0x06 0x00 0x11)
         let pcmStart = 9 + pesHdrLen + 4
-        guard pcmStart < pes.count else { return }
+        guard pcmStart + 4 <= pesEnd else { return }
+        let alignedCount = ((pesEnd - pcmStart) / 4) * 4
+        guard alignedCount > 0 else { return }
         decodedAudioPackets += 1
-        audioPlayer.enqueueLPCM(pes[pcmStart..<pes.count])
+        audioPlayer.enqueueLPCM(Array(pes[pcmStart..<(pcmStart + alignedCount)]))
     }
 
     private func processVideoPES(_ pes: [UInt8]) {
@@ -1158,6 +1193,7 @@ final class WFDSinkSession {
     let notifyPhoneIP: String
     let fps: Int
     let wfdMode: Int
+    let foldInnerScreen: Bool
     let alreadyTriggeredOnPhone: Bool
     var suppressDisconnectCleanup = false
     let uibc = UIBCClient()
@@ -1190,6 +1226,7 @@ final class WFDSinkSession {
         notifyPhoneIP: String = "",
         fps: Int,
         wfdMode: Int = 2,
+        foldInnerScreen: Bool = false,
         alreadyTriggeredOnPhone: Bool = false,
         displayLayer: AVSampleBufferDisplayLayer,
         runADBCommand: @escaping ([String]) -> String,
@@ -1204,6 +1241,7 @@ final class WFDSinkSession {
         self.notifyPhoneIP = notifyPhoneIP.isEmpty ? phoneIP : notifyPhoneIP
         self.fps = fps
         self.wfdMode = wfdMode
+        self.foldInnerScreen = foldInnerScreen
         self.alreadyTriggeredOnPhone = alreadyTriggeredOnPhone
         self.demuxer = WFDTSStreamDemuxer(displayLayer: displayLayer)
         self.runADBCommand = runADBCommand
@@ -1353,7 +1391,8 @@ final class WFDSinkSession {
             Thread.sleep(forTimeInterval: 0.35)
         } else {
             onLog("[*] Đang kích hoạt engine WFD gốc (IDisplayManager Transaction 33, mode=\(wfdMode), ip=\(listenIP):7236)...")
-            if let daemonResp = sendDaemonCommand("START_WFD_DEX:\(listenIP):\(wfdMode)"),
+            let foldSuffix = (wfdMode == 0) ? (foldInnerScreen ? ":INNER" : ":OUTER") : ""
+            if let daemonResp = sendDaemonCommand("START_WFD_DEX:\(listenIP):\(wfdMode)\(foldSuffix)"),
                daemonResp.hasPrefix("OK:STARTED:") {
                 Thread.sleep(forTimeInterval: 0.65)
             } else {
@@ -1361,7 +1400,8 @@ final class WFDSinkSession {
                 _ = runADBCommand(["shell", "service call display 15"])
                 Thread.sleep(forTimeInterval: 0.65)
                 if wfdMode == 0 {
-                    _ = runADBCommand(["shell", "input keyevent 224; wm dismiss-keyguard >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7"])
+                    let stateCmd = foldInnerScreen ? "cmd device_state state 3;" : "cmd device_state state 0;"
+                    _ = runADBCommand(["shell", "\(stateCmd) input keyevent 224; wm dismiss-keyguard >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7; svc power stayon true >/dev/null 2>&1; cmd media_session volume --stream 3 --set 15 >/dev/null 2>&1"])
                 }
                 _ = runADBCommand(["shell", "settings", "put", "global", "wifi_display_on", "1"])
                 Thread.sleep(forTimeInterval: 0.25)
@@ -1535,6 +1575,9 @@ final class WFDSinkSession {
                 let now = ProcessInfo.processInfo.systemUptime
                 if !sentAutoUnlock && (now - streamStart) >= 1.1 {
                     sentAutoUnlock = true
+                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                        _ = self?.sendDaemonCommand("ENSURE_WFD_AUDIO")
+                    }
                     if wfdMode == 2 {
                         onLog("[*] Tự động gửi gói UIBC Touch (960, 540) để mở khóa màn hình chờ Wireless DeX...")
                         sendUnlockTap()
@@ -1570,6 +1613,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var modePhoneBgView: NSView!
     var modeDeXLabel: NSTextField!
     var modePhoneLabel: NSTextField!
+
+    // Fold8 Screen Selector (Màn ngoài / Cover vs Màn trong / Inner) in Launcher & Titlebar
+    var foldScreenPillView: NSView!
+    var foldCoverBgView: NSView!
+    var foldInnerBgView: NSView!
+    var foldCoverLabel: NSTextField!
+    var foldInnerLabel: NSTextField!
+
+    var titlebarFoldCoverBgView: NSView?
+    var titlebarFoldInnerBgView: NSView?
+    var titlebarFoldCoverLabel: NSTextField?
+    var titlebarFoldInnerLabel: NSTextField?
+
     var toggleButton: NSButton!
     var toggleBgView: NSView!
     var toggleTitleField: NSTextField!
@@ -1578,6 +1634,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var dexView: DeXInteractiveView?
     var wfdSession: WFDSinkSession?
     var selectedWfdMode: Int = 2 // 2 = Samsung DeX, 0 = Phone Mirror (iPhone Mirroring style)
+    var selectedFoldInnerScreen: Bool = false // false = Cover Screen (1248x1972), true = Inner Screen (2448x1848)
     var phoneLogicalSize = NSSize(width: 1248, height: 1972)
     var activeSerial: String?
     var activeWifiIP: String?
@@ -2062,6 +2119,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let changed = abs(self.phoneLogicalSize.width - newSize.width) > 2.0 ||
                           abs(self.phoneLogicalSize.height - newSize.height) > 2.0
             self.phoneLogicalSize = newSize
+            let isInnerNow = (max(newSize.width, newSize.height) > 2100.0 && min(newSize.width, newSize.height) > 1600.0)
+            if self.selectedFoldInnerScreen != isInnerNow {
+                self.selectedFoldInnerScreen = isInnerNow
+                self.updateToggleUI()
+            }
             if let v = self.dexView, v.isPhoneMirrorMode {
                 if abs(v.phoneDisplayWidth - newSize.width) > 1.0 || abs(v.phoneDisplayHeight - newSize.height) > 1.0 {
                     v.phoneDisplayWidth = newSize.width
@@ -2120,7 +2182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func buildWindow() {
-        let rect = NSRect(x: 0, y: 0, width: 320, height: 356)
+        let rect = NSRect(x: 0, y: 0, width: 320, height: 392)
         window = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable],
@@ -2135,7 +2197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let content = window.contentView else { return }
 
         if let logo = appLogoImage() {
-            let iconView = NSImageView(frame: NSRect(x: (rect.width - 88) / 2, y: 234, width: 88, height: 88))
+            let iconView = NSImageView(frame: NSRect(x: (rect.width - 88) / 2, y: 272, width: 88, height: 88))
             iconView.image = logo
             iconView.imageScaling = .scaleProportionallyUpOrDown
             content.addSubview(iconView)
@@ -2145,18 +2207,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         titleLabel.font = NSFont.boldSystemFont(ofSize: 24)
         titleLabel.textColor = .white
         titleLabel.alignment = .center
-        titleLabel.frame = NSRect(x: 20, y: 192, width: rect.width - 40, height: 30)
+        titleLabel.frame = NSRect(x: 20, y: 230, width: rect.width - 40, height: 30)
         content.addSubview(titleLabel)
 
         statusLabel = NSTextField(labelWithString: tr("Đang tắt", "Disconnected"))
         statusLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         statusLabel.textColor = NSColor(calibratedWhite: 0.65, alpha: 1.0)
         statusLabel.alignment = .center
-        statusLabel.frame = NSRect(x: 20, y: 164, width: rect.width - 40, height: 20)
+        statusLabel.frame = NSRect(x: 20, y: 202, width: rect.width - 40, height: 20)
         content.addSubview(statusLabel)
 
         // Compact 2-Way Mode Selector Pill: DeX | Điện thoại (Phone)
-        let pillFrame = NSRect(x: (rect.width - 200) / 2, y: 108, width: 200, height: 38)
+        let pillFrame = NSRect(x: (rect.width - 200) / 2, y: 148, width: 200, height: 38)
         modePillView = NSView(frame: pillFrame)
         modePillView.wantsLayer = true
         modePillView.layer?.cornerRadius = 19
@@ -2207,7 +2269,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         btnPhoneMode.action = #selector(selectPhoneModeClicked)
         modePillView.addSubview(btnPhoneMode)
 
-        let btnFrame = NSRect(x: (rect.width - 200) / 2, y: 36, width: 200, height: 50)
+        // Fold8 Screen Selector Pill: Màn ngoài (Cover) | Màn trong (Inner)
+        let foldPillFrame = NSRect(x: (rect.width - 200) / 2, y: 102, width: 200, height: 34)
+        foldScreenPillView = NSView(frame: foldPillFrame)
+        foldScreenPillView.wantsLayer = true
+        foldScreenPillView.layer?.cornerRadius = 17
+        foldScreenPillView.layer?.backgroundColor = NSColor(calibratedRed: 17.0/255.0, green: 24.0/255.0, blue: 60.0/255.0, alpha: 1.0).cgColor
+        content.addSubview(foldScreenPillView)
+
+        let coverTabFrame = NSRect(x: 3, y: 3, width: 96, height: 28)
+        foldCoverBgView = NSView(frame: coverTabFrame)
+        foldCoverBgView.wantsLayer = true
+        foldCoverBgView.layer?.cornerRadius = 14
+        foldCoverBgView.layer?.backgroundColor = NSColor(calibratedRed: 37.0/255.0, green: 99.0/255.0, blue: 235.0/255.0, alpha: 1.0).cgColor
+        foldScreenPillView.addSubview(foldCoverBgView)
+
+        foldCoverLabel = NSTextField(labelWithString: tr("Màn ngoài", "Cover"))
+        foldCoverLabel.font = NSFont.boldSystemFont(ofSize: 12)
+        foldCoverLabel.textColor = .white
+        foldCoverLabel.alignment = .center
+        foldCoverLabel.frame = NSRect(x: 0, y: 5, width: coverTabFrame.width, height: 17)
+        foldCoverBgView.addSubview(foldCoverLabel)
+
+        let btnFoldCover = NSButton(frame: coverTabFrame)
+        btnFoldCover.title = ""
+        btnFoldCover.isTransparent = true
+        btnFoldCover.isBordered = false
+        btnFoldCover.target = self
+        btnFoldCover.action = #selector(selectFoldCoverClicked)
+        foldScreenPillView.addSubview(btnFoldCover)
+
+        let innerTabFrame = NSRect(x: 101, y: 3, width: 96, height: 28)
+        foldInnerBgView = NSView(frame: innerTabFrame)
+        foldInnerBgView.wantsLayer = true
+        foldInnerBgView.layer?.cornerRadius = 14
+        foldInnerBgView.layer?.backgroundColor = NSColor.clear.cgColor
+        foldScreenPillView.addSubview(foldInnerBgView)
+
+        foldInnerLabel = NSTextField(labelWithString: tr("Màn trong", "Inner"))
+        foldInnerLabel.font = NSFont.boldSystemFont(ofSize: 12)
+        foldInnerLabel.textColor = NSColor(calibratedWhite: 0.65, alpha: 1.0)
+        foldInnerLabel.alignment = .center
+        foldInnerLabel.frame = NSRect(x: 0, y: 5, width: innerTabFrame.width, height: 17)
+        foldInnerBgView.addSubview(foldInnerLabel)
+
+        let btnFoldInner = NSButton(frame: innerTabFrame)
+        btnFoldInner.title = ""
+        btnFoldInner.isTransparent = true
+        btnFoldInner.isBordered = false
+        btnFoldInner.target = self
+        btnFoldInner.action = #selector(selectFoldInnerClicked)
+        foldScreenPillView.addSubview(btnFoldInner)
+
+        let btnFrame = NSRect(x: (rect.width - 200) / 2, y: 34, width: 200, height: 50)
         toggleBgView = NSView(frame: btnFrame)
         toggleBgView.wantsLayer = true
         toggleBgView.layer?.cornerRadius = 25
@@ -2230,6 +2344,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         toggleButton.action = #selector(toggleDeXClicked)
         content.addSubview(toggleButton)
 
+        updateToggleUI()
         window.makeKeyAndOrderFront(nil)
     }
 
@@ -2239,6 +2354,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func selectPhoneModeClicked() {
         switchWfdMode(0)
+    }
+
+    @objc func selectFoldCoverClicked() {
+        switchFoldScreen(inner: false)
+    }
+
+    @objc func selectFoldInnerClicked() {
+        switchFoldScreen(inner: true)
+    }
+
+    private func switchFoldScreen(inner: Bool) {
+        selectedFoldInnerScreen = inner
+        let targetLogical = inner ? NSSize(width: 2448, height: 1848) : NSSize(width: 1248, height: 1972)
+        phoneLogicalSize = targetLogical
+        updateToggleUI()
+
+        if let v = dexView, v.isPhoneMirrorMode {
+            v.phoneDisplayWidth = targetLogical.width
+            v.phoneDisplayHeight = targetLogical.height
+            v.needsLayout = true
+            v.layoutSubtreeIfNeeded()
+        }
+        if let win = dexWindow, wfdSession?.wfdMode == 0 {
+            win.contentAspectRatio = targetLogical
+            let ideal = phoneMirrorWindowSize(for: targetLogical)
+            let curFrame = win.frame
+            win.setContentSize(ideal)
+            let newFrame = win.frame
+            let nx = curFrame.midX - (newFrame.width / 2.0)
+            let ny = curFrame.midY - (newFrame.height / 2.0)
+            win.setFrameOrigin(NSPoint(x: nx, y: ny))
+        }
+
+        if wfdSession != nil && wfdSession?.wfdMode == 0 {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self = self else { return }
+                _ = self.sendDaemonCommandSync(inner ? "SET_FOLD_SCREEN:INNER" : "SET_FOLD_SCREEN:OUTER")
+                self.pollAndApplyPhoneDisplaySize()
+            }
+        }
     }
 
     private func switchWfdMode(_ newMode: Int) {
@@ -2260,11 +2415,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.modeDeXLabel?.textColor = .white
                 self.modePhoneBgView?.layer?.backgroundColor = NSColor.clear.cgColor
                 self.modePhoneLabel?.textColor = mutedText
+                self.foldScreenPillView?.isHidden = true
             } else {
                 self.modePhoneBgView?.layer?.backgroundColor = activeBlue
                 self.modePhoneLabel?.textColor = .white
                 self.modeDeXBgView?.layer?.backgroundColor = NSColor.clear.cgColor
                 self.modeDeXLabel?.textColor = mutedText
+                self.foldScreenPillView?.isHidden = false
+            }
+
+            if self.selectedFoldInnerScreen {
+                self.foldInnerBgView?.layer?.backgroundColor = activeBlue
+                self.foldInnerLabel?.textColor = .white
+                self.foldCoverBgView?.layer?.backgroundColor = NSColor.clear.cgColor
+                self.foldCoverLabel?.textColor = mutedText
+
+                self.titlebarFoldInnerBgView?.layer?.backgroundColor = activeBlue
+                self.titlebarFoldInnerLabel?.textColor = .white
+                self.titlebarFoldCoverBgView?.layer?.backgroundColor = NSColor.clear.cgColor
+                self.titlebarFoldCoverLabel?.textColor = mutedText
+            } else {
+                self.foldCoverBgView?.layer?.backgroundColor = activeBlue
+                self.foldCoverLabel?.textColor = .white
+                self.foldInnerBgView?.layer?.backgroundColor = NSColor.clear.cgColor
+                self.foldInnerLabel?.textColor = mutedText
+
+                self.titlebarFoldCoverBgView?.layer?.backgroundColor = activeBlue
+                self.titlebarFoldCoverLabel?.textColor = .white
+                self.titlebarFoldInnerBgView?.layer?.backgroundColor = NSColor.clear.cgColor
+                self.titlebarFoldInnerLabel?.textColor = mutedText
             }
 
             if let s = self.wfdSession {
@@ -2403,8 +2582,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let win = dexWindow else { return }
         dexWindow = nil
         dexView = nil
+        titlebarFoldCoverBgView = nil
+        titlebarFoldInnerBgView = nil
+        titlebarFoldCoverLabel = nil
+        titlebarFoldInnerLabel = nil
         win.delegate = nil
         win.orderOut(nil)
+    }
+
+    private func attachFoldScreenTitlebarAccessory(to win: NSWindow) {
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 170, height: 26))
+        let pill = NSView(frame: NSRect(x: 4, y: 2, width: 158, height: 22))
+        pill.wantsLayer = true
+        pill.layer?.cornerRadius = 11
+        pill.layer?.backgroundColor = NSColor(calibratedRed: 17.0/255.0, green: 24.0/255.0, blue: 60.0/255.0, alpha: 0.92).cgColor
+        container.addSubview(pill)
+
+        let coverFrame = NSRect(x: 2, y: 2, width: 76, height: 18)
+        let coverBg = NSView(frame: coverFrame)
+        coverBg.wantsLayer = true
+        coverBg.layer?.cornerRadius = 9
+        pill.addSubview(coverBg)
+
+        let coverLbl = NSTextField(labelWithString: tr("Màn ngoài", "Cover"))
+        coverLbl.font = NSFont.boldSystemFont(ofSize: 11)
+        coverLbl.alignment = .center
+        coverLbl.frame = NSRect(x: 0, y: 2, width: coverFrame.width, height: 14)
+        coverBg.addSubview(coverLbl)
+
+        let btnCover = NSButton(frame: coverFrame)
+        btnCover.title = ""
+        btnCover.isTransparent = true
+        btnCover.isBordered = false
+        btnCover.target = self
+        btnCover.action = #selector(selectFoldCoverClicked)
+        pill.addSubview(btnCover)
+
+        let innerFrame = NSRect(x: 80, y: 2, width: 76, height: 18)
+        let innerBg = NSView(frame: innerFrame)
+        innerBg.wantsLayer = true
+        innerBg.layer?.cornerRadius = 9
+        pill.addSubview(innerBg)
+
+        let innerLbl = NSTextField(labelWithString: tr("Màn trong", "Inner"))
+        innerLbl.font = NSFont.boldSystemFont(ofSize: 11)
+        innerLbl.alignment = .center
+        innerLbl.frame = NSRect(x: 0, y: 2, width: innerFrame.width, height: 14)
+        innerBg.addSubview(innerLbl)
+
+        let btnInner = NSButton(frame: innerFrame)
+        btnInner.title = ""
+        btnInner.isTransparent = true
+        btnInner.isBordered = false
+        btnInner.target = self
+        btnInner.action = #selector(selectFoldInnerClicked)
+        pill.addSubview(btnInner)
+
+        self.titlebarFoldCoverBgView = coverBg
+        self.titlebarFoldInnerBgView = innerBg
+        self.titlebarFoldCoverLabel = coverLbl
+        self.titlebarFoldInnerLabel = innerLbl
+
+        let accessory = NSTitlebarAccessoryViewController()
+        accessory.view = container
+        accessory.layoutAttribute = .right
+        win.addTitlebarAccessoryViewController(accessory)
     }
 
     private func openDeXDisplayWindow(useWifiLAN: Bool, phoneIP: String, fps: Int, alreadyTriggeredOnPhone: Bool = false) {
@@ -2419,6 +2661,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         closeDeXWindowSafely()
 
         let isPhoneMode = (selectedWfdMode == 0)
+        if isPhoneMode {
+            phoneLogicalSize = selectedFoldInnerScreen
+                ? NSSize(width: 2448, height: 1848)
+                : NSSize(width: 1248, height: 1972)
+        }
         let defaultSize = isPhoneMode
             ? phoneMirrorWindowSize(for: phoneLogicalSize)
             : NSSize(width: 1360, height: 765)
@@ -2434,6 +2681,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         dWin.minSize = isPhoneMode ? NSSize(width: 280, height: 360) : NSSize(width: 800, height: 450)
         if isPhoneMode {
             dWin.contentAspectRatio = phoneLogicalSize
+            attachFoldScreenTitlebarAccessory(to: dWin)
         }
         dWin.backgroundColor = .black
         dWin.collectionBehavior = [.fullScreenPrimary, .managed]
@@ -2481,6 +2729,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             notifyPhoneIP: activeWifiIP ?? phoneIP,
             fps: fps,
             wfdMode: selectedWfdMode,
+            foldInnerScreen: selectedFoldInnerScreen,
             alreadyTriggeredOnPhone: alreadyTriggeredOnPhone,
             displayLayer: vView.displayLayer,
             runADBCommand: { [weak self] args in

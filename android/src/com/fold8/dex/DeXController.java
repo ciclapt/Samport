@@ -35,6 +35,7 @@ public final class DeXController {
     private static final String KEY_REMOTE_WAKE = "remote_wake_enabled";
     private static final String KEY_DEX_ACTIVE = "dex_active";
     private static final String KEY_WFD_MODE = "wfd_mode"; // 2 = Samsung DeX, 0 = Phone Mirror
+    private static final String KEY_FOLD_INNER = "fold_inner_screen"; // false = Cover (OUTER), true = Inner (INNER)
 
     public interface StatusCallback {
         void onLog(String message);
@@ -123,6 +124,18 @@ public final class DeXController {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putInt(KEY_WFD_MODE, normalized)
+                .apply();
+    }
+
+    public static boolean isFoldInnerScreenSelected(Context context) {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_FOLD_INNER, false);
+    }
+
+    public static void setFoldInnerScreenSelected(Context context, boolean inner) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_FOLD_INNER, inner)
                 .apply();
     }
 
@@ -281,10 +294,11 @@ public final class DeXController {
             // Fast path: UID 2000 local daemon is already alive in memory
             if (isLocalDaemonAlive()) {
                 int wfdMode = getSelectedWfdMode(context);
+                String foldArg = (wfdMode == 0) ? (isFoldInnerScreenSelected(context) ? ":INNER" : ":OUTER") : "";
                 boolean useUsbCable = isMacUsbCableConnected(context);
                 String targetListenIP = useUsbCable ? "127.0.0.1" : phoneIP;
                 postLog(mainHandler, cb, "[+] Daemon nội bộ (UID 2000) đang hoạt động. Kích hoạt mode=" + wfdMode + " (" + (useUsbCable ? "Có dây USB-C" : "Không dây Wi-Fi") + ")...");
-                String res = sendLocalDaemonCommand("START_WFD_DEX:" + targetListenIP + ":" + wfdMode, 3200);
+                String res = sendLocalDaemonCommand("START_WFD_DEX:" + targetListenIP + ":" + wfdMode + foldArg, 3500);
                 postLog(mainHandler, cb, "[+] Kết quả kích hoạt trên máy: " + res);
                 setDeXMarkedActive(context, true);
                 if (useUsbCable) {

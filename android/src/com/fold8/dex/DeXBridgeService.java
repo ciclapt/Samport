@@ -187,8 +187,9 @@ public final class DeXBridgeService extends Service {
                 || msg.equals("COPY_CLIP") || msg.equals("CUT_CLIP") || msg.equals("SELECT_ALL")
                 || msg.equals("UNDO") || msg.equals("REDO") || msg.startsWith("COMMIT_TEXT:")
                 || msg.startsWith("KEYEVENT:") || msg.startsWith("RIGHT_CLICK:")
-                || msg.equals("GET_PHONE_DISPLAY_SIZE")) {
-            String daemonResp = DeXController.sendLocalDaemonCommand(msg, 1500);
+                || msg.equals("GET_PHONE_DISPLAY_SIZE") || msg.startsWith("SET_FOLD_SCREEN:")
+                || msg.equals("ENSURE_WFD_AUDIO")) {
+            String daemonResp = DeXController.sendLocalDaemonCommand(msg, 1800);
             sendReply(sock, pkt, daemonResp != null ? daemonResp : "ERR:DAEMON_UNREACHABLE");
         }
     }
