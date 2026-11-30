@@ -266,3 +266,21 @@ By reverse engineering `com.samsung.android.wfd.WFDMode` and `com.samsung.androi
      - On Android, locking the device with the Power key (`KEYCODE_SLEEP`) puts `PowerManagerService` to sleep and displays the Keyguard Lock Screen on `Display 0`. Instead, `Fold8DeXDaemon` loads `com.android.server.display.DisplayControl` from `/system/framework/services.jar` (`libandroid_servers.so`), retrieves the physical display tokens (`getPhysicalDisplayIds()` -> `getPhysicalDisplayToken(id)`), and calls `SurfaceControl.setDisplayPowerMode(token, 0)` (`POWER_MODE_OFF = 0`). This powers down the physical AMOLED panels completely (**100% black, 0 nits, just like iPhone Mirroring**) while `PowerManagerService`, `SurfaceFlinger`, and `WifiDisplaySource` continue compositing `Display 0` at 60fps. On `STOP_WFD_DEX`, `SurfaceControl.setDisplayPowerMode(token, 2)` (`POWER_MODE_NORMAL = 2`) restores the physical panels immediately.
      - During Phone Mirror mode (`mode = 0`), Samsung's `DesktopModeHelper` defaults to `l_dex_key;path=none` (`stv_smart_view_music`), which scales `r_submix` gain by the phone's `STREAM_MUSIC` speaker volume (muting WFD audio to `-inf dB` if the phone speaker was muted) and disables `r_submix` (`AHAL_Module: updateScreenState: r_submix: 0`) if `Display 0` times out.
      - `Fold8DeXDaemon` prevents both issues by keeping logical `Display 0` awake with `svc power stayon true` while the physical AMOLED panel is in `POWER_MODE_OFF (0)`, calling `AudioSystem.setParameters("screen_state=on")` and `SemAudioSystem.setPolicyParameters("l_dex_key;path=dex")`, invoking `IAudioService.forceRemoteSubmixFullVolume(true, token)`, and setting `STREAM_MUSIC` (`remote_submix` device `25`) to full digital scale `15/15` (restoring the user's original speaker volume and display power mode on `STOP_WFD_DEX`).
+
+---
+
+## 9. Cross-Platform Architecture: macOS (`SamportApp.swift`), Windows & Linux (`desktop/samport_desktop.py`)
+
+Because 100% of the Galaxy phone side (`Samport.apk` + `fold8-dex-daemon.jar`) communicates over standard TCP/UDP sockets (`RTSP :7236`, `RTP-over-TCP :19000`, `UIBC`, `UDP :7237/:7238/:7239`, `TCP :7240`), the Android stack is completely OS-agnostic.
+
+On the desktop side, **Samport** provides two native clients sharing the exact same protocol state machines and minimalist UI:
+
+1. **macOS Native Client (`macos/SamportApp.swift`)**:
+   - **UI & Input**: `AppKit` (`NSWindow`, `NSView`, `NSTitlebarAccessoryViewController`, `NSTextInputClient`).
+   - **Video**: Apple `VideoToolbox` / `CMVideoFormatDescription` / `AVSampleBufferDisplayLayer` (`kCMSampleAttachmentKey_DisplayImmediately`).
+   - **Audio**: Apple `AudioToolbox` (`AudioQueueNewOutput`, 48 kHz 16-bit Big-Endian Signed Integer Stereo LPCM).
+2. **Windows & Linux Native Desktop Client (`desktop/samport_desktop.py`)**:
+   - **UI & Input**: `PySide6` (`Qt6` `QMainWindow`, `QWidget`, `QInputMethodEvent` for Vietnamese/Unicode IME, `QGuiApplication.clipboard()` for 2-way Universal Clipboard, and `dragEnterEvent`/`dropEvent` for Explorer/File Manager drag-and-drop file transfer).
+   - **Video**: `PyAV` (`FFmpeg` `av.CodecContext.create("h264", "r")` with `SLICE` multi-threading) decoding Annex-B H.264 NAL units from MPEG-TS PID `0x1011` and rendering with zero-pillarbox cropping in `QPainter`.
+   - **Audio**: `PySide6.QtMultimedia.QAudioSink` (backed by **WASAPI** on Windows 10/11 and **PipeWire / PulseAudio** on Linux), byte-swapping the 16-bit Big-Endian WFD LPCM slices from MPEG-TS PID `0x1100` to 16-bit Little-Endian PCM in real time.
+   - **Standalone Packaging**: `desktop/build_windows.bat` and `desktop/build_linux.sh` package the client alongside `Samport.apk` and `fold8-dex-daemon.jar` into single-file executables (`Samport.exe` and `Samport-Linux-x86_64`) via PyInstaller, automatically replicated in CI via `.github/workflows/build_cross_platform.yml`.

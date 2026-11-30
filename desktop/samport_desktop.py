@@ -1,0 +1,1645 @@
+#!/usr/bin/env python3
+"""
+Samport Desktop Client for Windows & Linux (and cross-platform Python/Qt6)
+Native Samsung Wireless & Wired DeX (mode=2) + Phone Mirroring (mode=0) Sink
+for One UI 7 / 8 / 9 (Android 15-17), Galaxy Z Fold8 (SM-F971B) & Galaxy S/Z Series.
+
+Features:
+- Dual-Engine Mode: Samsung DeX (mode=2, 1920x1080 Desktop) & Phone Mirror (mode=0, iPhone Mirroring style)
+- 1-Click Fold Cover / Inner Screen Switcher (Màn ngoài 1248x1972 | Màn trong 2448x1848) via cmd device_state
+- Physical Phone AMOLED Hardware Screen Power-Off (SurfaceControl POWER_MODE_OFF = 0) during Phone Mirror
+- Low-Latency 1080p60 H.264 Decoding (PyAV / FFmpeg) + 48 kHz 16-bit Stereo LPCM Audio (Qt6 QAudioSink)
+- Native WFD UIBC Touch, Mouse, Smooth Wheel/Trackpad Scroll, PC Right-Click Context Menu & Virtual USB HID Keyboard
+- 2-Way Universal Clipboard (Ctrl+C / Ctrl+V / Ctrl+X / Ctrl+A / Ctrl+Z), Vietnamese/Unicode IME & Drag-and-Drop File Transfer
+- Automatic Wireless (Wi-Fi LAN) <-> Wired (USB-C Cable) Handover & One-Time USB Auto-Provisioning
+"""
+
+from __future__ import annotations
+
+import array
+import base64
+import locale
+import os
+import platform
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Callable, Optional
+
+from PySide6.QtCore import (
+    QMimeData,
+    QPoint,
+    QRect,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+    QObject,
+)
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QDragEnterEvent,
+    QDropEvent,
+    QFont,
+    QIcon,
+    QImage,
+    QInputMethodEvent,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QGuiApplication,
+    QWheelEvent,
+)
+from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
+from PySide6.QtWidgets import (
+    QApplication,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+try:
+    import av
+except ImportError:
+    av = None
+
+
+# ---------------------------------------------------------------------------
+# Localization Helper (Auto Vietnamese / English)
+# ---------------------------------------------------------------------------
+
+def is_vietnamese_locale() -> bool:
+    try:
+        lang, _ = locale.getdefaultlocale()
+        if lang and lang.lower().startswith("vi"):
+            return True
+    except Exception:
+        pass
+    env_lang = os.environ.get("LANG", "") or os.environ.get("LC_ALL", "")
+    return env_lang.lower().startswith("vi")
+
+
+IS_VI = is_vietnamese_locale()
+
+
+def tr(vi: str, en: str) -> str:
+    return vi if IS_VI else en
+
+
+# ---------------------------------------------------------------------------
+# Resource & ADB Helpers
+# ---------------------------------------------------------------------------
+
+def repo_root() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys._MEIPASS)  # type: ignore[attr-defined]
+    return Path(__file__).resolve().parent.parent
+
+
+def find_resource(filename: str) -> Path:
+    candidates = [
+        repo_root() / "dist" / filename,
+        repo_root() / "assets" / filename,
+        repo_root() / filename,
+        Path(__file__).resolve().parent / filename,
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    return candidates[0]
+
+
+def find_adb_binary() -> str:
+    found = shutil.which("adb")
+    if found:
+        return found
+    if platform.system() == "Windows":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        win_candidates = [
+            Path(local_app) / "Android" / "Sdk" / "platform-tools" / "adb.exe",
+            Path("C:/Android/platform-tools/adb.exe"),
+            repo_root() / "adb.exe",
+        ]
+        for c in win_candidates:
+            if c.is_file():
+                return str(c)
+        return "adb.exe"
+    else:
+        unix_candidates = [
+            Path("/usr/bin/adb"),
+            Path("/usr/local/bin/adb"),
+            Path("/opt/homebrew/bin/adb"),
+            Path.home() / "Android" / "Sdk" / "platform-tools" / "adb",
+        ]
+        for c in unix_candidates:
+            if c.is_file():
+                return str(c)
+        return "adb"
+
+
+def detect_physical_usb_serial() -> Optional[str]:
+    try:
+        out = subprocess.check_output(
+            [find_adb_binary(), "devices"],
+            stderr=subprocess.STDOUT,
+            timeout=2.0,
+            text=True,
+        )
+        for line in out.splitlines()[1:]:
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[1] == "device" and ":" not in parts[0]:
+                return parts[0]
+    except Exception:
+        pass
+    return None
+
+
+def run_adb(args: list[str], serial: Optional[str] = None, timeout: float = 8.0) -> str:
+    cmd = [find_adb_binary()]
+    if serial:
+        cmd.extend(["-s", serial])
+    cmd.extend(args)
+    try:
+        return subprocess.check_output(
+            cmd, stderr=subprocess.STDOUT, timeout=timeout, text=True
+        )
+    except Exception as e:
+        return str(e)
+
+
+# ---------------------------------------------------------------------------
+# WFD UIBC Client (Touch / Mouse / Scroll / Pinch / Virtual USB HID Keyboard)
+# ---------------------------------------------------------------------------
+
+class UIBCClient:
+    def __init__(self) -> None:
+        self._sock: Optional[socket.socket] = None
+        self._lock = threading.Lock()
+
+    def connect(self, host: str, port: int) -> bool:
+        self.close()
+        try:
+            s = socket.create_connection((host, port), timeout=5.0)
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self._sock = s
+            threading.Timer(0.15, self.send_hid_keyboard_init).start()
+            return True
+        except Exception:
+            return False
+
+    def close(self) -> None:
+        with self._lock:
+            s = self._sock
+            self._sock = None
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+    def _send(self, pkt: bytes) -> None:
+        with self._lock:
+            s = self._sock
+            if s is None:
+                return
+            try:
+                s.sendall(pkt)
+            except Exception:
+                pass
+
+    def send_hid_keyboard_init(self) -> None:
+        """
+        Registers virtual kernel /dev/uhid USB keyboard ("DeX keyboard") inside libsecuibc.so
+        so Samsung HoneyBoard never pops up on Display 0 when typing from PC.
+        """
+        pkt = bytes([
+            0x00, 0x01, 0x00, 18,
+            0x01,  # USB
+            0x00,  # Keyboard
+            0x00,  # InputReport
+            0x00, 0x08,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0x00,
+        ])
+        self._send(pkt)
+
+    def send_touch(self, action: int, x: int, y: int, pointer_id: int = 0) -> None:
+        cx = max(0, min(1919, int(x)))
+        cy = max(0, min(1079, int(y)))
+        pkt = struct.pack(
+            ">BBHBHBBHHB",
+            0x00, 0x00, 14,
+            action & 0xFF, 6,
+            1, pointer_id & 0xFF,
+            cx, cy,
+            0x00,
+        )
+        self._send(pkt)
+
+    def send_multi_touch(self, action: int, p0: tuple[int, int], p1: tuple[int, int]) -> None:
+        x0 = max(0, min(1919, int(p0[0])))
+        y0 = max(0, min(1079, int(p0[1])))
+        x1 = max(0, min(1919, int(p1[0])))
+        y1 = max(0, min(1079, int(p1[1])))
+        # 2 pointers: payload length = 1 + 2 * 5 = 11 bytes -> total = 4 + 3 + 11 = 18 bytes
+        pkt = struct.pack(
+            ">BBHBHBBHHBHH",
+            0x00, 0x00, 18,
+            action & 0xFF, 11,
+            2,
+            0, x0, y0,
+            1, x1, y1,
+        )
+        self._send(pkt)
+
+    def send_key(self, action: int, key1: int, key2: int = 0) -> None:
+        pkt = struct.pack(
+            ">BBHBHBHH",
+            0x00, 0x00, 12,
+            action & 0xFF, 5,
+            0x00,
+            key1 & 0xFFFF,
+            key2 & 0xFFFF,
+        )
+        self._send(pkt)
+
+
+# ---------------------------------------------------------------------------
+# MPEG-TS Demuxer (PID 0x1011 H.264 1080p60 + PID 0x1100 WFD LPCM 48kHz Stereo)
+# ---------------------------------------------------------------------------
+
+class WFDStreamDemuxer:
+    def __init__(
+        self,
+        on_video_frame: Callable[[QImage], None],
+        on_audio_pcm_le: Callable[[bytes], None],
+    ) -> None:
+        self.on_video_frame = on_video_frame
+        self.on_audio_pcm_le = on_audio_pcm_le
+        self.video_pes = bytearray()
+        self.audio_pes = bytearray()
+        self.total_bytes = 0
+        self.decoded_frames = 0
+        self.decoded_audio_pkts = 0
+        self._codec = None
+        if av is not None:
+            try:
+                self._codec = av.CodecContext.create("h264", "r")
+                self._codec.thread_type = "SLICE"
+            except Exception:
+                self._codec = None
+
+    def feed_rtp_payload(self, ts_bytes: bytes) -> None:
+        self.total_bytes += len(ts_bytes)
+        n = len(ts_bytes)
+        idx = 0
+        while idx < n and ts_bytes[idx] != 0x47:
+            idx += 1
+
+        while idx + 188 <= n:
+            if ts_bytes[idx] != 0x47:
+                idx += 1
+                continue
+            b1 = ts_bytes[idx + 1]
+            b2 = ts_bytes[idx + 2]
+            b3 = ts_bytes[idx + 3]
+            pusi = (b1 & 0x40) != 0
+            pid = ((b1 & 0x1F) << 8) | b2
+            afc = (b3 >> 4) & 0x03
+
+            if (afc & 0x01) != 0:
+                payload_offset = 4
+                if (afc & 0x02) != 0:
+                    adapt_len = ts_bytes[idx + 4]
+                    payload_offset = 5 + adapt_len
+                if payload_offset < 188:
+                    payload = ts_bytes[idx + payload_offset : idx + 188]
+                    if pid == 0x1011:
+                        if pusi:
+                            if self.video_pes:
+                                self._process_video_pes(bytes(self.video_pes))
+                                self.video_pes.clear()
+                            self.video_pes.extend(payload)
+                        elif self.video_pes:
+                            self.video_pes.extend(payload)
+                    elif pid == 0x1100:
+                        if pusi:
+                            if self.audio_pes:
+                                self._process_audio_pes(bytes(self.audio_pes))
+                                self.audio_pes.clear()
+                            self.audio_pes.extend(payload)
+                        elif self.audio_pes:
+                            self.audio_pes.extend(payload)
+                        if len(self.audio_pes) >= 6:
+                            pes_len = (self.audio_pes[4] << 8) | self.audio_pes[5]
+                            if pes_len > 0 and len(self.audio_pes) >= 6 + pes_len:
+                                self._process_audio_pes(bytes(self.audio_pes))
+                                self.audio_pes.clear()
+            idx += 188
+
+    def _process_audio_pes(self, pes: bytes) -> None:
+        if len(pes) <= 14:
+            return
+        if not (pes[0] == 0x00 and pes[1] == 0x00 and pes[2] == 0x01):
+            return
+        pes_payload_len = (pes[4] << 8) | pes[5]
+        pes_end = min(len(pes), 6 + pes_payload_len) if pes_payload_len > 0 else len(pes)
+        pes_hdr_len = pes[8]
+        # 9-byte fixed PES header + pes_hdr_len + 4-byte WFD LPCM sub-header (0xA0 0x06 0x00 0x11)
+        pcm_start = 9 + pes_hdr_len + 4
+        if pcm_start + 4 > pes_end:
+            return
+        aligned_len = ((pes_end - pcm_start) // 4) * 4
+        if aligned_len <= 0:
+            return
+        be_pcm = pes[pcm_start : pcm_start + aligned_len]
+        # Byte-swap 16-bit Big-Endian WFD LPCM to 16-bit Little-Endian for Windows WASAPI / Linux PipeWire
+        samples = array.array("h")
+        samples.frombytes(be_pcm)
+        if sys.byteorder == "little":
+            samples.byteswap()
+        self.decoded_audio_pkts += 1
+        self.on_audio_pcm_le(samples.tobytes())
+
+    def _process_video_pes(self, pes: bytes) -> None:
+        if len(pes) <= 9 or self._codec is None:
+            return
+        es_offset = 0
+        if pes[0] == 0x00 and pes[1] == 0x00 and pes[2] == 0x01:
+            es_offset = 9 + pes[8]
+        if es_offset >= len(pes):
+            return
+        nal_bytes = pes[es_offset:]
+        try:
+            packet = av.Packet(nal_bytes)
+            frames = self._codec.decode(packet)
+            for frame in frames:
+                rgb = frame.to_ndarray(format="rgb24")
+                h, w, ch = rgb.shape
+                img = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
+                self.decoded_frames += 1
+                self.on_video_frame(img)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Native WFD RTSP + RTP-over-TCP + UIBC Sink Session
+# ---------------------------------------------------------------------------
+
+class WFDSinkSession:
+    def __init__(
+        self,
+        use_wifi_lan: bool,
+        phone_ip: str,
+        notify_phone_ip: str,
+        fps: int,
+        wfd_mode: int,
+        fold_inner_screen: bool,
+        already_triggered_on_phone: bool,
+        serial: Optional[str],
+        send_daemon_cmd: Callable[[str], Optional[str]],
+        send_phone_udp: Callable[[str, str], None],
+        on_video_frame: Callable[[QImage], None],
+        on_audio_pcm_le: Callable[[bytes], None],
+        on_session_ended: Callable[[], None],
+    ) -> None:
+        self.use_wifi_lan = use_wifi_lan
+        self.phone_ip = phone_ip
+        self.notify_phone_ip = notify_phone_ip or phone_ip
+        self.fps = fps
+        self.wfd_mode = wfd_mode
+        self.fold_inner_screen = fold_inner_screen
+        self.already_triggered_on_phone = already_triggered_on_phone
+        self.serial = serial
+        self.send_daemon_cmd = send_daemon_cmd
+        self.send_phone_udp = send_phone_udp
+        self.on_session_ended = on_session_ended
+        self.suppress_disconnect_cleanup = False
+        self.uibc = UIBCClient()
+        self.demuxer = WFDStreamDemuxer(on_video_frame, on_audio_pcm_le)
+        self.is_running = False
+        self._rtsp_sock: Optional[socket.socket] = None
+        self._rtp_srv_sock: Optional[socket.socket] = None
+        self._rtp_conn_sock: Optional[socket.socket] = None
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self.is_running:
+            return
+        self.is_running = True
+        self._thread = threading.Thread(target=self._run_loop, name="SamportWFDThread", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.is_running = False
+        self.uibc.close()
+        for s in (self._rtp_conn_sock, self._rtp_srv_sock, self._rtsp_sock):
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+        self._rtp_conn_sock = None
+        self._rtp_srv_sock = None
+        self._rtsp_sock = None
+
+    def _recv_exact(self, sock: socket.socket, count: int) -> Optional[bytes]:
+        buf = bytearray()
+        while len(buf) < count and self.is_running:
+            try:
+                chunk = sock.recv(count - len(buf))
+                if not chunk:
+                    return None
+                buf.extend(chunk)
+            except socket.timeout:
+                continue
+            except Exception:
+                return None
+        return bytes(buf) if len(buf) == count else None
+
+    def _run_loop(self) -> None:
+        try:
+            listen_ip = self.phone_ip if self.use_wifi_lan else "127.0.0.1"
+            connect_host = self.phone_ip if self.use_wifi_lan else "127.0.0.1"
+
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("0.0.0.0", 19000))
+            srv.listen(1)
+            srv.settimeout(8.0)
+            self._rtp_srv_sock = srv
+
+            if self.use_wifi_lan:
+                if not self.already_triggered_on_phone and self.serial:
+                    run_adb(["forward", "--remove-all"], self.serial)
+                    run_adb(["reverse", "--remove-all"], self.serial)
+            else:
+                run_adb(["forward", "--remove-all"], self.serial)
+                run_adb(["reverse", "--remove-all"], self.serial)
+                run_adb(["forward", "tcp:7236", "tcp:7236"], self.serial)
+                run_adb(["forward", "tcp:7240", "tcp:7240"], self.serial)
+                run_adb(["reverse", "tcp:19000", "tcp:19000"], self.serial)
+
+            if self.already_triggered_on_phone:
+                time.sleep(0.35)
+            else:
+                fold_suffix = (":INNER" if self.fold_inner_screen else ":OUTER") if self.wfd_mode == 0 else ""
+                resp = self.send_daemon_cmd(f"START_WFD_DEX:{listen_ip}:{self.wfd_mode}{fold_suffix}")
+                if resp and resp.startswith("OK:STARTED:"):
+                    time.sleep(0.65)
+                else:
+                    run_adb(["shell", "settings put global touch_keyboard 1; settings put global keyboard_dex 1; settings put secure show_ime_with_hard_keyboard 0"], self.serial)
+                    run_adb(["shell", "service call display 15"], self.serial)
+                    time.sleep(0.65)
+                    if self.wfd_mode == 0:
+                        st_cmd = "cmd device_state state 3;" if self.fold_inner_screen else "cmd device_state state 0;"
+                        run_adb(["shell", f"{st_cmd} input keyevent 224; wm dismiss-keyguard >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7; svc power stayon true >/dev/null 2>&1; cmd media_session volume --stream 3 --set 15 >/dev/null 2>&1"], self.serial)
+                    run_adb(["shell", "settings put global wifi_display_on 1"], self.serial)
+                    time.sleep(0.25)
+                    sink_name = "PC Mirror" if self.wfd_mode == 0 else "PC DeX"
+                    binder_cmd = (
+                        f'service call display 33 i32 1 s16 "02:11:22:33:44:55" '
+                        f's16 "{listen_ip}" s16 "7236" s16 "{sink_name}" '
+                        f'i32 2 i32 0 i32 {self.wfd_mode} i32 2 i32 1 '
+                        f's16 "connection-type" s16 "2" i32 1 s16 "mode" s16 "{self.wfd_mode}" '
+                        f'i32 0 i32 0 null'
+                    )
+                    run_adb(["shell", binder_cmd], self.serial)
+                    time.sleep(0.75)
+
+            rtsp = socket.create_connection((connect_host, 7236), timeout=8.0)
+            self._rtsp_sock = rtsp
+            if self.notify_phone_ip and self.notify_phone_ip != "127.0.0.1":
+                self.send_phone_udp(self.notify_phone_ip, f"MAC_DEX_CONNECTED:{self.wfd_mode}")
+
+            rtsp_buf = b""
+            my_cseq = 1
+            session_id: Optional[str] = None
+            uibc_port: Optional[int] = None
+
+            def recv_rtsp_msg() -> Optional[tuple[str, int, str]]:
+                nonlocal rtsp_buf
+                while b"\r\n\r\n" not in rtsp_buf:
+                    if not self.is_running:
+                        return None
+                    chunk = rtsp.recv(4096)
+                    if not chunk:
+                        return None
+                    rtsp_buf += chunk
+                hdr_part, rtsp_buf = rtsp_buf.split(b"\r\n\r\n", 1)
+                headers = hdr_part.decode("utf-8", errors="replace")
+                content_len = 0
+                cseq = 1
+                for line in headers.split("\r\n"):
+                    low = line.lower()
+                    if low.startswith("content-length:"):
+                        content_len = int(line.split(":", 1)[1].strip())
+                    elif low.startswith("cseq:"):
+                        cseq = int(line.split(":", 1)[1].strip())
+                while len(rtsp_buf) < content_len:
+                    if not self.is_running:
+                        return None
+                    chunk = rtsp.recv(4096)
+                    if not chunk:
+                        return None
+                    rtsp_buf += chunk
+                body = rtsp_buf[:content_len].decode("utf-8", errors="replace")
+                rtsp_buf = rtsp_buf[content_len:]
+                return headers, cseq, body
+
+            while self.is_running:
+                msg = recv_rtsp_msg()
+                if msg is None:
+                    return
+                headers, cseq, body = msg
+                first_line = headers.split("\r\n")[0]
+                if first_line.startswith("OPTIONS"):
+                    m1 = f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nPublic: org.wfa.wfd1.0, GET_PARAMETER, SET_PARAMETER\r\n\r\n"
+                    rtsp.sendall(m1.encode())
+                    m2 = f"OPTIONS * RTSP/1.0\r\nCSeq: {my_cseq}\r\nRequire: org.wfa.wfd1.0\r\n\r\n"
+                    my_cseq += 1
+                    rtsp.sendall(m2.encode())
+                elif first_line.startswith("GET_PARAMETER"):
+                    if "wfd_video_formats" in body:
+                        m3_body = (
+                            "wfd_video_formats: 38 00 03 1f 0001ffff 0000ffff 0000ffff 00 0000 0000 00 none none\r\n"
+                            "wfd_audio_codecs: LPCM 00000002 00\r\n"
+                            "wfd_client_rtp_ports: RTP/AVP/TCP;unicast 19000 0 mode=play\r\n"
+                            "wfd_content_protection: none\r\n"
+                            "wfd_uibc_capability: input_category_list=GENERIC, HIDC;generic_cap_list=Keyboard, Mouse, SingleTouch, MultiTouch, Gesture;hidc_cap_list=Keyboard/USB, Mouse/USB, SingleTouch/USB, MultiTouch/USB;port=none\r\n"
+                            "wfd_sec_screensharing: yes\r\n"
+                            "wfd_sec_portrait_display: disable\r\n"
+                            "wfd_sec_rotation: none\r\n"
+                            "wfd_sec_hw_rotation: none\r\n"
+                            f"wfd_sec_framerate: {self.fps}\r\n"
+                        )
+                        m3 = f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Type: text/parameters\r\nContent-Length: {len(m3_body)}\r\n\r\n{m3_body}"
+                        rtsp.sendall(m3.encode())
+                    else:
+                        rtsp.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n".encode())
+                elif first_line.startswith("SET_PARAMETER"):
+                    if "port=" in body:
+                        for token in body.replace("\r", ";").replace("\n", ";").split(";"):
+                            if token.strip().startswith("port="):
+                                try:
+                                    uibc_port = int(token.strip().split("=")[1])
+                                except Exception:
+                                    pass
+                    rtsp.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n".encode())
+                    if "wfd_trigger_method: SETUP" in body:
+                        setup_req = f"SETUP rtsp://{listen_ip}/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: {my_cseq}\r\nTransport: RTP/AVP/TCP;unicast;client_port=19000\r\n\r\n"
+                        my_cseq += 1
+                        rtsp.sendall(setup_req.encode())
+                        conn, _ = srv.accept()
+                        conn.settimeout(2.0)
+                        self._rtp_conn_sock = conn
+                elif first_line.startswith("RTSP/1.0 200 OK"):
+                    if "Transport:" in headers and session_id is None:
+                        for line in headers.split("\r\n"):
+                            if line.lower().startswith("session:"):
+                                session_id = line.split(":", 1)[1].split(";")[0].strip()
+                        if uibc_port:
+                            if not self.use_wifi_lan:
+                                run_adb(["forward", f"tcp:{uibc_port}", f"tcp:{uibc_port}"], self.serial)
+                            self.uibc.connect(connect_host, uibc_port)
+                        sid = session_id or "0"
+                        play_req = f"PLAY rtsp://{listen_ip}/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: {my_cseq}\r\nSession: {sid}\r\n\r\n"
+                        my_cseq += 1
+                        rtsp.sendall(play_req.encode())
+                    elif session_id is not None and cseq >= 3:
+                        break
+
+            # Start RTSP Keep-Alive thread
+            def keep_alive_loop(init_buf: bytes) -> None:
+                ka_buf = init_buf
+                while self.is_running and self._rtsp_sock is not None:
+                    try:
+                        chunk = self._rtsp_sock.recv(2048)
+                        if not chunk:
+                            break
+                        ka_buf += chunk
+                        while b"\r\n\r\n" in ka_buf:
+                            hdr_part, ka_buf = ka_buf.split(b"\r\n\r\n", 1)
+                            hdr_str = hdr_part.decode("utf-8", errors="replace")
+                            ka_cseq = 1
+                            ka_len = 0
+                            for line in hdr_str.split("\r\n"):
+                                low = line.lower()
+                                if low.startswith("cseq:"):
+                                    ka_cseq = int(line.split(":", 1)[1].strip())
+                                elif low.startswith("content-length:"):
+                                    ka_len = int(line.split(":", 1)[1].strip())
+                            if ka_len > 0 and len(ka_buf) >= ka_len:
+                                ka_buf = ka_buf[ka_len:]
+                            if hdr_str.startswith(("GET_PARAMETER", "SET_PARAMETER", "OPTIONS")):
+                                self._rtsp_sock.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {ka_cseq}\r\n\r\n".encode())
+                    except Exception:
+                        break
+
+            threading.Thread(target=keep_alive_loop, args=(rtsp_buf,), daemon=True).start()
+
+            stream_start = time.monotonic()
+            sent_auto_unlock = False
+            rtp_conn = self._rtp_conn_sock
+            while self.is_running and rtp_conn is not None:
+                len_bytes = self._recv_exact(rtp_conn, 2)
+                if not len_bytes:
+                    break
+                pkt_len = (len_bytes[0] << 8) | len_bytes[1]
+                if pkt_len <= 12:
+                    break
+                pkt = self._recv_exact(rtp_conn, pkt_len)
+                if not pkt:
+                    break
+                self.demuxer.feed_rtp_payload(pkt[12:])
+                if not sent_auto_unlock and (time.monotonic() - stream_start) >= 1.1:
+                    sent_auto_unlock = True
+                    threading.Thread(target=lambda: self.send_daemon_cmd("ENSURE_WFD_AUDIO"), daemon=True).start()
+                    if self.wfd_mode == 2:
+                        self.uibc.send_touch(0, 960, 540)
+                        threading.Timer(0.045, lambda: self.uibc.send_touch(1, 960, 540)).start()
+        except Exception:
+            pass
+        finally:
+            self.stop()
+            if not self.suppress_disconnect_cleanup:
+                if self.notify_phone_ip and self.notify_phone_ip != "127.0.0.1":
+                    self.send_phone_udp(self.notify_phone_ip, "MAC_DEX_DISCONNECTED")
+                self.send_daemon_cmd("STOP_WFD_DEX")
+                if not self.use_wifi_lan and self.serial:
+                    run_adb(["forward", "--remove-all"], self.serial)
+                    run_adb(["reverse", "--remove-all"], self.serial)
+            self.on_session_ended()
+
+
+# ---------------------------------------------------------------------------
+# Interactive Display Widget (DeX 16:9 & Phone Mirror Zero-Pillarbox Crop)
+# ---------------------------------------------------------------------------
+
+class DeXInteractiveWidget(QWidget):
+    def __init__(
+        self,
+        is_phone_mirror: bool,
+        phone_w: float,
+        phone_h: float,
+        uibc: UIBCClient,
+        on_special_key: Callable[[int], None],
+        on_right_click: Callable[[int, int], None],
+        on_commit_text: Callable[[int, str], None],
+        on_command_shortcut: Callable[[str], None],
+        on_files_dropped: Callable[[list[Path]], None],
+    ) -> None:
+        super().__init__()
+        self.is_phone_mirror = is_phone_mirror
+        self.phone_display_w = phone_w
+        self.phone_display_h = phone_h
+        self.uibc = uibc
+        self.on_special_key = on_special_key
+        self.on_right_click = on_right_click
+        self.on_commit_text = on_commit_text
+        self.on_command_shortcut = on_command_shortcut
+        self.on_files_dropped = on_files_dropped
+
+        self._current_image: Optional[QImage] = None
+        self._last_drag_time = 0.0
+        self._is_scrolling = False
+        self._scroll_x = 960.0
+        self._scroll_y = 540.0
+        self._scroll_timer = QTimer(self)
+        self._scroll_timer.setSingleShot(True)
+        self._scroll_timer.timeout.connect(self._finish_scroll_drag)
+        self._displayed_preedit = ""
+
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, True)
+        self.setAcceptDrops(True)
+        self.setMouseTracking(True)
+
+    def update_frame(self, image: QImage) -> None:
+        self._current_image = image
+        self.update()
+
+    def _compute_video_rect(self) -> QRect:
+        bw = max(1.0, float(self.width()))
+        bh = max(1.0, float(self.height()))
+        wfd_aspect = 1920.0 / 1080.0
+        phone_aspect = max(0.2, self.phone_display_w / max(1.0, self.phone_display_h))
+
+        if self.is_phone_mirror and phone_aspect < wfd_aspect:
+            view_aspect = bw / bh
+            if view_aspect > phone_aspect:
+                pw = bh * phone_aspect
+                px = (bw - pw) / 2.0
+                py = 0.0
+                ph = bh
+            else:
+                pw = bw
+                ph = bw / phone_aspect
+                px = 0.0
+                py = (bh - ph) / 2.0
+            layer_h = ph
+            layer_w = layer_h * wfd_aspect
+            layer_x = (px + pw / 2.0) - (layer_w / 2.0)
+            layer_y = py
+            return QRect(int(round(layer_x)), int(round(layer_y)), int(round(layer_w)), int(round(layer_h)))
+        else:
+            cur_aspect = bw / bh
+            if cur_aspect > wfd_aspect:
+                vw = bh * wfd_aspect
+                return QRect(int(round((bw - vw) / 2.0)), 0, int(round(vw)), int(round(bh)))
+            else:
+                vh = bw / wfd_aspect
+                return QRect(0, int(round((bh - vh) / 2.0)), int(round(bw)), int(round(vh)))
+
+    def _active_x_bounds(self) -> tuple[float, float]:
+        wfd_aspect = 1920.0 / 1080.0
+        phone_aspect = max(0.2, self.phone_display_w / max(1.0, self.phone_display_h))
+        if self.is_phone_mirror and phone_aspect < wfd_aspect:
+            real_w = 1080.0 * phone_aspect
+            pillar = (1920.0 - real_w) / 2.0
+            return pillar + 20.0, 1920.0 - pillar - 20.0
+        return 40.0, 1880.0
+
+    def _dex_coords(self, pos: QPoint) -> tuple[int, int]:
+        vrect = self._compute_video_rect()
+        norm_x = (pos.x() - vrect.x()) / max(1.0, float(vrect.width()))
+        norm_y = (pos.y() - vrect.y()) / max(1.0, float(vrect.height()))
+        dx = max(0, min(1919, int(norm_x * 1920.0)))
+        dy = max(0, min(1079, int(norm_y * 1080.0)))
+        return dx, dy
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(0, 0, 0))
+        if self._current_image is not None:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            vrect = self._compute_video_rect()
+            painter.drawImage(vrect, self._current_image)
+
+    def _finish_scroll_drag(self) -> None:
+        if not self._is_scrolling:
+            return
+        self._is_scrolling = False
+        self.uibc.send_touch(1, int(round(self._scroll_x)), int(round(self._scroll_y)))
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        self._finish_scroll_drag()
+        self.setFocus()
+        x, y = self._dex_coords(event.position().toPoint())
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.uibc.send_touch(0, x, y)
+        elif event.button() == Qt.MouseButton.RightButton:
+            if self.is_phone_mirror or (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+                self.on_special_key(4)  # Android BACK
+            else:
+                self.on_right_click(x, y)
+        elif event.button() == Qt.MouseButton.MiddleButton:
+            self.on_special_key(4)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if not (event.buttons() & Qt.MouseButton.LeftButton):
+            return
+        now = time.monotonic()
+        if now - self._last_drag_time < 0.008:
+            return
+        self._last_drag_time = now
+        x, y = self._dex_coords(event.position().toPoint())
+        self.uibc.send_touch(2, x, y)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            x, y = self._dex_coords(event.position().toPoint())
+            self.uibc.send_touch(1, x, y)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # type: ignore[override]
+        pixel_delta = event.pixelDelta()
+        angle_delta = event.angleDelta()
+        if not pixel_delta.isNull():
+            dx = float(pixel_delta.x()) * 1.85
+            dy = float(pixel_delta.y()) * 1.85
+        else:
+            dx = (float(angle_delta.x()) / 120.0) * 68.0
+            dy = (float(angle_delta.y()) / 120.0) * 68.0
+        hypot_len = (dx * dx + dy * dy) ** 0.5
+        if hypot_len < 0.25:
+            return
+
+        xb_min, xb_max = self._active_x_bounds()
+        anchor_x, anchor_y = self._dex_coords(event.position().toPoint())
+
+        if not self._is_scrolling:
+            start_x = max(xb_min + 30.0, min(xb_max - 30.0, float(anchor_x)))
+            start_y = max(80.0, min(1000.0, float(anchor_y)))
+            self._is_scrolling = True
+            self.uibc.send_touch(0, int(round(start_x)), int(round(start_y)))
+            ux = dx / hypot_len
+            uy = dy / hypot_len
+            primer_x = max(xb_min, min(xb_max, start_x + ux * 12.0))
+            primer_y = max(40.0, min(1040.0, start_y + uy * 12.0))
+            self.uibc.send_touch(2, int(round(primer_x)), int(round(primer_y)))
+            self._scroll_x = max(xb_min, min(xb_max, primer_x + dx))
+            self._scroll_y = max(40.0, min(1040.0, primer_y + dy))
+            self.uibc.send_touch(2, int(round(self._scroll_x)), int(round(self._scroll_y)))
+        else:
+            next_x = self._scroll_x + dx
+            next_y = self._scroll_y + dy
+            if next_x < xb_min + 20.0 or next_x > xb_max - 20.0 or next_y < 65.0 or next_y > 1015.0:
+                self.uibc.send_touch(1, int(round(self._scroll_x)), int(round(self._scroll_y)))
+                reset_x = max(xb_min + 45.0, min(xb_max - 45.0, float(anchor_x)))
+                reset_y = max(120.0, min(960.0, float(anchor_y)))
+                self.uibc.send_touch(0, int(round(reset_x)), int(round(reset_y)))
+                ux = dx / hypot_len
+                uy = dy / hypot_len
+                primer_x = max(xb_min, min(xb_max, reset_x + ux * 12.0))
+                primer_y = max(40.0, min(1040.0, reset_y + uy * 12.0))
+                self.uibc.send_touch(2, int(round(primer_x)), int(round(primer_y)))
+                next_x = primer_x + dx
+                next_y = primer_y + dy
+            self._scroll_x = max(xb_min, min(xb_max, next_x))
+            self._scroll_y = max(40.0, min(1040.0, next_y))
+            self.uibc.send_touch(2, int(round(self._scroll_x)), int(round(self._scroll_y)))
+
+        self._scroll_timer.start(160)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
+        mods = event.modifiers()
+        if mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
+            key = event.key()
+            if key == Qt.Key.Key_A:
+                self.on_command_shortcut("SELECT_ALL")
+                return
+            elif key == Qt.Key.Key_C:
+                self.on_command_shortcut("COPY")
+                return
+            elif key == Qt.Key.Key_X:
+                self.on_command_shortcut("CUT")
+                return
+            elif key == Qt.Key.Key_V:
+                self.on_command_shortcut("PASTE")
+                return
+            elif key == Qt.Key.Key_Z:
+                self.on_command_shortcut("REDO" if (mods & Qt.KeyboardModifier.ShiftModifier) else "UNDO")
+                return
+            elif key == Qt.Key.Key_BracketLeft:
+                self.on_special_key(4)
+                return
+            elif key == Qt.Key.Key_F:
+                win = self.window()
+                if win.isFullScreen():
+                    win.showNormal()
+                else:
+                    win.showFullScreen()
+                return
+
+        key = event.key()
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.uibc.send_key(3, 13)
+            self.uibc.send_key(4, 13)
+            return
+        elif key == Qt.Key.Key_Backspace:
+            self.uibc.send_key(3, 8)
+            self.uibc.send_key(4, 8)
+            return
+        elif key == Qt.Key.Key_Tab:
+            self.uibc.send_key(3, 9)
+            self.uibc.send_key(4, 9)
+            return
+        elif key == Qt.Key.Key_Escape:
+            self.uibc.send_key(3, 27)
+            self.uibc.send_key(4, 27)
+            return
+        elif key == Qt.Key.Key_Left:
+            self.on_special_key(21)
+            return
+        elif key == Qt.Key.Key_Right:
+            self.on_special_key(22)
+            return
+        elif key == Qt.Key.Key_Down:
+            self.on_special_key(20)
+            return
+        elif key == Qt.Key.Key_Up:
+            self.on_special_key(19)
+            return
+        elif key == Qt.Key.Key_F11:
+            win = self.window()
+            if win.isFullScreen():
+                win.showNormal()
+            else:
+                win.showFullScreen()
+            return
+
+        txt = event.text()
+        if txt:
+            if len(txt) == 1 and 32 <= ord(txt) <= 126:
+                code = ord(txt)
+                self.uibc.send_key(3, code)
+                self.uibc.send_key(4, code)
+            else:
+                self.on_commit_text(0, txt)
+
+    def inputMethodEvent(self, event: QInputMethodEvent) -> None:  # type: ignore[override]
+        commit_str = event.commitString()
+        preedit_str = event.preeditString()
+        target = commit_str if commit_str else preedit_str
+        old_chars = list(self._displayed_preedit)
+        new_chars = list(target)
+        common = 0
+        while common < min(len(old_chars), len(new_chars)) and old_chars[common] == new_chars[common]:
+            common += 1
+        del_count = len(old_chars) - common
+        append_str = "".join(new_chars[common:])
+        self._displayed_preedit = "" if commit_str else preedit_str
+        if del_count > 0 or append_str:
+            self.on_commit_text(del_count, append_str)
+        event.accept()
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # type: ignore[override]
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent) -> None:  # type: ignore[override]
+        paths = []
+        for url in event.mimeData().urls():
+            if url.isLocalFile():
+                p = Path(url.toLocalFile())
+                if p.exists():
+                    paths.append(p)
+        if paths:
+            self.on_files_dropped(paths)
+            event.acceptProposedAction()
+
+
+# ---------------------------------------------------------------------------
+# Main Samport Controller & Windows / Linux UI
+# ---------------------------------------------------------------------------
+
+class BridgeSignals(QObject):
+    video_frame = Signal(QImage)
+    audio_pcm = Signal(bytes)
+    session_ended = Signal()
+    udp_trigger = Signal(str)
+    status_updated = Signal()
+
+
+class SamportMainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.signals = BridgeSignals()
+        self.signals.video_frame.connect(self._on_video_frame)
+        self.signals.audio_pcm.connect(self._on_audio_pcm)
+        self.signals.session_ended.connect(self._on_session_ended)
+        self.signals.udp_trigger.connect(self._on_udp_trigger)
+        self.signals.status_updated.connect(self._update_toggle_ui)
+
+        self.wfd_session: Optional[WFDSinkSession] = None
+        self.display_win: Optional[QMainWindow] = None
+        self.display_widget: Optional[DeXInteractiveWidget] = None
+        self.audio_sink: Optional[QAudioSink] = None
+        self.audio_io = None
+
+        self.selected_wfd_mode = 2  # 2 = Samsung DeX, 0 = Phone Mirror
+        self.selected_fold_inner = False  # False = Cover (1248x1972), True = Inner (2448x1848)
+        self.phone_logical_size = (1248.0, 1972.0)
+        self.active_serial: Optional[str] = None
+        self.active_wifi_ip: str = ""
+        self.auto_provisioned_serial: Optional[str] = None
+        self.user_initiated_stop = False
+        self.is_switching_transport = False
+        self._last_trigger_ts = 0.0
+
+        self._build_launcher_ui()
+        self._setup_audio_output()
+        self._start_udp_listener()
+
+        self._poll_timer = QTimer(self)
+        self._poll_timer.timeout.connect(self._periodic_check)
+        self._poll_timer.start(2000)
+        self._periodic_check()
+
+    def _setup_audio_output(self) -> None:
+        try:
+            fmt = QAudioFormat()
+            fmt.setSampleRate(48000)
+            fmt.setChannelCount(2)
+            fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+            dev = QMediaDevices.defaultAudioOutput()
+            if not dev.isNull():
+                self.audio_sink = QAudioSink(dev, fmt, self)
+                self.audio_sink.setBufferSize(19200)
+                self.audio_io = self.audio_sink.start()
+        except Exception:
+            self.audio_sink = None
+            self.audio_io = None
+
+    def _build_launcher_ui(self) -> None:
+        self.setWindowTitle("Samport")
+        self.setFixedSize(320, 392)
+        self.setStyleSheet("QMainWindow { background-color: #060A2E; }")
+
+        icon_path = find_resource("samport-icon.png")
+        if icon_path.exists():
+            self.setWindowIcon(QIcon(str(icon_path)))
+
+        central = QWidget(self)
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(32, 26, 32, 26)
+        layout.setSpacing(10)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        logo_lbl = QLabel()
+        logo_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if icon_path.exists():
+            pix = QIcon(str(icon_path)).pixmap(88, 88)
+            logo_lbl.setPixmap(pix)
+        layout.addWidget(logo_lbl)
+
+        title_lbl = QLabel("Samport")
+        title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title_lbl.setFont(QFont("Segoe UI", 20, QFont.Weight.Bold))
+        title_lbl.setStyleSheet("color: #FFFFFF;")
+        layout.addWidget(title_lbl)
+
+        self.status_lbl = QLabel(tr("Đang tắt", "Disconnected"))
+        self.status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.status_lbl.setFont(QFont("Segoe UI", 10, QFont.Weight.Medium))
+        self.status_lbl.setStyleSheet("color: #A0A8B8; margin-bottom: 6px;")
+        layout.addWidget(self.status_lbl)
+
+        # 2-Way Mode Selector Pill: DeX | Điện thoại (Phone)
+        mode_pill = QWidget()
+        mode_pill.setFixedSize(200, 38)
+        mode_pill.setStyleSheet("background-color: #11183C; border-radius: 19px;")
+        mode_row = QHBoxLayout(mode_pill)
+        mode_row.setContentsMargins(3, 3, 3, 3)
+        mode_row.setSpacing(2)
+
+        self.btn_mode_dex = QPushButton("DeX")
+        self.btn_mode_dex.setFixedSize(96, 32)
+        self.btn_mode_dex.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mode_dex.clicked.connect(lambda: self._switch_wfd_mode(2))
+
+        self.btn_mode_phone = QPushButton(tr("Điện thoại", "Phone"))
+        self.btn_mode_phone.setFixedSize(96, 32)
+        self.btn_mode_phone.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mode_phone.clicked.connect(lambda: self._switch_wfd_mode(0))
+
+        mode_row.addWidget(self.btn_mode_dex)
+        mode_row.addWidget(self.btn_mode_phone)
+        layout.addWidget(mode_pill, 0, Qt.AlignmentFlag.AlignCenter)
+
+        # Fold8 Screen Selector Pill: Màn ngoài (Cover) | Màn trong (Inner)
+        self.fold_pill = QWidget()
+        self.fold_pill.setFixedSize(200, 34)
+        self.fold_pill.setStyleSheet("background-color: #11183C; border-radius: 17px;")
+        fold_row = QHBoxLayout(self.fold_pill)
+        fold_row.setContentsMargins(3, 3, 3, 3)
+        fold_row.setSpacing(2)
+
+        self.btn_fold_cover = QPushButton(tr("Màn ngoài", "Cover"))
+        self.btn_fold_cover.setFixedSize(96, 28)
+        self.btn_fold_cover.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_fold_cover.clicked.connect(lambda: self._switch_fold_screen(False))
+
+        self.btn_fold_inner = QPushButton(tr("Màn trong", "Inner"))
+        self.btn_fold_inner.setFixedSize(96, 28)
+        self.btn_fold_inner.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_fold_inner.clicked.connect(lambda: self._switch_fold_screen(True))
+
+        fold_row.addWidget(self.btn_fold_cover)
+        fold_row.addWidget(self.btn_fold_inner)
+        layout.addWidget(self.fold_pill, 0, Qt.AlignmentFlag.AlignCenter)
+
+        # Single Toggle Button: Bật / Tắt (Turn On / Turn Off)
+        self.btn_toggle = QPushButton(tr("Bật", "Turn On"))
+        self.btn_toggle.setFixedSize(200, 50)
+        self.btn_toggle.setFont(QFont("Segoe UI", 13, QFont.Weight.Bold))
+        self.btn_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_toggle.clicked.connect(self._on_toggle_clicked)
+        layout.addWidget(self.btn_toggle, 0, Qt.AlignmentFlag.AlignCenter)
+
+        self._update_toggle_ui()
+
+    def _pill_tab_style(self, active: bool, radius: int) -> str:
+        if active:
+            return f"QPushButton {{ background-color: #2563EB; color: #FFFFFF; border: none; border-radius: {radius}px; font-weight: bold; }}"
+        return f"QPushButton {{ background-color: transparent; color: #A0A8B8; border: none; border-radius: {radius}px; font-weight: bold; }}"
+
+    def _update_toggle_ui(self) -> None:
+        is_dex = self.selected_wfd_mode == 2
+        self.btn_mode_dex.setStyleSheet(self._pill_tab_style(is_dex, 16))
+        self.btn_mode_phone.setStyleSheet(self._pill_tab_style(not is_dex, 16))
+        self.fold_pill.setVisible(not is_dex)
+
+        self.btn_fold_cover.setStyleSheet(self._pill_tab_style(not self.selected_fold_inner, 14))
+        self.btn_fold_inner.setStyleSheet(self._pill_tab_style(self.selected_fold_inner, 14))
+
+        if hasattr(self, "tb_btn_cover") and self.tb_btn_cover is not None:
+            self.tb_btn_cover.setStyleSheet(self._pill_tab_style(not self.selected_fold_inner, 11))
+            self.tb_btn_inner.setStyleSheet(self._pill_tab_style(self.selected_fold_inner, 11))
+
+        if self.wfd_session is not None and self.wfd_session.is_running:
+            if self.wfd_session.wfd_mode == 0:
+                self.status_lbl.setText(
+                    tr("Đang chiếu Fold8 (Không dây)", "Phone Mirror (Wireless)")
+                    if self.wfd_session.use_wifi_lan
+                    else tr("Đang chiếu Fold8 (Có dây USB-C)", "Phone Mirror (USB-C Wired)")
+                )
+            else:
+                self.status_lbl.setText(
+                    tr("Đang phát DeX (Không dây)", "DeX Active (Wireless)")
+                    if self.wfd_session.use_wifi_lan
+                    else tr("Đang phát DeX (Có dây USB-C)", "DeX Active (USB-C Wired)")
+                )
+            self.status_lbl.setStyleSheet("color: #3FB950; margin-bottom: 6px;")
+            self.btn_toggle.setText(tr("Tắt", "Turn Off"))
+            self.btn_toggle.setStyleSheet(
+                "QPushButton { background-color: #DA3633; color: #FFFFFF; border: none; border-radius: 25px; font-weight: bold; }"
+            )
+        else:
+            self.status_lbl.setText(tr("Đang tắt", "Disconnected"))
+            self.status_lbl.setStyleSheet("color: #A0A8B8; margin-bottom: 6px;")
+            self.btn_toggle.setText(tr("Bật", "Turn On"))
+            self.btn_toggle.setStyleSheet(
+                "QPushButton { background-color: #2563EB; color: #FFFFFF; border: none; border-radius: 25px; font-weight: bold; }"
+            )
+
+    def _switch_wfd_mode(self, mode: int) -> None:
+        if self.selected_wfd_mode == mode:
+            return
+        self.selected_wfd_mode = mode
+        self._update_toggle_ui()
+        if self.wfd_session is not None:
+            self.status_lbl.setText(tr("Đang chuyển chế độ...", "Switching mode..."))
+            self._start_session()
+
+    def _switch_fold_screen(self, inner: bool) -> None:
+        self.selected_fold_inner = inner
+        self.phone_logical_size = (2448.0, 1848.0) if inner else (1248.0, 1972.0)
+        self._update_toggle_ui()
+        self._apply_phone_window_geometry()
+        if self.wfd_session is not None and self.wfd_session.wfd_mode == 0:
+            threading.Thread(
+                target=lambda: (
+                    self.send_daemon_cmd_sync("SET_FOLD_SCREEN:INNER" if inner else "SET_FOLD_SCREEN:OUTER"),
+                    self._poll_phone_display_size(),
+                ),
+                daemon=True,
+            ).start()
+
+    def _phone_mirror_window_size(self) -> tuple[int, int]:
+        w, h = self.phone_logical_size
+        aspect = max(0.2, w / max(1.0, h))
+        if aspect < 0.85:
+            th = 740
+            return int(round(th * aspect)), th
+        elif aspect > 1.15:
+            tw = 860
+            return tw, int(round(tw / aspect))
+        else:
+            th = 720
+            return int(round(th * aspect)), th
+
+    def _apply_phone_window_geometry(self) -> None:
+        if self.display_widget is not None and self.display_widget.is_phone_mirror:
+            self.display_widget.phone_display_w = self.phone_logical_size[0]
+            self.display_widget.phone_display_h = self.phone_logical_size[1]
+            self.display_widget.update()
+        if self.display_win is not None and self.wfd_session is not None and self.wfd_session.wfd_mode == 0:
+            iw, ih = self._phone_mirror_window_size()
+            self.display_win.resize(iw, ih + 34)
+
+    def _on_toggle_clicked(self) -> None:
+        if self.wfd_session is not None:
+            self._stop_session()
+        else:
+            self._start_session()
+
+    def _start_session(self) -> None:
+        self.user_initiated_stop = False
+        usb_serial = detect_physical_usb_serial()
+        if usb_serial:
+            self.active_serial = usb_serial
+            self._open_display_window(use_wifi_lan=False, phone_ip="127.0.0.1", already_triggered=False)
+            self._update_toggle_ui()
+            return
+        if self.active_wifi_ip:
+            self.status_lbl.setText(tr("Đang kết nối...", "Connecting..."))
+            self.send_udp_to_phone(self.active_wifi_ip, f"MAC_REQUEST_START:{self.selected_wfd_mode}")
+            return
+        self.status_lbl.setText(tr("Đang tìm Fold8 trên Wi-Fi...", "Searching for Fold8 on Wi-Fi..."))
+        self.send_udp_to_phone("255.255.255.255", f"MAC_REQUEST_START:{self.selected_wfd_mode}")
+
+    def _stop_session(self) -> None:
+        self.user_initiated_stop = True
+        s = self.wfd_session
+        self.wfd_session = None
+        if s is not None:
+            s.stop()
+        self._close_display_window()
+        if self.active_wifi_ip:
+            self.send_udp_to_phone(self.active_wifi_ip, "MAC_REQUEST_STOP")
+        self._update_toggle_ui()
+
+    def _close_display_window(self) -> None:
+        win = self.display_win
+        self.display_win = None
+        self.display_widget = None
+        self.tb_btn_cover = None
+        self.tb_btn_inner = None
+        if win is not None:
+            win.close()
+
+    def _open_display_window(self, use_wifi_lan: bool, phone_ip: str, already_triggered: bool) -> None:
+        if self.wfd_session is not None:
+            prev = self.wfd_session
+            self.wfd_session = None
+            prev.suppress_disconnect_cleanup = True
+            prev.stop()
+        self._close_display_window()
+
+        is_phone_mode = self.selected_wfd_mode == 0
+        if is_phone_mode:
+            self.phone_logical_size = (2448.0, 1848.0) if self.selected_fold_inner else (1248.0, 1972.0)
+            win_w, win_h = self._phone_mirror_window_size()
+        else:
+            win_w, win_h = 1360, 765
+
+        dwin = QMainWindow()
+        dwin.setWindowTitle(
+            tr("Samport — Điện thoại", "Samport — Phone Mirror")
+            if is_phone_mode
+            else "Samport — Samsung DeX"
+        )
+        dwin.setStyleSheet("QMainWindow { background-color: #000000; }")
+
+        container = QWidget(dwin)
+        vbox = QVBoxLayout(container)
+        vbox.setContentsMargins(0, 0, 0, 0)
+        vbox.setSpacing(0)
+
+        # In Phone Mirror mode, attach a compact header bar with Màn ngoài | Màn trong switcher
+        self.tb_btn_cover = None
+        self.tb_btn_inner = None
+        if is_phone_mode:
+            hbar = QWidget()
+            hbar.setFixedHeight(34)
+            hbar.setStyleSheet("background-color: #060A2E;")
+            hlayout = QHBoxLayout(hbar)
+            hlayout.setContentsMargins(10, 4, 10, 4)
+            hlayout.addStretch()
+
+            pill = QWidget()
+            pill.setFixedSize(164, 26)
+            pill.setStyleSheet("background-color: #11183C; border-radius: 13px;")
+            prow = QHBoxLayout(pill)
+            prow.setContentsMargins(2, 2, 2, 2)
+            prow.setSpacing(2)
+
+            self.tb_btn_cover = QPushButton(tr("Màn ngoài", "Cover"))
+            self.tb_btn_cover.setFixedSize(78, 22)
+            self.tb_btn_cover.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.tb_btn_cover.clicked.connect(lambda: self._switch_fold_screen(False))
+
+            self.tb_btn_inner = QPushButton(tr("Màn trong", "Inner"))
+            self.tb_btn_inner.setFixedSize(78, 22)
+            self.tb_btn_inner.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.tb_btn_inner.clicked.connect(lambda: self._switch_fold_screen(True))
+
+            prow.addWidget(self.tb_btn_cover)
+            prow.addWidget(self.tb_btn_inner)
+            hlayout.addWidget(pill)
+            vbox.addWidget(hbar)
+
+        session = WFDSinkSession(
+            use_wifi_lan=use_wifi_lan,
+            phone_ip=phone_ip,
+            notify_phone_ip=self.active_wifi_ip or phone_ip,
+            fps=60,
+            wfd_mode=self.selected_wfd_mode,
+            fold_inner_screen=self.selected_fold_inner,
+            already_triggered_on_phone=already_triggered,
+            serial=self.active_serial,
+            send_daemon_cmd=self.send_daemon_cmd_sync,
+            send_phone_udp=self.send_udp_to_phone,
+            on_video_frame=lambda img: self.signals.video_frame.emit(img),
+            on_audio_pcm_le=lambda pcm: self.signals.audio_pcm.emit(pcm),
+            on_session_ended=lambda: self.signals.session_ended.emit(),
+        )
+
+        vwidget = DeXInteractiveWidget(
+            is_phone_mirror=is_phone_mode,
+            phone_w=self.phone_logical_size[0],
+            phone_h=self.phone_logical_size[1],
+            uibc=session.uibc,
+            on_special_key=self._send_dex_keyevent,
+            on_right_click=self._send_dex_right_click,
+            on_commit_text=self._commit_text_sync,
+            on_command_shortcut=self._handle_command_shortcut,
+            on_files_dropped=self._handle_files_dropped,
+        )
+        vbox.addWidget(vwidget, 1)
+        dwin.setCentralWidget(container)
+        dwin.resize(win_w, win_h + (34 if is_phone_mode else 0))
+
+        orig_close = dwin.closeEvent
+
+        def on_dwin_close(ev) -> None:
+            if self.display_win is dwin and self.wfd_session is not None:
+                self._stop_session()
+            if orig_close:
+                orig_close(ev)
+
+        dwin.closeEvent = on_dwin_close  # type: ignore[method-assign]
+        dwin.show()
+        vwidget.setFocus()
+
+        self.display_win = dwin
+        self.display_widget = vwidget
+        self.wfd_session = session
+        session.start()
+        self._update_toggle_ui()
+
+    def _on_video_frame(self, img: QImage) -> None:
+        if self.display_widget is not None:
+            self.display_widget.update_frame(img)
+
+    def _on_audio_pcm(self, pcm_le: bytes) -> None:
+        if self.audio_io is not None:
+            try:
+                self.audio_io.write(pcm_le)
+            except Exception:
+                pass
+
+    def _on_session_ended(self) -> None:
+        if self.is_switching_transport:
+            return
+        was_wired = self.wfd_session is not None and not self.wfd_session.use_wifi_lan
+        self.wfd_session = None
+        self._close_display_window()
+        self._update_toggle_ui()
+        if was_wired and not self.user_initiated_stop:
+            if detect_physical_usb_serial() is None and self.active_wifi_ip:
+                self.status_lbl.setText(tr("Đang chuyển sang Không dây...", "Switching to Wireless..."))
+                self.send_udp_to_phone(self.active_wifi_ip, f"MAC_REQUEST_START:{self.selected_wfd_mode}")
+
+    # -----------------------------------------------------------------------
+    # Daemon TCP :7240 & UDP :7238/:7239 Commands
+    # -----------------------------------------------------------------------
+
+    def _daemon_target_hosts(self) -> list[str]:
+        hosts = []
+        is_wired = self.wfd_session is not None and not self.wfd_session.use_wifi_lan
+        if is_wired:
+            hosts.append("127.0.0.1")
+        if self.active_wifi_ip and self.active_wifi_ip != "127.0.0.1":
+            hosts.append(self.active_wifi_ip)
+        if not is_wired:
+            hosts.append("127.0.0.1")
+        return hosts
+
+    def send_daemon_cmd_sync(self, cmd: str) -> Optional[str]:
+        for host in self._daemon_target_hosts():
+            try:
+                with socket.create_connection((host, 7240), timeout=2.0) as s:
+                    s.sendall(f"CMD\n{cmd}\n".encode("utf-8"))
+                    data = bytearray()
+                    while True:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        data.extend(chunk)
+                        if b"\n" in chunk:
+                            break
+                    text = data.decode("utf-8", errors="replace").strip()
+                    if text:
+                        return text
+            except Exception:
+                pass
+        return None
+
+    def send_udp_to_phone(self, phone_ip: str, message: str) -> None:
+        targets = ["255.255.255.255"]
+        if phone_ip and phone_ip != "127.0.0.1" and phone_ip not in targets:
+            targets.insert(0, phone_ip)
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                data = message.encode("utf-8")
+                for host in targets:
+                    try:
+                        s.sendto(data, (host, 7238))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def _start_udp_listener(self) -> None:
+        def loop() -> None:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind(("0.0.0.0", 7237))
+                while True:
+                    data, addr = s.recvfrom(1024)
+                    msg = data.decode("utf-8", errors="replace").strip()
+                    if msg.startswith("FOLD8_QUERY_USB"):
+                        has_usb = 1 if detect_physical_usb_serial() is not None else 0
+                        s.sendto(f"MAC_USB_STATUS:{has_usb}".encode(), addr)
+                    else:
+                        self.signals.udp_trigger.emit(msg)
+            except Exception:
+                pass
+
+        threading.Thread(target=loop, daemon=True).start()
+
+    def _on_udp_trigger(self, msg: str) -> None:
+        now = time.monotonic()
+        if msg.startswith("FOLD8_WFD_USB_READY:"):
+            if now - self._last_trigger_ts < 0.8:
+                return
+            self._last_trigger_ts = now
+            parts = msg.split(":")
+            if len(parts) >= 2 and parts[1]:
+                self.active_wifi_ip = parts[1]
+            if len(parts) >= 4:
+                self.selected_wfd_mode = 0 if parts[3] == "0" else 2
+            usb_serial = detect_physical_usb_serial()
+            if usb_serial:
+                self.active_serial = usb_serial
+                self._open_display_window(use_wifi_lan=False, phone_ip="127.0.0.1", already_triggered=True)
+            elif self.active_wifi_ip:
+                self._open_display_window(use_wifi_lan=True, phone_ip=self.active_wifi_ip, already_triggered=False)
+        elif msg.startswith("FOLD8_WFD_READY:"):
+            if now - self._last_trigger_ts < 0.9:
+                return
+            self._last_trigger_ts = now
+            parts = msg.split(":")
+            if len(parts) < 2:
+                return
+            self.active_wifi_ip = parts[1]
+            if len(parts) >= 4:
+                self.selected_wfd_mode = 0 if parts[3] == "0" else 2
+            usb_serial = detect_physical_usb_serial()
+            if usb_serial:
+                self.active_serial = usb_serial
+                self._open_display_window(use_wifi_lan=False, phone_ip="127.0.0.1", already_triggered=False)
+            else:
+                self._open_display_window(use_wifi_lan=True, phone_ip=self.active_wifi_ip, already_triggered=True)
+        elif msg.startswith("FOLD8_STOP_DEX:"):
+            self._stop_session()
+
+    def _periodic_check(self) -> None:
+        def worker() -> None:
+            usb_serial = detect_physical_usb_serial()
+            if usb_serial and self.auto_provisioned_serial != usb_serial:
+                self.auto_provisioned_serial = usb_serial
+                self.active_serial = usb_serial
+                self._provision_phone(usb_serial)
+
+            if self.wfd_session is not None and self.wfd_session.is_running:
+                if self.wfd_session.use_wifi_lan and usb_serial and not self.is_switching_transport:
+                    self.is_switching_transport = True
+                    self.active_serial = usb_serial
+                    QTimer.singleShot(
+                        0,
+                        lambda: (
+                            self._open_display_window(use_wifi_lan=False, phone_ip="127.0.0.1", already_triggered=False),
+                            setattr(self, "is_switching_transport", False),
+                        ),
+                    )
+                    return
+                if self.wfd_session.wfd_mode == 0:
+                    self._poll_phone_display_size()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _poll_phone_display_size(self) -> None:
+        resp = self.send_daemon_cmd_sync("GET_PHONE_DISPLAY_SIZE")
+        if not resp or not resp.startswith("DISPLAY_SIZE:"):
+            return
+        try:
+            dims = resp.split(":", 1)[1].split("x")
+            pw, ph = float(dims[0]), float(dims[1])
+            if pw >= 400 and ph >= 400:
+                changed = abs(self.phone_logical_size[0] - pw) > 2.0 or abs(self.phone_logical_size[1] - ph) > 2.0
+                self.phone_logical_size = (pw, ph)
+                is_inner = max(pw, ph) > 2100.0 and min(pw, ph) > 1600.0
+                if self.selected_fold_inner != is_inner:
+                    self.selected_fold_inner = is_inner
+                    self.signals.status_updated.emit()
+                if changed:
+                    QTimer.singleShot(0, self._apply_phone_window_geometry)
+        except Exception:
+            pass
+
+    def _provision_phone(self, serial: str) -> None:
+        apk = find_resource("Samport.apk")
+        jar = find_resource("fold8-dex-daemon.jar")
+        if apk.exists():
+            run_adb(["install", "-r", str(apk)], serial, timeout=25.0)
+            run_adb(["shell", "pm", "grant", "com.fold8.dex", "android.permission.WRITE_SECURE_SETTINGS"], serial)
+            run_adb(["shell", "pm", "grant", "com.fold8.dex", "android.permission.POST_NOTIFICATIONS"], serial)
+            run_adb(["shell", "dumpsys", "deviceidle", "whitelist", "+com.fold8.dex"], serial)
+        if jar.exists():
+            run_adb(["push", str(jar), "/data/local/tmp/fold8-dex-daemon.jar"], serial)
+            run_adb(["shell", "pkill -f '^app_process.*Fold8DeXDaemon' >/dev/null 2>&1 || true"], serial)
+            run_adb([
+                "shell",
+                "nohup setsid app_process -Djava.class.path=/data/local/tmp/fold8-dex-daemon.jar /data/local/tmp com.fold8.dex.Fold8DeXDaemon >/dev/null 2>&1 < /dev/null &",
+            ], serial)
+
+    def _send_dex_keyevent(self, keycode: int) -> None:
+        threading.Thread(
+            target=lambda: self.send_daemon_cmd_sync(f"KEYEVENT:{keycode}"),
+            daemon=True,
+        ).start()
+
+    def _send_dex_right_click(self, x: int, y: int) -> None:
+        threading.Thread(
+            target=lambda: self.send_daemon_cmd_sync(f"RIGHT_CLICK:{x}:{y}"),
+            daemon=True,
+        ).start()
+
+    def _commit_text_sync(self, del_count: int, text: str) -> None:
+        b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        threading.Thread(
+            target=lambda: self.send_daemon_cmd_sync(f"COMMIT_TEXT:{del_count}:{b64}"),
+            daemon=True,
+        ).start()
+
+    def _handle_command_shortcut(self, action: str) -> None:
+        if action in ("SELECT_ALL", "UNDO", "REDO"):
+            threading.Thread(target=lambda: self.send_daemon_cmd_sync(action), daemon=True).start()
+        elif action == "PASTE":
+            cb = QGuiApplication.clipboard()
+            text = cb.text() if cb else ""
+            if text:
+                b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+                threading.Thread(
+                    target=lambda: self.send_daemon_cmd_sync(f"PASTE_CLIP:{b64}"),
+                    daemon=True,
+                ).start()
+        elif action in ("COPY", "CUT"):
+            cmd = "CUT_CLIP" if action == "CUT" else "COPY_CLIP"
+
+            def copy_worker() -> None:
+                resp = self.send_daemon_cmd_sync(cmd)
+                if resp and resp.startswith("CLIP_DATA:"):
+                    b64 = resp[len("CLIP_DATA:"):]
+                    if b64:
+                        try:
+                            txt = base64.b64decode(b64).decode("utf-8")
+                            QTimer.singleShot(0, lambda: QGuiApplication.clipboard().setText(txt))
+                        except Exception:
+                            pass
+
+            threading.Thread(target=copy_worker, daemon=True).start()
+
+    def _handle_files_dropped(self, paths: list[Path]) -> None:
+        def upload_worker() -> None:
+            for p in paths:
+                if not p.is_file():
+                    continue
+                name_bytes = p.name.encode("utf-8")
+                fsize = p.stat().st_size
+                for host in self._daemon_target_hosts():
+                    try:
+                        with socket.create_connection((host, 7240), timeout=4.0) as s:
+                            hdr = b"FILE" + struct.pack(">I", len(name_bytes)) + name_bytes + struct.pack(">Q", fsize)
+                            s.sendall(hdr)
+                            with open(p, "rb") as f:
+                                while True:
+                                    chunk = f.read(65536)
+                                    if not chunk:
+                                        break
+                                    s.sendall(chunk)
+                            resp = s.recv(1024).decode("utf-8", errors="replace")
+                            if resp.startswith("OK:"):
+                                break
+                    except Exception:
+                        pass
+
+        threading.Thread(target=upload_worker, daemon=True).start()
+
+
+def main() -> None:
+    app = QApplication(sys.argv)
+    app.setApplicationName("Samport")
+    win = SamportMainWindow()
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
