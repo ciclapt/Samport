@@ -30,8 +30,9 @@ Samsung discontinued the official **DeX for Mac** client years ago and completel
   Receives Samsung's low-latency RTP-over-TCP (`RFC 4571`) MPEG-TS stream on port `19000` (PID `0x1011`) and renders directly through Apple `AVSampleBufferDisplayLayer` / `CMVideoFormatDescription` with zero frame buffering delay.
 - **Native 48 kHz 16-bit Stereo Audio on Mac (`AudioToolbox`)**:
   Negotiates `wfd_audio_codecs: LPCM 00000002 00` during the WFD RTSP M3 handshake, automatically routing all Galaxy DeX audio away from the phone speakers to your Mac's speakers/headphones via MPEG-TS PID `0x1100`.
-- **Full Mouse, 2-Finger Trackpad Scroll &amp; Hardware Keyboard Input (`UIBC` + Virtual USB HID)**:
-  - Implements Samsung's native **User Input Back Channel (`libsecuibc.so`)** over TCP for zero-lag cursor movement, left/right clicks, drag-and-drop, and smooth **2-finger trackpad scrolling** (with native Android `OverScroller` inertial fling).
+- **Full Mouse, PC Right-Click Context Menu, 2-Finger Trackpad Scroll/Pinch &amp; Hardware Keyboard Input (`UIBC` + Virtual USB HID)**:
+  - Implements Samsung's native **User Input Back Channel (`libsecuibc.so`)** over TCP for zero-lag cursor movement, left click, drag-and-drop, **native PC Right-Click Context Menu** (`MotionEvent.BUTTON_SECONDARY` on the DeX display; `Cmd + [` or `Cmd + Right-Click` or `Middle-Click` for Android `BACK`), smooth **2-finger trackpad scrolling** (with native Android `OverScroller` inertial fling), and **2-finger Trackpad Pinch-to-Zoom** (`UIBC MultiTouch`).
+  - Supports **Native macOS Full Screen Space** (`Ctrl + Cmd + F` or the green traffic-light button) so you can swipe with 3/4 fingers on your MacBook trackpad between macOS and a full-screen Samsung DeX desktop.
   - Registers a virtual kernel `/dev/uhid` USB keyboard (**`"DeX keyboard"`**) via `HIDC` (`inputCategory = 1`) and routes `InputMethodManagerService` IME policy locally to the DeX display (`touch_keyboard = 1`, `show_ime_with_hard_keyboard = 0`), ensuring your **phone screen never wakes up or pops up the on-screen soft keyboard** when typing on your Mac.
 - **Universal Clipboard (`Cmd+C` / `Cmd+V` / `Cmd+X` / `Cmd+A` / `Cmd+Z`), Native Vietnamese IME &amp; Drag-and-Drop File Transfer**:
   - **Universal Clipboard &amp; macOS Command Shortcuts**: Press `Cmd+C` or `Cmd+X` in DeX (or copy text in any DeX app and click back to macOS) to immediately paste on your Mac, and press `Cmd+V` in DeX to paste any UTF-8 text from your Mac clipboard directly into DeX (`Cmd+A` Select All and `Cmd+Z` / `Cmd+Shift+Z` Undo/Redo also work natively).
@@ -39,8 +40,8 @@ Samsung discontinued the official **DeX for Mac** client years ago and completel
   - **Drag &amp; Drop Files from Finder**: Drag any file(s) from macOS Finder and drop them onto the Samport DeX window to stream them directly into `/sdcard/Download/` on your Galaxy phone (auto-indexed by Android MediaScanner).
 - **Automatic Wireless (Wi-Fi LAN) ↔ Wired (USB-C Cable) Switching**:
   - Runs wirelessly over Wi-Fi LAN by default, and **automatically switches to a zero-latency wired USB-C tunnel (`127.0.0.1`)** the moment you plug a USB-C cable into your MacBook (and seamlessly hands back over to wireless when you unplug the cable).
-- **One-Button Minimalist UI on Both macOS &amp; Android (Survives Phone Reboots)**:
-  Both `Samport.app` (macOS) and `Samport.apk` (Android) feature a single **On / Off** button (plus an Android Quick Settings Tile **"Samport DeX"**). After a one-time USB setup that grants `android.permission.WRITE_SECURE_SETTINGS`, you never need to plug in a cable, open Developer Options, or type an IP/port again — even after rebooting your phone.
+- **One-Button Minimalist UI with Auto English / Vietnamese Localization (Survives Phone Reboots)**:
+  Both `Samport.app` (macOS) and `Samport.apk` (Android) feature a single **Turn On / Turn Off (`Bật / Tắt`)** button (automatically localized to English or Vietnamese based on your system language, plus an Android Quick Settings Tile **"Samport DeX"**). After a one-time USB setup that grants `android.permission.WRITE_SECURE_SETTINGS`, you never need to plug in a cable, open Developer Options, or type an IP/port again — even after rebooting your phone.
 
 ---
 

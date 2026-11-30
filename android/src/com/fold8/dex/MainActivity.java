@@ -96,7 +96,7 @@ public final class MainActivity extends Activity implements DeXController.Status
         root.addView(title);
 
         tvStatus = new TextView(this);
-        tvStatus.setText("Sẵn sàng");
+        tvStatus.setText(DeXController.tr("Đang tắt", "Disconnected"));
         tvStatus.setTextColor(Color.parseColor("#8B949E"));
         tvStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         tvStatus.setGravity(Gravity.CENTER);
@@ -124,10 +124,10 @@ public final class MainActivity extends Activity implements DeXController.Status
         boolean active = DeXController.isDeXMarkedActive(this);
         btnToggleDeX.setEnabled(false);
         if (!active) {
-            tvStatus.setText("Đang kết nối...");
+            tvStatus.setText(DeXController.tr("Đang kết nối...", "Connecting..."));
             DeXController.startDeXAsync(this, this);
         } else {
-            tvStatus.setText("Đang ngắt kết nối...");
+            tvStatus.setText(DeXController.tr("Đang ngắt kết nối...", "Disconnecting..."));
             DeXController.stopDeXAsync(this, this);
         }
     }
@@ -137,14 +137,14 @@ public final class MainActivity extends Activity implements DeXController.Status
         runOnUiThread(() -> {
             btnToggleDeX.setEnabled(true);
             if (active) {
-                tvStatus.setText("Đang phát Samsung DeX");
+                tvStatus.setText(DeXController.tr("Đang phát Samsung DeX", "Samsung DeX Active"));
                 tvStatus.setTextColor(Color.parseColor("#3FB950"));
-                btnToggleDeX.setText("Tắt");
+                btnToggleDeX.setText(DeXController.tr("Tắt", "Turn Off"));
                 btnToggleDeX.setBackground(roundedBg(Color.parseColor("#DA3633"), 28));
             } else {
-                tvStatus.setText("Đang tắt");
+                tvStatus.setText(DeXController.tr("Đang tắt", "Disconnected"));
                 tvStatus.setTextColor(Color.parseColor("#8B949E"));
-                btnToggleDeX.setText("Bật");
+                btnToggleDeX.setText(DeXController.tr("Bật", "Turn On"));
                 btnToggleDeX.setBackground(roundedBg(Color.parseColor("#2563EB"), 28));
             }
         });

@@ -6,6 +6,7 @@ import android.os.SystemClock;
 import android.util.Base64;
 import android.view.InputEvent;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -303,6 +304,19 @@ public final class Fold8DeXDaemon {
                 return "ERR:KEYEVENT";
             }
         }
+        if (cmd.startsWith("RIGHT_CLICK:")) {
+            try {
+                String[] parts = cmd.substring("RIGHT_CLICK:".length()).trim().split(":");
+                if (parts.length < 2) return "ERR:BAD_COORDS";
+                float x = Float.parseFloat(parts[0]);
+                float y = Float.parseFloat(parts[1]);
+                int dexId = getDeXDisplayId();
+                injectRightClickOnDisplay(dexId, x, y);
+                return "OK:RIGHT_CLICK";
+            } catch (Throwable e) {
+                return "ERR:RIGHT_CLICK";
+            }
+        }
         if (cmd.startsWith("COMMIT_TEXT:")) {
             String rest = cmd.substring("COMMIT_TEXT:".length());
             int colon = rest.indexOf(':');
@@ -362,6 +376,50 @@ public final class Fold8DeXDaemon {
         long now = SystemClock.uptimeMillis();
         injectKeyEventOnDisplay(displayId, now, now, KeyEvent.ACTION_DOWN, keyCode, metaState);
         injectKeyEventOnDisplay(displayId, now, now + 1, KeyEvent.ACTION_UP, keyCode, metaState);
+    }
+
+    private static void injectRightClickOnDisplay(int displayId, float x, float y) {
+        try {
+            if (sInputManager == null || sInjectInputEventMethod == null) {
+                initReflectionHandles();
+            }
+            long downTime = SystemClock.uptimeMillis();
+            MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[1];
+            props[0] = new MotionEvent.PointerProperties();
+            props[0].id = 0;
+            props[0].toolType = MotionEvent.TOOL_TYPE_MOUSE; // 3
+
+            MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[1];
+            coords[0] = new MotionEvent.PointerCoords();
+            coords[0].x = x;
+            coords[0].y = y;
+            coords[0].pressure = 1.0f;
+            coords[0].size = 1.0f;
+
+            // Source 12290 = SOURCE_MOUSE (8194) | SOURCE_TOUCHSCREEN (4098), matching Samsung DeXMode.java
+            int source = 12290;
+            int[][] steps = new int[][] {
+                { MotionEvent.ACTION_DOWN, MotionEvent.BUTTON_SECONDARY },
+                { MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.BUTTON_SECONDARY },
+                { MotionEvent.ACTION_BUTTON_RELEASE, 0 },
+                { MotionEvent.ACTION_UP, 0 }
+            };
+            for (int i = 0; i < steps.length; i++) {
+                MotionEvent ev = MotionEvent.obtain(
+                        downTime, downTime + i, steps[i][0], 1, props, coords,
+                        0, steps[i][1], 1.0f, 1.0f, 0, 0, source, 0
+                );
+                if (sKeyEventSetDisplayIdMethod != null) {
+                    sKeyEventSetDisplayIdMethod.invoke(ev, displayId);
+                }
+                if (sInputManager != null && sInjectInputEventMethod != null) {
+                    sInjectInputEventMethod.invoke(sInputManager, ev, 0);
+                }
+                ev.recycle();
+            }
+        } catch (Throwable t) {
+            t.printStackTrace();
+        }
     }
 
     private static void injectKeyEventOnDisplay(int displayId, long downTime, long eventTime, int action, int keyCode, int metaState) {

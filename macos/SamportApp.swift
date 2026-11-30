@@ -262,13 +262,13 @@ final class UIBCClient {
         }
     }
 
-    func sendTouch(action: UInt8, x: Int, y: Int) {
+    func sendTouch(action: UInt8, pointerId: UInt8 = 0, x: Int, y: Int) {
         let cx = UInt16(max(0, min(1919, x)))
         let cy = UInt16(max(0, min(1079, y)))
         let pkt: [UInt8] = [
             0x00, 0x00, 0x00, 14,
             action, 0x00, 6,
-            1, 0,
+            1, pointerId,
             UInt8((cx >> 8) & 0xFF), UInt8(cx & 0xFF),
             UInt8((cy >> 8) & 0xFF), UInt8(cy & 0xFF),
             0x00
@@ -566,6 +566,7 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
     let displayLayer = AVSampleBufferDisplayLayer()
     weak var uibc: UIBCClient?
     var onSpecialKeyEvent: ((Int) -> Void)?
+    var onRightClick: ((Int, Int) -> Void)?
     var onCommitTextSync: ((Int, String) -> Void)?
     var onCommandShortcut: ((String) -> Void)?
     var onFilesDropped: (([URL]) -> Void)?
@@ -576,6 +577,13 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
     private var scrollCurrentY: Double = 540.0
     private var lastScrollSendTime: TimeInterval = 0
     private var scrollEndWorkItem: DispatchWorkItem?
+
+    // Trackpad 2-finger Pinch-to-Zoom state
+    private var isPinching = false
+    private var pinchCenterX: Double = 960.0
+    private var pinchCenterY: Double = 540.0
+    private var pinchSpan: Double = 140.0
+    private var pinchEndWorkItem: DispatchWorkItem?
 
     // NSTextInputClient state for macOS Vietnamese Telex/VNI, OpenKey/EVKey, and Unicode IME
     private var markedTextStorage: String = ""
@@ -641,8 +649,21 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
         uibc?.sendTouch(action: 1, x: Int(round(scrollCurrentX)), y: Int(round(scrollCurrentY)))
     }
 
+    private func finishPinchIfNeeded() {
+        pinchEndWorkItem?.cancel()
+        pinchEndWorkItem = nil
+        guard isPinching else { return }
+        isPinching = false
+        let cx = Int(round(pinchCenterX))
+        let cy = Int(round(pinchCenterY))
+        let half = Int(round(pinchSpan))
+        uibc?.sendTouch(action: 1, pointerId: 1, x: min(1900, cx + half), y: min(1060, cy + half))
+        uibc?.sendTouch(action: 1, pointerId: 0, x: max(20, cx - half), y: max(20, cy - half))
+    }
+
     override func mouseDown(with event: NSEvent) {
         finishScrollDragIfNeeded()
+        finishPinchIfNeeded()
         resetMarkedComposition()
         window?.makeFirstResponder(self)
         let c = dexCoordinates(for: event)
@@ -664,7 +685,59 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
 
     override func rightMouseDown(with event: NSEvent) {
         finishScrollDragIfNeeded()
-        onSpecialKeyEvent?(4)
+        finishPinchIfNeeded()
+        resetMarkedComposition()
+        if event.modifierFlags.contains(.command) {
+            onSpecialKeyEvent?(4) // Cmd + Right-Click -> Android BACK
+            return
+        }
+        let c = dexCoordinates(for: event)
+        if let rc = onRightClick {
+            rc(c.x, c.y) // Native DeX Desktop Right-Click Context Menu
+        } else {
+            onSpecialKeyEvent?(4)
+        }
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        finishScrollDragIfNeeded()
+        finishPinchIfNeeded()
+        onSpecialKeyEvent?(4) // Middle click / Mouse side button -> Android BACK
+    }
+
+    override func magnify(with event: NSEvent) {
+        finishScrollDragIfNeeded()
+        if event.phase == .ended || event.phase == .cancelled {
+            finishPinchIfNeeded()
+            return
+        }
+
+        if !isPinching {
+            let c = dexCoordinates(for: event)
+            pinchCenterX = Double(max(220, min(1700, c.x)))
+            pinchCenterY = Double(max(180, min(900, c.y)))
+            pinchSpan = 140.0
+            isPinching = true
+            let cx = Int(round(pinchCenterX))
+            let cy = Int(round(pinchCenterY))
+            let half = Int(round(pinchSpan))
+            uibc?.sendTouch(action: 0, pointerId: 0, x: max(20, cx - half), y: max(20, cy - half))
+            uibc?.sendTouch(action: 0, pointerId: 1, x: min(1900, cx + half), y: min(1060, cy + half))
+        }
+
+        pinchSpan = max(35.0, min(420.0, pinchSpan * (1.0 + Double(event.magnification) * 1.35)))
+        let cx = Int(round(pinchCenterX))
+        let cy = Int(round(pinchCenterY))
+        let half = Int(round(pinchSpan))
+        uibc?.sendTouch(action: 2, pointerId: 0, x: max(20, cx - half), y: max(20, cy - half))
+        uibc?.sendTouch(action: 2, pointerId: 1, x: min(1900, cx + half), y: min(1060, cy + half))
+
+        pinchEndWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.finishPinchIfNeeded()
+        }
+        pinchEndWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -807,6 +880,14 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
             case "z":
                 onCommandShortcut?(flags.contains(.shift) ? "REDO" : "UNDO")
                 return
+            case "[":
+                onSpecialKeyEvent?(4) // Cmd + [ -> Android BACK
+                return
+            case "f":
+                if flags.contains(.control) {
+                    window?.toggleFullScreen(nil)
+                    return
+                }
             default:
                 break
             }
@@ -817,6 +898,12 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
             case 7: onCommandShortcut?("CUT"); return
             case 9: onCommandShortcut?("PASTE"); return
             case 6: onCommandShortcut?(flags.contains(.shift) ? "REDO" : "UNDO"); return
+            case 33: onSpecialKeyEvent?(4); return // Cmd + [ -> Android BACK
+            case 3:
+                if flags.contains(.control) {
+                    window?.toggleFullScreen(nil)
+                    return
+                }
             default: break
             }
         }
@@ -1427,6 +1514,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var userInitiatedStop = false
     var lastSyncedPhoneClipboard: String = ""
 
+    let isVietnameseLocale: Bool = {
+        let first = Locale.preferredLanguages.first?.lowercased() ?? ""
+        return first.hasPrefix("vi")
+    }()
+
+    func tr(_ vi: String, _ en: String) -> String {
+        return isVietnameseLocale ? vi : en
+    }
+
     func resourceFilePath(_ filename: String) -> String {
         let bundlePath = Bundle.main.bundlePath
         let sibling = (bundlePath as NSString).deletingLastPathComponent + "/" + filename
@@ -1859,7 +1955,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     guard !self.isSwitchingTransport, let s = self.wfdSession, s.useWifiLAN else { return }
                     self.isSwitchingTransport = true
                     self.activeSerial = serial
-                    self.statusLabel.stringValue = "Đang chuyển sang Có dây USB-C..."
+                    self.statusLabel.stringValue = self.tr("Đang chuyển sang Có dây USB-C...", "Switching to USB-C Wired...")
                     self.openDeXDisplayWindow(useWifiLAN: false, phoneIP: "127.0.0.1", fps: 60, alreadyTriggeredOnPhone: false)
                     self.isSwitchingTransport = false
                 }
@@ -1909,7 +2005,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         titleLabel.frame = NSRect(x: 20, y: 152, width: rect.width - 40, height: 30)
         content.addSubview(titleLabel)
 
-        statusLabel = NSTextField(labelWithString: "Đang tắt")
+        statusLabel = NSTextField(labelWithString: tr("Đang tắt", "Disconnected"))
         statusLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
         statusLabel.textColor = NSColor(calibratedWhite: 0.65, alpha: 1.0)
         statusLabel.alignment = .center
@@ -1923,7 +2019,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         toggleBgView.layer?.backgroundColor = NSColor(calibratedRed: 37.0/255.0, green: 99.0/255.0, blue: 235.0/255.0, alpha: 1.0).cgColor
         content.addSubview(toggleBgView)
 
-        toggleTitleField = NSTextField(labelWithString: "Bật")
+        toggleTitleField = NSTextField(labelWithString: tr("Bật", "Turn On"))
         toggleTitleField.font = NSFont.boldSystemFont(ofSize: 17)
         toggleTitleField.textColor = .white
         toggleTitleField.alignment = .center
@@ -1945,14 +2041,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func updateToggleUI() {
         DispatchQueue.main.async {
             if let s = self.wfdSession {
-                self.statusLabel.stringValue = s.useWifiLAN ? "Đang phát DeX (Không dây)" : "Đang phát DeX (Có dây USB-C)"
+                self.statusLabel.stringValue = s.useWifiLAN
+                    ? self.tr("Đang phát DeX (Không dây)", "DeX Active (Wireless)")
+                    : self.tr("Đang phát DeX (Có dây USB-C)", "DeX Active (USB-C Wired)")
                 self.statusLabel.textColor = .systemGreen
-                self.toggleTitleField.stringValue = "Tắt"
+                self.toggleTitleField.stringValue = self.tr("Tắt", "Turn Off")
                 self.toggleBgView.layer?.backgroundColor = NSColor(calibratedRed: 218.0/255.0, green: 54.0/255.0, blue: 51.0/255.0, alpha: 1.0).cgColor
             } else {
-                self.statusLabel.stringValue = "Đang tắt"
+                self.statusLabel.stringValue = self.tr("Đang tắt", "Disconnected")
                 self.statusLabel.textColor = NSColor(calibratedWhite: 0.65, alpha: 1.0)
-                self.toggleTitleField.stringValue = "Bật"
+                self.toggleTitleField.stringValue = self.tr("Bật", "Turn On")
                 self.toggleBgView.layer?.backgroundColor = NSColor(calibratedRed: 37.0/255.0, green: 99.0/255.0, blue: 235.0/255.0, alpha: 1.0).cgColor
             }
         }
@@ -2046,7 +2144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             updateToggleUI()
             return
         }
-        statusLabel.stringValue = "Đang kết nối..."
+        statusLabel.stringValue = tr("Đang kết nối...", "Connecting...")
         sendUDPToPhoneAPK(phoneIP: phoneIP, message: "MAC_REQUEST_START")
     }
 
@@ -2096,6 +2194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         dWin.title = "Samport"
         dWin.minSize = NSSize(width: 800, height: 450)
         dWin.backgroundColor = .black
+        dWin.collectionBehavior = [.fullScreenPrimary, .managed]
         dWin.delegate = self
         if let prev = previousFrame {
             dWin.setFrame(prev, display: true)
@@ -2109,6 +2208,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         vView.autoresizingMask = [.width, .height]
         vView.onSpecialKeyEvent = { [weak self] keyCode in
             self?.sendDeXKeyEvent(keyCode)
+        }
+        vView.onRightClick = { [weak self] x, y in
+            self?.sendDeXRightClick(x: x, y: y)
         }
         vView.onCommitTextSync = { [weak self] delCount, text in
             self?.commitTextSync(deleteCount: delCount, text: text)
@@ -2161,7 +2263,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                 if !wifiIP.isEmpty {
                                     self.activeWifiIP = wifiIP
                                 }
-                                self.statusLabel.stringValue = "Đang chuyển sang Không dây..."
+                                self.statusLabel.stringValue = self.tr("Đang chuyển sang Không dây...", "Switching to Wireless...")
                                 self.sendUDPToPhoneAPK(phoneIP: wifiIP, message: "MAC_REQUEST_START")
                             }
                             return
@@ -2311,14 +2413,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let fileName = fileURL.lastPathComponent
                 guard !fileName.isEmpty else { continue }
                 DispatchQueue.main.async {
-                    self.statusLabel.stringValue = "Đang gửi: \(fileName)..."
+                    self.statusLabel.stringValue = self.tr("Đang gửi: \(fileName)...", "Sending: \(fileName)...")
                 }
                 let ok = self.streamFileToPhoneDownload(fileURL: fileURL)
                 DispatchQueue.main.async {
                     if ok {
-                        self.statusLabel.stringValue = "Đã lưu Download: \(fileName)"
+                        self.statusLabel.stringValue = self.tr("Đã lưu Download: \(fileName)", "Saved to Download: \(fileName)")
                     } else {
-                        self.statusLabel.stringValue = "Lỗi gửi file: \(fileName)"
+                        self.statusLabel.stringValue = self.tr("Lỗi gửi file: \(fileName)", "Failed to send: \(fileName)")
                     }
                 }
             }
@@ -2394,6 +2496,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return !out.lowercased().contains("error:")
         }
         return false
+    }
+
+    private func sendDeXRightClick(x: Int, y: Int) {
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            guard let self = self else { return }
+            if let resp = self.sendDaemonCommandSync("RIGHT_CLICK:\(x):\(y)"), resp.hasPrefix("OK:") {
+                return
+            }
+            self.sendDeXKeyEvent(4)
+        }
     }
 
     private func sendDeXKeyEvent(_ keyCode: Int) {

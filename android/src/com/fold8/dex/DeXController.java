@@ -40,6 +40,19 @@ public final class DeXController {
         void onStateChanged(boolean isActive, String statusText);
     }
 
+    public static boolean isVi() {
+        try {
+            String lang = java.util.Locale.getDefault().getLanguage();
+            return lang != null && lang.toLowerCase().startsWith("vi");
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    public static String tr(String vi, String en) {
+        return isVi() ? vi : en;
+    }
+
     public static boolean hasWriteSecureSettings(Context context) {
         return context.checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS")
                 == PackageManager.PERMISSION_GRANTED;

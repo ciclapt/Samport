@@ -19,7 +19,7 @@ public final class DeXTileService extends TileService {
         if (!currentlyActive) {
             if (tile != null) {
                 tile.setState(Tile.STATE_ACTIVE);
-                tile.setSubtitle("Đang kết nối Mac...");
+                tile.setSubtitle(DeXController.tr("Đang kết nối...", "Connecting..."));
                 tile.updateTile();
             }
             DeXController.startDeXAsync(getApplicationContext(), new DeXController.StatusCallback() {
@@ -34,7 +34,7 @@ public final class DeXTileService extends TileService {
         } else {
             if (tile != null) {
                 tile.setState(Tile.STATE_INACTIVE);
-                tile.setSubtitle("Đang tắt...");
+                tile.setSubtitle(DeXController.tr("Đang tắt...", "Stopping..."));
                 tile.updateTile();
             }
             DeXController.stopDeXAsync(getApplicationContext(), new DeXController.StatusCallback() {
@@ -55,7 +55,7 @@ public final class DeXTileService extends TileService {
         boolean active = DeXController.isDeXMarkedActive(this);
         tile.setLabel("Samport DeX");
         tile.setState(active ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
-        tile.setSubtitle(active ? "Đang bật" : "Chạm để bật");
+        tile.setSubtitle(active ? DeXController.tr("Đang bật", "Active") : DeXController.tr("Chạm để bật", "Tap to start"));
         tile.updateTile();
     }
 }

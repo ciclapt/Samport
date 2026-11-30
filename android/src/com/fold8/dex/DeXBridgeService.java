@@ -53,15 +53,15 @@ public final class DeXBridgeService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        startForegroundWithNotif("Sẵn sàng kết nối Samsung DeX với MacBook");
+        startForegroundWithNotif(DeXController.tr("Sẵn sàng kết nối Samsung DeX với MacBook", "Ready to connect Samsung DeX to MacBook"));
         startUdpListener();
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         startForegroundWithNotif(DeXController.isDeXMarkedActive(this)
-                ? "Đang phát Samsung DeX sang MacBook"
-                : "Sẵn sàng kết nối Samsung DeX với MacBook");
+                ? DeXController.tr("Đang phát Samsung DeX sang MacBook", "Streaming Samsung DeX to MacBook")
+                : DeXController.tr("Sẵn sàng kết nối Samsung DeX với MacBook", "Ready to connect Samsung DeX to MacBook"));
         if (!isRunning) {
             startUdpListener();
         }
@@ -172,7 +172,7 @@ public final class DeXBridgeService extends Service {
         if (msg.startsWith("SET_CLIP:") || msg.equals("GET_CLIP") || msg.startsWith("PASTE_CLIP:")
                 || msg.equals("COPY_CLIP") || msg.equals("CUT_CLIP") || msg.equals("SELECT_ALL")
                 || msg.equals("UNDO") || msg.equals("REDO") || msg.startsWith("COMMIT_TEXT:")
-                || msg.startsWith("KEYEVENT:")) {
+                || msg.startsWith("KEYEVENT:") || msg.startsWith("RIGHT_CLICK:")) {
             String daemonResp = DeXController.sendLocalDaemonCommand(msg, 1500);
             sendReply(sock, pkt, daemonResp != null ? daemonResp : "ERR:DAEMON_UNREACHABLE");
         }
