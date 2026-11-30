@@ -22,13 +22,27 @@ if [ -f "$DIST_DIR/fold8-dex-daemon.jar" ]; then
 fi
 
 swiftc -O \
+  -target arm64-apple-macos12.0 \
   -framework Cocoa \
   -framework AVFoundation \
   -framework CoreMedia \
   -framework VideoToolbox \
   -framework AudioToolbox \
   "$SCRIPT_DIR/SamportApp.swift" \
-  -o "$APP_BUNDLE/Contents/MacOS/Samport"
+  -o "/tmp/Samport-arm64"
+
+swiftc -O \
+  -target x86_64-apple-macos12.0 \
+  -framework Cocoa \
+  -framework AVFoundation \
+  -framework CoreMedia \
+  -framework VideoToolbox \
+  -framework AudioToolbox \
+  "$SCRIPT_DIR/SamportApp.swift" \
+  -o "/tmp/Samport-x86_64"
+
+/usr/bin/lipo -create "/tmp/Samport-arm64" "/tmp/Samport-x86_64" -output "$APP_BUNDLE/Contents/MacOS/Samport"
+rm -f "/tmp/Samport-arm64" "/tmp/Samport-x86_64"
 
 rm -rf "/tmp/Samport-clean.app"
 /usr/bin/ditto --norsrc "$APP_BUNDLE" "/tmp/Samport-clean.app"
