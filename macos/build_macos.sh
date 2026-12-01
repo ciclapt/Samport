@@ -28,6 +28,7 @@ swiftc -O \
   -framework CoreMedia \
   -framework VideoToolbox \
   -framework AudioToolbox \
+  -framework UserNotifications \
   "$SCRIPT_DIR/SamportApp.swift" \
   -o "/tmp/Samport-arm64"
 
@@ -38,6 +39,7 @@ swiftc -O \
   -framework CoreMedia \
   -framework VideoToolbox \
   -framework AudioToolbox \
+  -framework UserNotifications \
   "$SCRIPT_DIR/SamportApp.swift" \
   -o "/tmp/Samport-x86_64"
 

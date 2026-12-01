@@ -3,6 +3,7 @@ import AVFoundation
 import Cocoa
 import CoreMedia
 import Foundation
+import UserNotifications
 import VideoToolbox
 
 // MARK: - POSIX Socket Helpers
@@ -1730,7 +1731,7 @@ final class WFDSinkSession {
 
 // MARK: - Main Controller & Native DeX / Phone Mirror Window
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
     var window: NSWindow!
     var statusLabel: NSTextField!
     var modePillView: NSView!
@@ -1796,12 +1797,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var lastPhoneSeenTimestamp: TimeInterval = 0
     var didTriggerProximityLock: Bool = false
     var recentNotificationTimestamps = [String: TimeInterval]()
-    var appIconCache = [String: NSImage]()
+    var appIconPNGCache = [String: Data]()
     var lastHandoffUrl: String = ""
     var lastHandoffTimestamp: TimeInterval = 0
-    var activeToastWindow: NSPanel?
-    var activeToastPackageName: String = ""
-    var toastDismissWorkItem: DispatchWorkItem?
 
     let isVietnameseLocale: Bool = {
         let first = Locale.preferredLanguages.first?.lowercased() ?? ""
@@ -2241,6 +2239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         buildWindow()
         buildMenuBarStatusItem()
+        setupNativeNotifications()
         startMacUdpTriggerListener()
         refreshStatus()
         pollContinuityState()
@@ -3676,9 +3675,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return String(data: data, encoding: .utf8) ?? ""
     }
 
-    private func fetchPhoneAppIconSync(pkg: String) -> NSImage? {
+    private func fetchPhoneAppIconPNGSync(pkg: String) -> Data? {
         guard !pkg.isEmpty else { return nil }
-        if let cached = appIconCache[pkg] { return cached }
+        if let cached = appIconPNGCache[pkg] { return cached }
         let pkgBytes = Array(pkg.utf8)
         for host in daemonTargetHosts() {
             let fd = connectTCPSocket(host: host, port: 7240, timeoutSec: 1)
@@ -3697,9 +3696,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let lenBytes = recvExact(fd: fd, count: 4, isRunning: { true }) else { continue }
                 let length = (Int(lenBytes[0]) << 24) | (Int(lenBytes[1]) << 16) | (Int(lenBytes[2]) << 8) | Int(lenBytes[3])
                 guard length > 32 && length <= 512 * 1024 else { continue }
-                guard let pngBytes = recvExact(fd: fd, count: length, isRunning: { true }),
-                      let img = NSImage(data: Data(pngBytes)) else { continue }
-                return img
+                guard let pngBytes = recvExact(fd: fd, count: length, isRunning: { true }) else { continue }
+                return Data(pngBytes)
             }
         }
         return nil
@@ -3733,10 +3731,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             statusLabel?.textColor = .systemGreen
         }
 
-        // Exact iPhone Mirroring content structure:
-        // Header: Notification title (sender / bank / app)
+        // Exact iPhone Mirroring content structure inside macOS native Notification Center:
+        // Title: Sender / Bank / Notification title
         // Subtitle: App Name • từ Galaxy Z Fold8 (or OTP auto-copy pill)
-        // Body: Actual message text (up to 2 wrapped lines)
+        // Body: Actual message text
         let displayTitle = !title.isEmpty ? title : (appLabel.isEmpty ? "Galaxy Z Fold8" : appLabel)
         let sourceTag = tr("từ Galaxy Z Fold8", "from Galaxy Z Fold8")
         let displaySubtitle: String
@@ -3749,28 +3747,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             displaySubtitle = sourceTag
         }
 
-        let presentBanner: (NSImage?) -> Void = { [weak self] icon in
+        let presentBanner: (Data?) -> Void = { [weak self] pngData in
             guard let self = self else { return }
             self.showFloatingToastBanner(
                 title: displayTitle,
                 subtitle: displaySubtitle,
                 body: text,
                 isOTP: !otp.isEmpty,
-                appIcon: icon,
+                appIconPNG: pngData,
                 showPhoneBadge: true,
                 packageName: pkg
             )
         }
 
         if !pkg.isEmpty {
-            if let cached = appIconCache[pkg] {
+            if let cached = appIconPNGCache[pkg] {
                 presentBanner(cached)
             } else {
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    let fetched = self?.fetchPhoneAppIconSync(pkg: pkg)
+                    let fetched = self?.fetchPhoneAppIconPNGSync(pkg: pkg)
                     DispatchQueue.main.async {
-                        if let img = fetched {
-                            self?.appIconCache[pkg] = img
+                        if let data = fetched {
+                            self?.appIconPNGCache[pkg] = data
                         }
                         presentBanner(fetched)
                     }
@@ -4083,32 +4081,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         try? proc.run()
     }
 
-    // MARK: - Unified macOS iPhone-Mirroring-Style Notification Banner (Single Style, Frosted Glass, App Icon + Phone Badge, Close Button)
+    // MARK: - Native macOS Notification Center (UNUserNotificationCenter) — Single Unified System Notification
 
-    @objc func dismissActiveToastBanner() {
-        toastDismissWorkItem?.cancel()
-        toastDismissWorkItem = nil
-        activeToastPackageName = ""
-        activeToastWindow?.orderOut(nil)
-        activeToastWindow = nil
+    func setupNativeNotifications() {
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+
+        let openAction = UNNotificationAction(
+            identifier: "OPEN_ON_FOLD8",
+            title: tr("Mở trên Galaxy Z Fold8", "Open on Galaxy Z Fold8"),
+            options: [.foreground]
+        )
+        let dismissAction = UNNotificationAction(
+            identifier: "DISMISS_NOTIF",
+            title: tr("Đóng", "Dismiss"),
+            options: [.destructive]
+        )
+        let category = UNNotificationCategory(
+            identifier: "SAMPORT_PHONE_NOTIF",
+            actions: [openAction, dismissAction],
+            intentIdentifiers: [],
+            options: [.customDismissAction]
+        )
+        center.setNotificationCategories([category])
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
 
-    @objc func toastBannerBodyClicked() {
-        let pkg = activeToastPackageName
-        dismissActiveToastBanner()
-        guard !pkg.isEmpty else { return }
-        // Just like iPhone Mirroring: clicking a phone notification opens Phone Mirror & launches that app!
-        let b64 = pkg.data(using: .utf8)?.base64EncodedString() ?? ""
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            _ = self?.sendDaemonCommandSync("OPEN_APP:\(b64)")
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        // Show native macOS system banner + sound even while Samport is the active foreground app
+        completionHandler([.banner, .list, .sound])
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        defer { completionHandler() }
+        if response.actionIdentifier == "DISMISS_NOTIF" || response.actionIdentifier == UNNotificationDismissActionIdentifier {
+            return
         }
-        if wfdSession == nil {
-            selectedWfdMode = 0
-            updateToggleUI()
-            startDeXSession()
-        } else {
-            dexWindow?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+        let userInfo = response.notification.request.content.userInfo
+        if let pkg = userInfo["packageName"] as? String, !pkg.isEmpty {
+            let b64 = pkg.data(using: .utf8)?.base64EncodedString() ?? ""
+            DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+                _ = self?.sendDaemonCommandSync("OPEN_APP:\(b64)")
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if self.wfdSession == nil {
+                    self.selectedWfdMode = 0
+                    self.updateToggleUI()
+                    self.startDeXSession()
+                } else {
+                    self.dexWindow?.makeKeyAndOrderFront(nil)
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+            }
+        }
+    }
+
+    private func deliverFallbackSystemNotification(title: String, subtitle: String, body: String) {
+        let safeTitle = title.replacingOccurrences(of: "\"", with: "'").replacingOccurrences(of: "\\", with: "")
+        let safeSub = subtitle.replacingOccurrences(of: "\"", with: "'").replacingOccurrences(of: "\\", with: "")
+        let safeBody = (body.isEmpty ? subtitle : body).replacingOccurrences(of: "\"", with: "'").replacingOccurrences(of: "\\", with: "")
+        DispatchQueue.global(qos: .utility).async {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            let script = safeSub.isEmpty
+                ? "display notification \"\(safeBody)\" with title \"\(safeTitle)\""
+                : "display notification \"\(safeBody)\" with title \"\(safeTitle)\" subtitle \"\(safeSub)\""
+            proc.arguments = ["-e", script]
+            try? proc.run()
         }
     }
 
@@ -4117,171 +4165,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         subtitle: String,
         body: String,
         isOTP: Bool,
-        appIcon: NSImage? = nil,
+        appIconPNG: Data? = nil,
         showPhoneBadge: Bool = false,
         packageName: String = ""
     ) {
-        DispatchQueue.main.async { [weak self] in
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { [weak self] settings in
             guard let self = self else { return }
-            self.dismissActiveToastBanner()
-            self.activeToastPackageName = packageName
+            if settings.authorizationStatus == .denied {
+                self.deliverFallbackSystemNotification(title: title, subtitle: subtitle, body: body)
+                return
+            }
 
-            let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-            let bannerW: CGFloat = 368
-            let hasBody = !body.isEmpty
-            let hasSub = !subtitle.isEmpty
-            let bannerH: CGFloat = hasBody ? (body.count > 44 ? 98 : 84) : (hasSub ? 72 : 60)
-            let originX = screenFrame.maxX - bannerW - 14
-            let originY = screenFrame.maxY - bannerH - 12
-
-            let panel = NSPanel(
-                contentRect: NSRect(x: originX, y: originY, width: bannerW, height: bannerH),
-                styleMask: [.borderless, .nonactivatingPanel],
-                backing: .buffered,
-                defer: false
-            )
-            panel.isFloatingPanel = true
-            panel.level = .statusBar
-            panel.backgroundColor = .clear
-            panel.isOpaque = false
-            panel.hasShadow = true
-            panel.ignoresMouseEvents = false
-            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-
-            // Native macOS Sequoia translucent frosted glass card (matching iPhone Mirroring)
-            let effectView = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: bannerW, height: bannerH))
-            effectView.material = .hudWindow
-            effectView.blendingMode = .behindWindow
-            effectView.state = .active
-            effectView.wantsLayer = true
-            effectView.layer?.cornerRadius = 16
-            effectView.layer?.masksToBounds = true
-            effectView.layer?.borderWidth = 0.8
-            effectView.layer?.borderColor = isOTP
-                ? NSColor.systemGreen.withAlphaComponent(0.55).cgColor
-                : NSColor.white.withAlphaComponent(0.22).cgColor
-
-            // Invisible full-card button underneath the close button so clicking a phone notification opens the app
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.subtitle = subtitle
+            content.body = body
+            content.sound = .default
             if !packageName.isEmpty {
-                let cardBtn = NSButton(frame: NSRect(x: 0, y: 0, width: bannerW, height: bannerH))
-                cardBtn.title = ""
-                cardBtn.isTransparent = true
-                cardBtn.isBordered = false
-                cardBtn.target = self
-                cardBtn.action = #selector(self.toastBannerBodyClicked)
-                effectView.addSubview(cardBtn)
+                content.categoryIdentifier = "SAMPORT_PHONE_NOTIF"
+                content.userInfo = ["packageName": packageName]
             }
 
-            // Left App Icon (40x40 rounded squircle) + iPhone-Mirroring-style bottom-right Phone Badge
-            let iconSize: CGFloat = 40
-            let iconX: CGFloat = 14
-            let iconY: CGFloat = (bannerH - iconSize) / 2.0
-            let iconContainer = NSView(frame: NSRect(x: iconX, y: iconY, width: iconSize, height: iconSize))
-            iconContainer.wantsLayer = true
-            iconContainer.layer?.cornerRadius = 10
-            iconContainer.layer?.masksToBounds = true
-            let iconImgView = NSImageView(frame: NSRect(x: 0, y: 0, width: iconSize, height: iconSize))
-            iconImgView.image = appIcon ?? self.appLogoImage()
-            iconImgView.imageScaling = .scaleProportionallyUpOrDown
-            iconContainer.addSubview(iconImgView)
-            effectView.addSubview(iconContainer)
-
-            if showPhoneBadge {
-                let badgeSize: CGFloat = 17
-                let badgeView = NSView(frame: NSRect(x: iconX + iconSize - 11, y: iconY - 3, width: badgeSize, height: badgeSize))
-                badgeView.wantsLayer = true
-                badgeView.layer?.cornerRadius = badgeSize / 2.0
-                badgeView.layer?.backgroundColor = NSColor(calibratedWhite: 0.12, alpha: 0.96).cgColor
-                badgeView.layer?.borderWidth = 1.0
-                badgeView.layer?.borderColor = NSColor.white.withAlphaComponent(0.65).cgColor
-
-                if let sym = NSImage(systemSymbolName: "iphone", accessibilityDescription: nil) {
-                    let symView = NSImageView(frame: NSRect(x: 3, y: 2.5, width: 11, height: 12))
-                    symView.image = sym
-                    symView.contentTintColor = .white
-                    symView.imageScaling = .scaleProportionallyUpOrDown
-                    badgeView.addSubview(symView)
+            if let png = appIconPNG, png.count > 32 {
+                let tmpURL = URL(fileURLWithPath: NSTemporaryDirectory())
+                    .appendingPathComponent("samport_icon_\(UUID().uuidString).png")
+                if (try? png.write(to: tmpURL)) != nil,
+                   let att = try? UNNotificationAttachment(
+                       identifier: "appIcon",
+                       url: tmpURL,
+                       options: [UNNotificationAttachmentOptionsTypeHintKey: "public.png"]
+                   ) {
+                    content.attachments = [att]
                 }
-                effectView.addSubview(badgeView)
             }
 
-            // Top-right explicit Close ("×") button + "bây giờ" / "now" timestamp
-            let closeBtnSize: CGFloat = 20
-            let closeBtnX = bannerW - closeBtnSize - 10
-            let closeBtnY = bannerH - closeBtnSize - 9
-            let closeBg = NSView(frame: NSRect(x: closeBtnX, y: closeBtnY, width: closeBtnSize, height: closeBtnSize))
-            closeBg.wantsLayer = true
-            closeBg.layer?.cornerRadius = closeBtnSize / 2.0
-            closeBg.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
-            effectView.addSubview(closeBg)
-
-            let closeBtn = NSButton(frame: NSRect(x: closeBtnX, y: closeBtnY, width: closeBtnSize, height: closeBtnSize))
-            closeBtn.isBordered = false
-            closeBtn.bezelStyle = .inline
-            if let xImg = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close") {
-                closeBtn.image = xImg
-                closeBtn.contentTintColor = NSColor.labelColor.withAlphaComponent(0.85)
-                closeBtn.imageScaling = .scaleProportionallyDown
-            } else {
-                closeBtn.title = "×"
-                closeBtn.font = NSFont.boldSystemFont(ofSize: 13)
+            let req = UNNotificationRequest(
+                identifier: "samport.\(UUID().uuidString)",
+                content: content,
+                trigger: nil
+            )
+            center.add(req) { [weak self] err in
+                if err != nil {
+                    self?.deliverFallbackSystemNotification(title: title, subtitle: subtitle, body: body)
+                }
             }
-            closeBtn.target = self
-            closeBtn.action = #selector(self.dismissActiveToastBanner)
-            effectView.addSubview(closeBtn)
-
-            let timeText = self.tr("bây giờ", "now")
-            let timeW: CGFloat = self.isVietnameseLocale ? 44 : 28
-            let timeLbl = NSTextField(labelWithString: timeText)
-            timeLbl.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-            timeLbl.textColor = .secondaryLabelColor
-            timeLbl.alignment = .right
-            timeLbl.frame = NSRect(x: closeBtnX - timeW - 6, y: bannerH - 26, width: timeW, height: 15)
-            effectView.addSubview(timeLbl)
-
-            // Main Text Column (Title, Subtitle / App Attribution, 2-Line Body)
-            let textX: CGFloat = iconX + iconSize + 13
-            let titleMaxW: CGFloat = (closeBtnX - timeW - 10) - textX
-            let fullTextW: CGFloat = bannerW - textX - 14
-
-            let titleLbl = NSTextField(labelWithString: title)
-            titleLbl.font = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
-            titleLbl.textColor = .labelColor
-            titleLbl.lineBreakMode = .byTruncatingTail
-            titleLbl.frame = NSRect(x: textX, y: bannerH - 27, width: max(80, titleMaxW), height: 18)
-            effectView.addSubview(titleLbl)
-
-            var nextTopY: CGFloat = bannerH - 29
-            if hasSub {
-                let subLbl = NSTextField(labelWithString: subtitle)
-                subLbl.font = NSFont.systemFont(ofSize: 11.5, weight: isOTP ? .semibold : .medium)
-                subLbl.textColor = isOTP ? .systemGreen : .secondaryLabelColor
-                subLbl.lineBreakMode = .byTruncatingTail
-                subLbl.frame = NSRect(x: textX, y: nextTopY - 16, width: fullTextW, height: 16)
-                effectView.addSubview(subLbl)
-                nextTopY -= 18
-            }
-
-            if hasBody {
-                let bodyH = max(18, nextTopY - 10)
-                let bodyLbl = NSTextField(wrappingLabelWithString: body)
-                bodyLbl.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
-                bodyLbl.textColor = NSColor.labelColor.withAlphaComponent(0.92)
-                bodyLbl.maximumNumberOfLines = 2
-                bodyLbl.lineBreakMode = .byTruncatingTail
-                bodyLbl.frame = NSRect(x: textX, y: 9, width: fullTextW, height: bodyH)
-                effectView.addSubview(bodyLbl)
-            }
-
-            panel.contentView = effectView
-            panel.orderFrontRegardless()
-            self.activeToastWindow = panel
-
-            let work = DispatchWorkItem { [weak self] in
-                self?.dismissActiveToastBanner()
-            }
-            self.toastDismissWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + (isOTP ? 7.0 : 5.5), execute: work)
         }
     }
 }
