@@ -335,6 +335,12 @@ public final class Fold8DeXDaemon {
                 return;
             }
 
+            if ("INPT".equals(header)) {
+                // Persistent low-latency binary mouse stream (Hover, Native Physical Mouse Wheel Scroll, Right-Click)
+                handlePersistentInputStream(sock, in);
+                return;
+            }
+
             if ("SCRN".equals(header)) {
                 // 1-Click Native Screenshot (Cmd+Shift+S) -> stream lossless PNG bytes back to Mac/PC Clipboard
                 int displayId = getDeXDisplayId();
@@ -667,6 +673,34 @@ public final class Fold8DeXDaemon {
                 return "OK:RIGHT_CLICK";
             } catch (Throwable e) {
                 return "ERR:RIGHT_CLICK";
+            }
+        }
+        if (cmd.startsWith("MOUSE_HOVER:")) {
+            try {
+                String[] parts = cmd.substring("MOUSE_HOVER:".length()).trim().split(":");
+                if (parts.length < 2) return "ERR:BAD_COORDS";
+                float nx = Math.max(0.0f, Math.min(1.0f, Float.parseFloat(parts[0])));
+                float ny = Math.max(0.0f, Math.min(1.0f, Float.parseFloat(parts[1])));
+                int[] dim = getActiveDisplayMetrics();
+                injectMouseHoverOnDisplay(dim[0], nx * dim[1], ny * dim[2]);
+                return "OK:HOVER";
+            } catch (Throwable e) {
+                return "ERR:HOVER";
+            }
+        }
+        if (cmd.startsWith("MOUSE_SCROLL:")) {
+            try {
+                String[] parts = cmd.substring("MOUSE_SCROLL:".length()).trim().split(":");
+                if (parts.length < 4) return "ERR:BAD_ARGS";
+                float nx = Math.max(0.0f, Math.min(1.0f, Float.parseFloat(parts[0])));
+                float ny = Math.max(0.0f, Math.min(1.0f, Float.parseFloat(parts[1])));
+                float hscroll = Float.parseFloat(parts[2]);
+                float vscroll = Float.parseFloat(parts[3]);
+                int[] dim = getActiveDisplayMetrics();
+                injectMouseScrollOnDisplay(dim[0], nx * dim[1], ny * dim[2], hscroll, vscroll);
+                return "OK:SCROLL";
+            } catch (Throwable e) {
+                return "ERR:SCROLL";
             }
         }
         if (cmd.startsWith("COMMIT_TEXT:")) {
@@ -1126,6 +1160,141 @@ public final class Fold8DeXDaemon {
         long now = SystemClock.uptimeMillis();
         injectKeyEventOnDisplay(displayId, now, now, KeyEvent.ACTION_DOWN, keyCode, metaState);
         injectKeyEventOnDisplay(displayId, now, now + 1, KeyEvent.ACTION_UP, keyCode, metaState);
+    }
+
+    private static int[] getActiveDisplayMetrics() {
+        int displayId = getDeXDisplayId();
+        int w = 1920;
+        int h = 1080;
+        try {
+            if (sDisplayManagerGlobal != null && sGetDisplayInfoMethod != null
+                    && sDisplayInfoLogicalWidthField != null && sDisplayInfoLogicalHeightField != null) {
+                Object info = sGetDisplayInfoMethod.invoke(sDisplayManagerGlobal, displayId);
+                if (info != null) {
+                    int lw = sDisplayInfoLogicalWidthField.getInt(info);
+                    int lh = sDisplayInfoLogicalHeightField.getInt(info);
+                    if (lw > 0 && lh > 0) {
+                        w = lw;
+                        h = lh;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return new int[]{ displayId, w, h };
+    }
+
+    /**
+     * Persistent TCP_NODELAY binary input stream on TCP :7240 (magic "INPT").
+     * Packet layout (17 bytes each, Big-Endian):
+     *   [type: 1B] [normX: 4B float] [normY: 4B float] [valX: 4B float] [valY: 4B float]
+     *   type 1 = Mouse Hover (ACTION_HOVER_MOVE, SOURCE_MOUSE)
+     *   type 2 = Native Physical Mouse Wheel Scroll (ACTION_SCROLL, AXIS_HSCROLL/AXIS_VSCROLL, SOURCE_MOUSE)
+     *   type 3 = Native Right-Click (BUTTON_SECONDARY, SOURCE_MOUSE)
+     */
+    private static void handlePersistentInputStream(Socket sock, DataInputStream in) {
+        try {
+            sock.setSoTimeout(0);
+            sock.setTcpNoDelay(true);
+            int cachedDisplayId = 0;
+            int cachedW = 1920;
+            int cachedH = 1080;
+            long lastDisplayRefreshMs = 0L;
+            while (!sock.isClosed()) {
+                int type = in.read();
+                if (type < 0) break;
+                float nx = in.readFloat();
+                float ny = in.readFloat();
+                float vx = in.readFloat();
+                float vy = in.readFloat();
+
+                long now = SystemClock.uptimeMillis();
+                if (now - lastDisplayRefreshMs >= 300L) {
+                    int[] dim = getActiveDisplayMetrics();
+                    cachedDisplayId = dim[0];
+                    cachedW = dim[1];
+                    cachedH = dim[2];
+                    lastDisplayRefreshMs = now;
+                }
+                float clampedX = Math.max(0.0f, Math.min(1.0f, nx)) * cachedW;
+                float clampedY = Math.max(0.0f, Math.min(1.0f, ny)) * cachedH;
+
+                if (type == 1) {
+                    injectMouseHoverOnDisplay(cachedDisplayId, clampedX, clampedY);
+                } else if (type == 2) {
+                    injectMouseScrollOnDisplay(cachedDisplayId, clampedX, clampedY, vx, vy);
+                } else if (type == 3) {
+                    injectRightClickOnDisplay(cachedDisplayId, clampedX, clampedY);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void injectMouseHoverOnDisplay(int displayId, float x, float y) {
+        try {
+            if (sInputManager == null || sInjectInputEventMethod == null) {
+                initReflectionHandles();
+            }
+            long now = SystemClock.uptimeMillis();
+            MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[1];
+            props[0] = new MotionEvent.PointerProperties();
+            props[0].id = 0;
+            props[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
+
+            MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[1];
+            coords[0] = new MotionEvent.PointerCoords();
+            coords[0].x = x;
+            coords[0].y = y;
+            coords[0].pressure = 0.0f;
+            coords[0].size = 0.0f;
+
+            // InputDevice.SOURCE_MOUSE = 8194 (0x2002)
+            MotionEvent ev = MotionEvent.obtain(
+                    now, now, MotionEvent.ACTION_HOVER_MOVE, 1, props, coords,
+                    0, 0, 1.0f, 1.0f, 0, 0, 8194, 0
+            );
+            if (sKeyEventSetDisplayIdMethod != null) {
+                sKeyEventSetDisplayIdMethod.invoke(ev, displayId);
+            }
+            if (sInputManager != null && sInjectInputEventMethod != null) {
+                sInjectInputEventMethod.invoke(sInputManager, ev, 0);
+            }
+            ev.recycle();
+        } catch (Throwable ignored) {}
+    }
+
+    private static void injectMouseScrollOnDisplay(int displayId, float x, float y, float hscroll, float vscroll) {
+        try {
+            if (sInputManager == null || sInjectInputEventMethod == null) {
+                initReflectionHandles();
+            }
+            long now = SystemClock.uptimeMillis();
+            MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[1];
+            props[0] = new MotionEvent.PointerProperties();
+            props[0].id = 0;
+            props[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
+
+            MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[1];
+            coords[0] = new MotionEvent.PointerCoords();
+            coords[0].x = x;
+            coords[0].y = y;
+            coords[0].pressure = 0.0f;
+            coords[0].size = 0.0f;
+            coords[0].setAxisValue(MotionEvent.AXIS_HSCROLL, hscroll);
+            coords[0].setAxisValue(MotionEvent.AXIS_VSCROLL, vscroll);
+
+            // InputDevice.SOURCE_MOUSE = 8194 (0x2002)
+            MotionEvent ev = MotionEvent.obtain(
+                    now, now, MotionEvent.ACTION_SCROLL, 1, props, coords,
+                    0, 0, 1.0f, 1.0f, 0, 0, 8194, 0
+            );
+            if (sKeyEventSetDisplayIdMethod != null) {
+                sKeyEventSetDisplayIdMethod.invoke(ev, displayId);
+            }
+            if (sInputManager != null && sInjectInputEventMethod != null) {
+                sInjectInputEventMethod.invoke(sInputManager, ev, 0);
+            }
+            ev.recycle();
+        } catch (Throwable ignored) {}
     }
 
     private static void injectRightClickOnDisplay(int displayId, float x, float y) {

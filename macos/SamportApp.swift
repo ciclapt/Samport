@@ -340,6 +340,119 @@ final class UIBCClient {
     }
 }
 
+// MARK: - Persistent Binary Mouse Hover & Wheel Scroll Stream (TCP :7240 "INPT")
+
+final class DaemonInputClient {
+    private var fd: Int32 = -1
+    private var targetHost: String = ""
+    private var targetPort: UInt16 = 7240
+    private var lastReconnectAttempt: TimeInterval = 0
+    private var isClosed = true
+    private let queue = DispatchQueue(label: "com.samport.daemoninput", qos: .userInteractive)
+    private let hoverLock = NSLock()
+    private var pendingHover: (nx: Float, ny: Float)?
+    private var hoverDrainScheduled = false
+
+    func connect(host: String, port: UInt16 = 7240) {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            self.targetHost = host
+            self.targetPort = port
+            self.isClosed = false
+            self.openSocketIfNeeded()
+        }
+    }
+
+    func closeSocket() {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            self.isClosed = true
+            if self.fd >= 0 {
+                shutdown(self.fd, SHUT_RDWR)
+                close(self.fd)
+                self.fd = -1
+            }
+        }
+    }
+
+    private func openSocketIfNeeded() -> Bool {
+        if fd >= 0 { return true }
+        guard !isClosed, !targetHost.isEmpty else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastReconnectAttempt < 1.0 { return false }
+        lastReconnectAttempt = now
+        let s = connectTCPSocket(host: targetHost, port: targetPort, timeoutSec: 2)
+        guard s >= 0 else { return false }
+        var noDelay: Int32 = 1
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size))
+        var noSigPipe: Int32 = 1
+        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        let magic = Array("INPT".utf8)
+        if !sendAll(fd: s, bytes: magic) {
+            close(s)
+            return false
+        }
+        fd = s
+        return true
+    }
+
+    private func buildPacket(type: UInt8, nx: Float, ny: Float, vx: Float, vy: Float) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: 17)
+        bytes[0] = type
+        let vals: [UInt32] = [nx.bitPattern, ny.bitPattern, vx.bitPattern, vy.bitPattern]
+        for (idx, bits) in vals.enumerated() {
+            let base = 1 + idx * 4
+            bytes[base]     = UInt8((bits >> 24) & 0xFF)
+            bytes[base + 1] = UInt8((bits >> 16) & 0xFF)
+            bytes[base + 2] = UInt8((bits >> 8) & 0xFF)
+            bytes[base + 3] = UInt8(bits & 0xFF)
+        }
+        return bytes
+    }
+
+    private func sendPacketOnQueue(_ pkt: [UInt8]) {
+        guard openSocketIfNeeded() else { return }
+        if !sendAll(fd: fd, bytes: pkt) {
+            close(fd)
+            fd = -1
+        }
+    }
+
+    func sendHover(nx: Float, ny: Float) {
+        hoverLock.lock()
+        pendingHover = (nx, ny)
+        let shouldSchedule = !hoverDrainScheduled
+        hoverDrainScheduled = true
+        hoverLock.unlock()
+        guard shouldSchedule else { return }
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            self.hoverLock.lock()
+            let item = self.pendingHover
+            self.pendingHover = nil
+            self.hoverDrainScheduled = false
+            self.hoverLock.unlock()
+            if let p = item {
+                self.sendPacketOnQueue(self.buildPacket(type: 1, nx: p.nx, ny: p.ny, vx: 0, vy: 0))
+            }
+        }
+    }
+
+    func sendScroll(nx: Float, ny: Float, hscroll: Float, vscroll: Float) {
+        let pkt = buildPacket(type: 2, nx: nx, ny: ny, vx: hscroll, vy: vscroll)
+        queue.async { [weak self] in
+            self?.sendPacketOnQueue(pkt)
+        }
+    }
+
+    func sendRightClick(nx: Float, ny: Float) {
+        let pkt = buildPacket(type: 3, nx: nx, ny: ny, vx: 0, vy: 0)
+        queue.async { [weak self] in
+            self?.sendPacketOnQueue(pkt)
+        }
+    }
+}
+
 // MARK: - MPEG-TS Demuxer (Video PID 0x1011 H.264 + Audio PID 0x1100 LPCM)
 
 final class WFDTSStreamDemuxer {
@@ -630,6 +743,7 @@ final class WFDTSStreamDemuxer {
 final class DeXInteractiveView: NSView, NSTextInputClient {
     let displayLayer = AVSampleBufferDisplayLayer()
     weak var uibc: UIBCClient?
+    weak var daemonInput: DaemonInputClient?
     var onSpecialKeyEvent: ((Int) -> Void)?
     var onRightClick: ((Int, Int) -> Void)?
     var onCommitTextSync: ((Int, String) -> Void)?
@@ -642,6 +756,10 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
     var streamWidth: CGFloat = 1920.0
     var streamHeight: CGFloat = 1080.0
 
+    private var hoverTrackingArea: NSTrackingArea?
+    private var lastHoverTime: TimeInterval = 0
+    private var lastHoverNX: Float = -1
+    private var lastHoverNY: Float = -1
     private var lastDragTime: TimeInterval = 0
     private var isScrollDragging = false
     private var scrollCurrentX: Double = 960.0
@@ -737,6 +855,68 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
 
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    private func normalizedDisplayCoordinates(for event: NSEvent) -> (nx: Float, ny: Float) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let bw = max(1.0, bounds.width)
+        let bh = max(1.0, bounds.height)
+        let sw = max(1.0, streamWidth)
+        let sh = max(1.0, streamHeight)
+        let wfdAspect: CGFloat = sw / sh
+        let phoneAspect = max(0.2, phoneDisplayWidth / max(1.0, phoneDisplayHeight))
+
+        let contentRect: NSRect
+        if isPhoneMirrorMode && phoneAspect < wfdAspect {
+            let viewAspect = bw / bh
+            if viewAspect > phoneAspect {
+                let pw = bh * phoneAspect
+                contentRect = NSRect(x: (bw - pw) / 2.0, y: 0, width: pw, height: bh)
+            } else {
+                let ph = bw / phoneAspect
+                contentRect = NSRect(x: 0, y: (bh - ph) / 2.0, width: bw, height: ph)
+            }
+        } else {
+            let currentAspect = bw / bh
+            if currentAspect > wfdAspect {
+                let vw = bh * wfdAspect
+                contentRect = NSRect(x: (bw - vw) / 2.0, y: 0, width: vw, height: bh)
+            } else {
+                let vh = bw / wfdAspect
+                contentRect = NSRect(x: 0, y: (bh - vh) / 2.0, width: bw, height: vh)
+            }
+        }
+        let nx = max(0.0, min(1.0, (pt.x - contentRect.minX) / max(1.0, contentRect.width)))
+        let ny = max(0.0, min(1.0, 1.0 - ((pt.y - contentRect.minY) / max(1.0, contentRect.height))))
+        return (Float(nx), Float(ny))
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        guard let input = daemonInput else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastHoverTime < 0.016 { return }
+        let p = normalizedDisplayCoordinates(for: event)
+        if abs(p.nx - lastHoverNX) < 0.0005 && abs(p.ny - lastHoverNY) < 0.0005 { return }
+        lastHoverTime = now
+        lastHoverNX = p.nx
+        lastHoverNY = p.ny
+        input.sendHover(nx: p.nx, ny: p.ny)
+    }
 
     private var activeXBounds: (min: Double, max: Double) {
         let sw = Double(max(1.0, streamWidth))
@@ -910,7 +1090,29 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        // Trigger velocity-preserved lift-off as soon as fingers release so Android's native 60fps OverScroller flings smoothly
+        // Physical discrete mouse wheel (!hasPreciseScrollingDeltas):
+        // Inject native Android MotionEvent.ACTION_SCROLL (SOURCE_MOUSE) via persistent TCP :7240 "INPT" stream
+        // with smooth log-damped tick normalization so scrolling is 100% consistent (never too fast or too slow, zero erratic touch-fling).
+        if !event.hasPreciseScrollingDeltas {
+            finishScrollDragIfNeeded()
+            func normalizeWheelTick(_ raw: Double) -> Float {
+                guard abs(raw) >= 0.01 else { return 0 }
+                let sign: Double = raw >= 0 ? 1.0 : -1.0
+                let mag = abs(raw)
+                let normalized = min(4.5, 0.95 + log2(1.0 + mag) * 0.95)
+                return Float(sign * normalized)
+            }
+            let vscroll = normalizeWheelTick(Double(event.scrollingDeltaY))
+            let hscroll = normalizeWheelTick(-Double(event.scrollingDeltaX))
+            guard vscroll != 0 || hscroll != 0 else { return }
+            let p = normalizedDisplayCoordinates(for: event)
+            if let input = daemonInput {
+                input.sendScroll(nx: p.nx, ny: p.ny, hscroll: hscroll, vscroll: vscroll)
+                return
+            }
+        }
+
+        // Precision Trackpad: Trigger velocity-preserved lift-off as soon as fingers release so Android's native 60fps OverScroller flings smoothly
         if !event.momentumPhase.isEmpty {
             finishScrollDragIfNeeded()
             return
@@ -1314,6 +1516,7 @@ final class WFDSinkSession {
     let alreadyTriggeredOnPhone: Bool
     var suppressDisconnectCleanup = false
     let uibc = UIBCClient()
+    let daemonInput = DaemonInputClient()
     let demuxer: WFDTSStreamDemuxer
     let onLog: (String) -> Void
     let onStatusUpdate: (String) -> Void
@@ -1387,6 +1590,7 @@ final class WFDSinkSession {
         isRunning = false
         demuxer.stop()
         uibc.closeSocket()
+        daemonInput.closeSocket()
         let cFD = rtpConnFD; rtpConnFD = -1
         let sFD = rtpServerFD; rtpServerFD = -1
         let rFD = rtspFD; rtspFD = -1
@@ -1663,6 +1867,7 @@ final class WFDSinkSession {
                             onLog("[+] Đã kết nối kênh điều khiển chuột/phím UIBC (cổng \(p))!")
                         }
                     }
+                    daemonInput.connect(host: connectHost, port: 7240)
                     let sid = sessionID ?? "0"
                     let playReq = "PLAY rtsp://\(listenIP)/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: \(myCSeq)\r\nSession: \(sid)\r\n\r\n"
                     myCSeq += 1
@@ -3198,6 +3403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             dWin.acceptsMouseMovedEvents = true
         } else {
             dWin.backgroundColor = .black
+            dWin.acceptsMouseMovedEvents = true
         }
         dWin.collectionBehavior = [.fullScreenPrimary, .managed]
         dWin.delegate = self
@@ -3330,6 +3536,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             }
         }
         vView.uibc = session.uibc
+        vView.daemonInput = session.daemonInput
         self.wfdSession = session
         session.start()
         updateToggleUI()

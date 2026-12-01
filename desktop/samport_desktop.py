@@ -273,6 +273,73 @@ class UIBCClient:
         )
         self._send(pkt)
 
+
+class DaemonInputClient:
+    """Persistent TCP_NODELAY binary mouse hover & wheel scroll client (TCP :7240 "INPT")."""
+
+    def __init__(self) -> None:
+        self._sock: Optional[socket.socket] = None
+        self._lock = threading.Lock()
+        self._host = ""
+        self._port = 7240
+        self._closed = True
+        self._last_retry = 0.0
+
+    def connect(self, host: str, port: int = 7240) -> None:
+        with self._lock:
+            self._host = host
+            self._port = port
+            self._closed = False
+            self._ensure_connected_locked()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            if self._sock is not None:
+                try:
+                    self._sock.close()
+                except Exception:
+                    pass
+                self._sock = None
+
+    def _ensure_connected_locked(self) -> bool:
+        if self._sock is not None:
+            return True
+        if self._closed or not self._host:
+            return False
+        now = time.monotonic()
+        if now - self._last_retry < 1.0:
+            return False
+        self._last_retry = now
+        try:
+            s = socket.create_connection((self._host, self._port), timeout=2.0)
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            s.sendall(b"INPT")
+            self._sock = s
+            return True
+        except Exception:
+            return False
+
+    def _send_packet(self, ptype: int, nx: float, ny: float, vx: float = 0.0, vy: float = 0.0) -> None:
+        pkt = struct.pack(">Bffff", ptype & 0xFF, float(nx), float(ny), float(vx), float(vy))
+        with self._lock:
+            if not self._ensure_connected_locked() or self._sock is None:
+                return
+            try:
+                self._sock.sendall(pkt)
+            except Exception:
+                try:
+                    self._sock.close()
+                except Exception:
+                    pass
+                self._sock = None
+
+    def send_hover(self, nx: float, ny: float) -> None:
+        self._send_packet(1, nx, ny, 0.0, 0.0)
+
+    def send_scroll(self, nx: float, ny: float, hscroll: float, vscroll: float) -> None:
+        self._send_packet(2, nx, ny, hscroll, vscroll)
+
     def send_key(self, action: int, key1: int, key2: int = 0) -> None:
         pkt = struct.pack(
             ">BBHBHBHH",
@@ -443,6 +510,7 @@ class WFDSinkSession:
         self.on_session_ended = on_session_ended
         self.suppress_disconnect_cleanup = False
         self.uibc = UIBCClient()
+        self.daemon_input = DaemonInputClient()
         self.demuxer = WFDStreamDemuxer(on_video_frame, on_audio_pcm_le)
         self.is_running = False
         self._rtsp_sock: Optional[socket.socket] = None
@@ -460,6 +528,7 @@ class WFDSinkSession:
     def stop(self) -> None:
         self.is_running = False
         self.uibc.close()
+        self.daemon_input.close()
         for s in (self._rtp_conn_sock, self._rtp_srv_sock, self._rtsp_sock):
             if s is not None:
                 try:
@@ -646,6 +715,7 @@ class WFDSinkSession:
                             if not self.use_wifi_lan:
                                 run_adb(["forward", f"tcp:{uibc_port}", f"tcp:{uibc_port}"], self.serial)
                             self.uibc.connect(connect_host, uibc_port)
+                        self.daemon_input.connect(connect_host, 7240)
                         sid = session_id or "0"
                         play_req = f"PLAY rtsp://{listen_ip}/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: {my_cseq}\r\nSession: {sid}\r\n\r\n"
                         my_cseq += 1
@@ -727,6 +797,7 @@ class DeXInteractiveWidget(QWidget):
         phone_w: float,
         phone_h: float,
         uibc: UIBCClient,
+        daemon_input: Optional[DaemonInputClient],
         on_special_key: Callable[[int], None],
         on_right_click: Callable[[int, int], None],
         on_commit_text: Callable[[int, str], None],
@@ -740,6 +811,7 @@ class DeXInteractiveWidget(QWidget):
         self.stream_w = 1920.0
         self.stream_h = 1080.0
         self.uibc = uibc
+        self.daemon_input = daemon_input
         self.on_special_key = on_special_key
         self.on_right_click = on_right_click
         self.on_commit_text = on_commit_text
@@ -748,6 +820,9 @@ class DeXInteractiveWidget(QWidget):
 
         self._current_image: Optional[QImage] = None
         self._last_drag_time = 0.0
+        self._last_hover_time = 0.0
+        self._last_hover_nx = -1.0
+        self._last_hover_ny = -1.0
         self._is_scrolling = False
         self._scroll_x = 960.0
         self._scroll_y = 540.0
@@ -871,8 +946,44 @@ class DeXInteractiveWidget(QWidget):
         elif event.button() == Qt.MouseButton.MiddleButton:
             self.on_special_key(4)
 
+    def _norm_display_coords(self, pos: QPoint) -> tuple[float, float]:
+        bw = max(1.0, float(self.width()))
+        bh = max(1.0, float(self.height()))
+        sw = max(1.0, self.stream_w)
+        sh = max(1.0, self.stream_h)
+        wfd_aspect = sw / sh
+        phone_aspect = max(0.2, self.phone_display_w / max(1.0, self.phone_display_h))
+        if self.is_phone_mirror and phone_aspect < wfd_aspect:
+            view_aspect = bw / bh
+            if view_aspect > phone_aspect:
+                cw = bh * phone_aspect
+                cx, cy, ch = (bw - cw) / 2.0, 0.0, bh
+            else:
+                ch = bw / phone_aspect
+                cx, cy, cw = 0.0, (bh - ch) / 2.0, bw
+        else:
+            cur_aspect = bw / bh
+            if cur_aspect > wfd_aspect:
+                cw = bh * wfd_aspect
+                cx, cy, ch = (bw - cw) / 2.0, 0.0, bh
+            else:
+                ch = bw / wfd_aspect
+                cx, cy, cw = 0.0, (bh - ch) / 2.0, bw
+        nx = max(0.0, min(1.0, (pos.x() - cx) / max(1.0, cw)))
+        ny = max(0.0, min(1.0, (pos.y() - cy) / max(1.0, ch)))
+        return nx, ny
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
         if not (event.buttons() & Qt.MouseButton.LeftButton):
+            if self.daemon_input is not None:
+                now = time.monotonic()
+                if now - self._last_hover_time >= 0.016:
+                    nx, ny = self._norm_display_coords(event.position().toPoint())
+                    if abs(nx - self._last_hover_nx) >= 0.0005 or abs(ny - self._last_hover_ny) >= 0.0005:
+                        self._last_hover_time = now
+                        self._last_hover_nx = nx
+                        self._last_hover_ny = ny
+                        self.daemon_input.send_hover(nx, ny)
             return
         now = time.monotonic()
         if now - self._last_drag_time < 0.004:
@@ -889,6 +1000,17 @@ class DeXInteractiveWidget(QWidget):
     def wheelEvent(self, event: QWheelEvent) -> None:  # type: ignore[override]
         pixel_delta = event.pixelDelta()
         angle_delta = event.angleDelta()
+        if pixel_delta.isNull() and self.daemon_input is not None:
+            # Physical discrete mouse wheel -> native Android MotionEvent.ACTION_SCROLL (SOURCE_MOUSE)
+            self._finish_scroll_drag()
+            v_notches = float(angle_delta.y()) / 120.0
+            h_notches = -float(angle_delta.x()) / 120.0
+            if abs(v_notches) >= 0.01 or abs(h_notches) >= 0.01:
+                vscroll = max(-4.5, min(4.5, v_notches * 1.9))
+                hscroll = max(-4.5, min(4.5, h_notches * 1.9))
+                nx, ny = self._norm_display_coords(event.position().toPoint())
+                self.daemon_input.send_scroll(nx, ny, hscroll, vscroll)
+                return
         if not pixel_delta.isNull():
             dx = float(pixel_delta.x()) * 2.05
             dy = float(pixel_delta.y()) * 2.05
@@ -1463,6 +1585,7 @@ class SamportMainWindow(QMainWindow):
             phone_w=self.phone_logical_size[0],
             phone_h=self.phone_logical_size[1],
             uibc=session.uibc,
+            daemon_input=session.daemon_input,
             on_special_key=self._send_dex_keyevent,
             on_right_click=self._send_dex_right_click,
             on_commit_text=self._commit_text_sync,

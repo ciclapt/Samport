@@ -220,7 +220,8 @@ Every TCP connection to `:7240` begins with a 4-byte ASCII magic header:
 
 | Magic | Direction | Purpose |
 | :--- | :--- | :--- |
-| `CMD\n` | Bidirectional | Line-delimited control protocol (`PING`, `START_WFD_DEX`, `STOP_WFD_DEX`, `SET_FOLD_SCREEN`, `GET_PHONE_DISPLAY_SIZE`, `GET_DEVICE_INFO`, `GET_CONTINUITY_STATE`, `SET_CLIP`, `GET_CLIP`, `PASTE_CLIP`, `COPY_CLIP`, `CUT_CLIP`, `SELECT_ALL`, `UNDO`, `REDO`, `COMMIT_TEXT`, `KEYEVENT`, `RIGHT_CLICK`, `PUSH_NOTIF`, `PUSH_HANDOFF_URL`, `TOGGLE_HOTSPOT`, `SET_DND`, `RING_PHONE`, `MEDIA_CTRL`, `CALL_ACTION`, `OPEN_URL`, `GET_BROWSER_URL`, `OPEN_APP`). |
+| `CMD\n` | Bidirectional | Line-delimited control protocol (`PING`, `START_WFD_DEX`, `STOP_WFD_DEX`, `SET_FOLD_SCREEN`, `GET_PHONE_DISPLAY_SIZE`, `GET_DEVICE_INFO`, `GET_CONTINUITY_STATE`, `SET_CLIP`, `GET_CLIP`, `PASTE_CLIP`, `COPY_CLIP`, `CUT_CLIP`, `SELECT_ALL`, `UNDO`, `REDO`, `COMMIT_TEXT`, `KEYEVENT`, `RIGHT_CLICK`, `MOUSE_HOVER`, `MOUSE_SCROLL`, `PUSH_NOTIF`, `PUSH_HANDOFF_URL`, `TOGGLE_HOTSPOT`, `SET_DND`, `RING_PHONE`, `MEDIA_CTRL`, `CALL_ACTION`, `OPEN_URL`, `GET_BROWSER_URL`, `OPEN_APP`). |
+| `INPT` | Desktop -> Phone | Persistent `TCP_NODELAY` 17-byte binary mouse stream (`[type:1B, nx:4B, ny:4B, vx:4B, vy:4B]`): `1 = ACTION_HOVER_MOVE` (60 Hz pointer hover), `2 = ACTION_SCROLL` (consistent physical mouse wheel scrolling via `AXIS_VSCROLL`/`AXIS_HSCROLL`, `SOURCE_MOUSE`), `3 = BUTTON_SECONDARY` right-click. |
 | `FILE` | Desktop -> Phone | Drag-and-Drop file streaming (`nameLen(4B)` + `nameUtf8` + `fileSize(8B)` + raw bytes -> `/sdcard/Download/<name>` + MediaScanner broadcast). |
 | `SCRN` | Phone -> Desktop | 1-Click lossless PNG screenshot (`screencap -p -d <displayId>`) returned as `OKIM` + `len(4B)` + raw PNG bytes. |
 | `GIMG` | Phone -> Desktop | Pulls latest phone screenshot/camera photo directly to Desktop Clipboard (`OKIM` + `len(4B)` + image bytes). |
