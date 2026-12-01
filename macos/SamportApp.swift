@@ -1729,28 +1729,25 @@ final class WFDSinkSession {
     }
 }
 
-// MARK: - iPhone-Mirroring-Style Auto-Hiding Hover Titlebar Container (Phone Mirror Mode Only)
+// MARK: - iPhone-Mirroring-Style Floating Pop-Up Hover Titlebar (Above Phone Bezel — Never Covers Android Status Bar)
 
 final class PhoneMirrorHoverHeaderView: NSView {
     private let effectView = NSVisualEffectView()
-    private let bottomHairline = NSView()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        layer?.cornerRadius = 14.0
+        layer?.masksToBounds = true
+        layer?.borderWidth = 0.8
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
 
         effectView.material = .hudWindow
-        effectView.blendingMode = .withinWindow
+        effectView.blendingMode = .behindWindow
         effectView.state = .active
         effectView.autoresizingMask = [.width, .height]
         effectView.frame = bounds
         addSubview(effectView)
-
-        bottomHairline.wantsLayer = true
-        bottomHairline.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
-        bottomHairline.autoresizingMask = [.width, .maxYMargin]
-        bottomHairline.frame = NSRect(x: 0, y: 0, width: bounds.width, height: 1.0)
-        addSubview(bottomHairline)
     }
 
     required init?(coder: NSCoder) {
@@ -1760,7 +1757,6 @@ final class PhoneMirrorHoverHeaderView: NSView {
     override func layout() {
         super.layout()
         effectView.frame = bounds
-        bottomHairline.frame = NSRect(x: 0, y: 0, width: bounds.width, height: 1.0)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -1769,24 +1765,35 @@ final class PhoneMirrorHoverHeaderView: NSView {
 }
 
 final class PhoneMirrorHoverRootView: NSView {
+    static let topSlotHeight: CGFloat = 34.0
+
     let hoverHeaderView = PhoneMirrorHoverHeaderView()
+    let phoneFrameContainer = NSView()
     private var trackingArea: NSTrackingArea?
     private var isChromeVisible = false
     private var hoverWatchTimer: Timer?
     private var animationToken: Int = 0
-    private let headerHeight: CGFloat = 34.0
+    private let headerHeight: CGFloat = 28.0
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 22.0
-        layer?.masksToBounds = true
-        layer?.backgroundColor = NSColor.black.cgColor
-        layer?.borderWidth = 1.0
-        layer?.borderColor = NSColor(calibratedWhite: 0.36, alpha: 0.52).cgColor
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.masksToBounds = false
 
+        // 1. Floating frosted-glass titlebar pill tucked BEHIND the top of the phone frame until hovered
         hoverHeaderView.alphaValue = 0.0
         hoverHeaderView.isHidden = true
+        addSubview(hoverHeaderView)
+
+        // 2. Rounded Galaxy Z Fold8 hardware frame strictly below the 34pt top hood (0% overlap with Android status bar!)
+        phoneFrameContainer.wantsLayer = true
+        phoneFrameContainer.layer?.cornerRadius = 22.0
+        phoneFrameContainer.layer?.masksToBounds = true
+        phoneFrameContainer.layer?.backgroundColor = NSColor.black.cgColor
+        phoneFrameContainer.layer?.borderWidth = 1.0
+        phoneFrameContainer.layer?.borderColor = NSColor(calibratedWhite: 0.36, alpha: 0.55).cgColor
+        addSubview(phoneFrameContainer)
     }
 
     required init?(coder: NSCoder) {
@@ -1798,15 +1805,24 @@ final class PhoneMirrorHoverRootView: NSView {
         hoverWatchTimer = nil
     }
 
-    func attachHeaderOverlay() {
-        hoverHeaderView.frame = NSRect(x: 0, y: max(0, bounds.height - headerHeight), width: bounds.width, height: headerHeight)
-        hoverHeaderView.autoresizingMask = [.width, .minYMargin]
-        addSubview(hoverHeaderView, positioned: .above, relativeTo: nil)
+    func attachPhoneView(_ phoneView: NSView) {
+        layoutSubframes()
+        phoneView.frame = phoneFrameContainer.bounds
+        phoneView.autoresizingMask = [.width, .height]
+        phoneFrameContainer.addSubview(phoneView)
+    }
+
+    private func layoutSubframes() {
+        let topSlot = PhoneMirrorHoverRootView.topSlotHeight
+        let phoneH = max(100.0, bounds.height - topSlot)
+        phoneFrameContainer.frame = NSRect(x: 0, y: 0, width: bounds.width, height: phoneH)
+        // Aligned directly with macOS's native 28pt traffic-light band at the top of the window, 4pt above the phone bezel
+        hoverHeaderView.frame = NSRect(x: 2, y: bounds.height - headerHeight - 2.0, width: max(120, bounds.width - 4), height: headerHeight)
     }
 
     override func layout() {
         super.layout()
-        hoverHeaderView.frame = NSRect(x: 0, y: max(0, bounds.height - headerHeight), width: bounds.width, height: headerHeight)
+        layoutSubframes()
     }
 
     override func updateTrackingAreas() {
@@ -1849,7 +1865,9 @@ final class PhoneMirrorHoverRootView: NSView {
         let frame = win.frame
         guard frame.contains(ptInScreen) else { return false }
         let distFromTop = frame.maxY - ptInScreen.y
-        return distFromTop >= -2.0 && distFromTop <= 42.0
+        // Trigger when hovering the 34pt space above the phone OR the top 14pt rim of the phone bezel
+        let triggerDepth: CGFloat = isChromeVisible ? 52.0 : 48.0
+        return distFromTop >= -2.0 && distFromTop <= triggerDepth
     }
 
     private func animateLayerSlide(layer: CALayer?, fromY: CGFloat, toY: CGFloat, show: Bool) {
@@ -1864,16 +1882,16 @@ final class PhoneMirrorHoverRootView: NSView {
             spring.fromValue = NSValue(caTransform3D: fromTransform)
             spring.toValue = NSValue(caTransform3D: toTransform)
             spring.mass = 1.0
-            spring.stiffness = 320.0
-            spring.damping = 26.0
-            spring.initialVelocity = 1.5
+            spring.stiffness = 340.0
+            spring.damping = 25.0
+            spring.initialVelocity = 1.8
             spring.duration = spring.settlingDuration
             layer.add(spring, forKey: "samportHoverSlide")
         } else {
             let anim = CABasicAnimation(keyPath: "transform")
             anim.fromValue = NSValue(caTransform3D: fromTransform)
             anim.toValue = NSValue(caTransform3D: toTransform)
-            anim.duration = 0.22
+            anim.duration = 0.20
             anim.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.2, 1.0)
             layer.add(anim, forKey: "samportHoverSlide")
         }
@@ -1892,6 +1910,7 @@ final class PhoneMirrorHoverRootView: NSView {
                 btn.wantsLayer = true
                 btn.isHidden = false
             }
+            window?.invalidateShadow()
             if hoverWatchTimer == nil {
                 hoverWatchTimer = Timer.scheduledTimer(withTimeInterval: 0.14, repeats: true) { [weak self] _ in
                     guard let self = self else { return }
@@ -1905,28 +1924,30 @@ final class PhoneMirrorHoverRootView: NSView {
             hoverWatchTimer = nil
         }
 
-        let headerHiddenY: CGFloat = headerHeight
+        // Pop UPWARD out of the top phone bezel (-20 -> 0) on show, tuck back DOWN (0 -> -20) behind the phone bezel on hide
+        let headerTuckedY: CGFloat = -20.0
 
         if animated {
             animateLayerSlide(
                 layer: hoverHeaderView.layer,
-                fromY: visible ? headerHiddenY : 0.0,
-                toY: visible ? 0.0 : headerHiddenY,
+                fromY: visible ? headerTuckedY : 0.0,
+                toY: visible ? 0.0 : headerTuckedY,
                 show: visible
             )
             for btn in buttons {
-                let sign: CGFloat = (btn.superview?.isFlipped ?? false) ? -1.0 : 1.0
-                let offset = sign * 14.0
+                // Button slides upward to emerge into the header pill when showing
+                let sign: CGFloat = (btn.superview?.isFlipped ?? false) ? 1.0 : -1.0
+                let tuckedOffset = sign * 16.0
                 animateLayerSlide(
                     layer: btn.layer,
-                    fromY: visible ? offset : 0.0,
-                    toY: visible ? 0.0 : offset,
+                    fromY: visible ? tuckedOffset : 0.0,
+                    toY: visible ? 0.0 : tuckedOffset,
                     show: visible
                 )
             }
 
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = visible ? 0.22 : 0.20
+                ctx.duration = visible ? 0.22 : 0.18
                 ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
                 self.hoverHeaderView.animator().alphaValue = visible ? 1.0 : 0.0
                 for btn in buttons {
@@ -1938,20 +1959,22 @@ final class PhoneMirrorHoverRootView: NSView {
                 for btn in self.trafficLightButtons() {
                     btn.isHidden = true
                 }
+                self.window?.invalidateShadow()
             })
         } else {
             hoverHeaderView.layer?.removeAnimation(forKey: "samportHoverSlide")
-            hoverHeaderView.layer?.transform = visible ? CATransform3DIdentity : CATransform3DMakeTranslation(0, headerHiddenY, 0)
+            hoverHeaderView.layer?.transform = visible ? CATransform3DIdentity : CATransform3DMakeTranslation(0, headerTuckedY, 0)
             hoverHeaderView.alphaValue = visible ? 1.0 : 0.0
             hoverHeaderView.isHidden = !visible
             for btn in buttons {
                 btn.wantsLayer = true
-                let sign: CGFloat = (btn.superview?.isFlipped ?? false) ? -1.0 : 1.0
+                let sign: CGFloat = (btn.superview?.isFlipped ?? false) ? 1.0 : -1.0
                 btn.layer?.removeAnimation(forKey: "samportHoverSlide")
-                btn.layer?.transform = visible ? CATransform3DIdentity : CATransform3DMakeTranslation(0, sign * 14.0, 0)
+                btn.layer?.transform = visible ? CATransform3DIdentity : CATransform3DMakeTranslation(0, sign * 16.0, 0)
                 btn.alphaValue = visible ? 1.0 : 0.0
                 btn.isHidden = !visible
             }
+            window?.invalidateShadow()
         }
     }
 
@@ -2508,18 +2531,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         let w = max(100.0, logicalSize.width)
         let h = max(100.0, logicalSize.height)
         let aspect = w / h
+        let topSlot = PhoneMirrorHoverRootView.topSlotHeight
         if aspect < 0.85 {
             // Portrait (Folded cover screen 1248x1972 or rotated inner screen)
             let targetH: CGFloat = 740.0
-            return NSSize(width: round(targetH * aspect), height: targetH)
+            return NSSize(width: round(targetH * aspect), height: targetH + topSlot)
         } else if aspect > 1.15 {
             // Landscape (Unfolded inner screen 2448x1848 or rotated cover screen)
             let targetW: CGFloat = 860.0
-            return NSSize(width: targetW, height: round(targetW / aspect))
+            return NSSize(width: targetW, height: round(targetW / aspect) + topSlot)
         } else {
             let targetH: CGFloat = 720.0
-            return NSSize(width: round(targetH * aspect), height: targetH)
+            return NSSize(width: round(targetH * aspect), height: targetH + topSlot)
         }
+    }
+
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        guard sender == dexWindow, wfdSession?.wfdMode == 0 else { return frameSize }
+        let topSlot = PhoneMirrorHoverRootView.topSlotHeight
+        let aspect = max(0.2, phoneLogicalSize.width / max(1.0, phoneLogicalSize.height))
+        let phoneH = max(320.0, frameSize.height - topSlot)
+        let lockedW = max(280.0, round(phoneH * aspect))
+        return NSSize(width: lockedW, height: round(lockedW / aspect) + topSlot)
     }
 
     private func pollAndApplyPhoneDisplaySize() {
@@ -2550,7 +2583,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                 }
             }
             if changed, let win = self.dexWindow, self.wfdSession?.wfdMode == 0 {
-                win.contentAspectRatio = newSize
                 let ideal = self.phoneMirrorWindowSize(for: newSize)
                 let curFrame = win.frame
                 win.setContentSize(ideal)
@@ -2816,7 +2848,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             v.layoutSubtreeIfNeeded()
         }
         if let win = dexWindow, wfdSession?.wfdMode == 0 {
-            win.contentAspectRatio = targetLogical
             let ideal = phoneMirrorWindowSize(for: targetLogical)
             let curFrame = win.frame
             win.setContentSize(ideal)
@@ -3126,7 +3157,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             dWin.isOpaque = false
             dWin.backgroundColor = .clear
             dWin.hasShadow = true
-            dWin.contentAspectRatio = phoneLogicalSize
             dWin.acceptsMouseMovedEvents = true
         } else {
             dWin.backgroundColor = .black
@@ -3161,12 +3191,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         }
 
         if isPhoneMode {
-            // iPhone-Mirroring-style frameless rounded bezel with auto-hiding hover titlebar & 3 traffic light buttons
+            // iPhone-Mirroring-style rounded phone bezel with floating pop-up titlebar ABOVE the bezel (0% overlap with Android status bar)
             let hoverRoot = PhoneMirrorHoverRootView(frame: NSRect(x: 0, y: 0, width: winRect.width, height: winRect.height))
             hoverRoot.autoresizingMask = [.width, .height]
-            vView.frame = hoverRoot.bounds
-            hoverRoot.addSubview(vView)
-            hoverRoot.attachHeaderOverlay()
+            hoverRoot.attachPhoneView(vView)
             attachFoldScreenPill(to: hoverRoot.hoverHeaderView)
             dWin.contentView = hoverRoot
             dWin.invalidateShadow()
