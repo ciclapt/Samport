@@ -1729,6 +1729,167 @@ final class WFDSinkSession {
     }
 }
 
+// MARK: - iPhone-Mirroring-Style Auto-Hiding Hover Titlebar Container (Phone Mirror Mode Only)
+
+final class PhoneMirrorHoverHeaderView: NSView {
+    override func mouseDown(with event: NSEvent) {
+        window?.performDrag(with: event)
+    }
+}
+
+final class PhoneMirrorHoverRootView: NSView {
+    let hoverHeaderView = PhoneMirrorHoverHeaderView()
+    private var trackingArea: NSTrackingArea?
+    private var isChromeVisible = false
+    private var hoverWatchTimer: Timer?
+    private let headerHeight: CGFloat = 34.0
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 22.0
+        layer?.masksToBounds = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        layer?.borderWidth = 1.0
+        layer?.borderColor = NSColor(calibratedWhite: 0.36, alpha: 0.52).cgColor
+
+        hoverHeaderView.wantsLayer = true
+        hoverHeaderView.layer?.backgroundColor = NSColor(calibratedRed: 10.0/255.0, green: 14.0/255.0, blue: 32.0/255.0, alpha: 0.84).cgColor
+        hoverHeaderView.alphaValue = 0.0
+        hoverHeaderView.isHidden = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        hoverWatchTimer?.invalidate()
+        hoverWatchTimer = nil
+    }
+
+    func attachHeaderOverlay() {
+        hoverHeaderView.frame = NSRect(x: 0, y: max(0, bounds.height - headerHeight), width: bounds.width, height: headerHeight)
+        hoverHeaderView.autoresizingMask = [.width, .minYMargin]
+        addSubview(hoverHeaderView, positioned: .above, relativeTo: nil)
+    }
+
+    override func layout() {
+        super.layout()
+        hoverHeaderView.frame = NSRect(x: 0, y: max(0, bounds.height - headerHeight), width: bounds.width, height: headerHeight)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            setTrafficLightsVisible(false, animated: false)
+        } else {
+            hoverWatchTimer?.invalidate()
+            hoverWatchTimer = nil
+        }
+    }
+
+    private func trafficLightButtons() -> [NSButton] {
+        guard let win = window else { return [] }
+        return [
+            win.standardWindowButton(.closeButton),
+            win.standardWindowButton(.miniaturizeButton),
+            win.standardWindowButton(.zoomButton)
+        ].compactMap { $0 }
+    }
+
+    private func isMouseInHoverZone() -> Bool {
+        guard let win = window, win.isVisible else { return false }
+        let ptInScreen = NSEvent.mouseLocation
+        let frame = win.frame
+        guard frame.contains(ptInScreen) else { return false }
+        let distFromTop = frame.maxY - ptInScreen.y
+        return distFromTop >= -2.0 && distFromTop <= 42.0
+    }
+
+    func setTrafficLightsVisible(_ visible: Bool, animated: Bool) {
+        if isChromeVisible == visible && animated { return }
+        isChromeVisible = visible
+        let buttons = trafficLightButtons()
+
+        if visible {
+            hoverHeaderView.isHidden = false
+            for btn in buttons { btn.isHidden = false }
+            if hoverWatchTimer == nil {
+                hoverWatchTimer = Timer.scheduledTimer(withTimeInterval: 0.14, repeats: true) { [weak self] _ in
+                    guard let self = self else { return }
+                    if !self.isMouseInHoverZone() {
+                        self.setTrafficLightsVisible(false, animated: true)
+                    }
+                }
+            }
+        } else {
+            hoverWatchTimer?.invalidate()
+            hoverWatchTimer = nil
+        }
+
+        if animated {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = visible ? 0.14 : 0.18
+                self.hoverHeaderView.animator().alphaValue = visible ? 1.0 : 0.0
+                for btn in buttons {
+                    btn.animator().alphaValue = visible ? 1.0 : 0.0
+                }
+            }, completionHandler: { [weak self] in
+                guard let self = self, !self.isChromeVisible else { return }
+                self.hoverHeaderView.isHidden = true
+                for btn in self.trafficLightButtons() {
+                    btn.isHidden = true
+                }
+            })
+        } else {
+            hoverHeaderView.alphaValue = visible ? 1.0 : 0.0
+            hoverHeaderView.isHidden = !visible
+            for btn in buttons {
+                btn.alphaValue = visible ? 1.0 : 0.0
+                btn.isHidden = !visible
+            }
+        }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        let inZone = isMouseInHoverZone()
+        if inZone != isChromeVisible {
+            setTrafficLightsVisible(inZone, animated: true)
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        if isMouseInHoverZone() {
+            setTrafficLightsVisible(true, animated: true)
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        if !isMouseInHoverZone() {
+            setTrafficLightsVisible(false, animated: true)
+        }
+    }
+}
+
 // MARK: - Main Controller & Native DeX / Phone Mirror Window
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
@@ -2781,13 +2942,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         win.orderOut(nil)
     }
 
-    private func attachFoldScreenTitlebarAccessory(to win: NSWindow) {
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 170, height: 26))
-        let pill = NSView(frame: NSRect(x: 4, y: 2, width: 158, height: 22))
+    private func attachFoldScreenPill(to headerView: NSView) {
+        let pillW: CGFloat = 158
+        let pillH: CGFloat = 22
+        let pill = NSView(frame: NSRect(x: max(84, headerView.bounds.width - pillW - 10), y: (headerView.bounds.height - pillH) / 2.0, width: pillW, height: pillH))
+        pill.autoresizingMask = [.minXMargin]
         pill.wantsLayer = true
         pill.layer?.cornerRadius = 11
         pill.layer?.backgroundColor = NSColor(calibratedRed: 17.0/255.0, green: 24.0/255.0, blue: 60.0/255.0, alpha: 0.92).cgColor
-        container.addSubview(pill)
+        headerView.addSubview(pill)
 
         let coverFrame = NSRect(x: 2, y: 2, width: 76, height: 18)
         let coverBg = NSView(frame: coverFrame)
@@ -2833,11 +2996,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         self.titlebarFoldInnerBgView = innerBg
         self.titlebarFoldCoverLabel = coverLbl
         self.titlebarFoldInnerLabel = innerLbl
-
-        let accessory = NSTitlebarAccessoryViewController()
-        accessory.view = container
-        accessory.layoutAttribute = .right
-        win.addTitlebarAccessoryViewController(accessory)
     }
 
     private func openDeXDisplayWindow(useWifiLAN: Bool, phoneIP: String, fps: Int, alreadyTriggeredOnPhone: Bool = false) {
@@ -2861,9 +3019,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             ? phoneMirrorWindowSize(for: phoneLogicalSize)
             : NSSize(width: 1360, height: 765)
         let winRect = previousFrame ?? NSRect(x: 0, y: 0, width: defaultSize.width, height: defaultSize.height)
+        let style: NSWindow.StyleMask = isPhoneMode
+            ? [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+            : [.titled, .closable, .miniaturizable, .resizable]
         let dWin = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: winRect.width, height: winRect.height),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: style,
             backing: .buffered,
             defer: false
         )
@@ -2871,10 +3032,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         dWin.title = isPhoneMode ? tr("Samport — Điện thoại", "Samport — Phone Mirror") : "Samport — Samsung DeX"
         dWin.minSize = isPhoneMode ? NSSize(width: 280, height: 360) : NSSize(width: 800, height: 450)
         if isPhoneMode {
+            dWin.titlebarAppearsTransparent = true
+            dWin.titleVisibility = .hidden
+            dWin.isMovableByWindowBackground = false
+            dWin.isOpaque = false
+            dWin.backgroundColor = .clear
+            dWin.hasShadow = true
             dWin.contentAspectRatio = phoneLogicalSize
-            attachFoldScreenTitlebarAccessory(to: dWin)
+            dWin.acceptsMouseMovedEvents = true
+        } else {
+            dWin.backgroundColor = .black
         }
-        dWin.backgroundColor = .black
         dWin.collectionBehavior = [.fullScreenPrimary, .managed]
         dWin.delegate = self
         if let prev = previousFrame {
@@ -2883,9 +3051,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             dWin.center()
         }
 
-        guard let content = dWin.contentView else { return }
-
-        let vView = DeXInteractiveView(frame: NSRect(x: 0, y: 0, width: content.bounds.width, height: content.bounds.height))
+        let vView = DeXInteractiveView(frame: NSRect(x: 0, y: 0, width: winRect.width, height: winRect.height))
         vView.isPhoneMirrorMode = isPhoneMode
         vView.phoneDisplayWidth = phoneLogicalSize.width
         vView.phoneDisplayHeight = phoneLogicalSize.height
@@ -2906,7 +3072,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             self?.handleFilesDropped(urls)
         }
 
-        content.addSubview(vView)
+        if isPhoneMode {
+            // iPhone-Mirroring-style frameless rounded bezel with auto-hiding hover titlebar & 3 traffic light buttons
+            let hoverRoot = PhoneMirrorHoverRootView(frame: NSRect(x: 0, y: 0, width: winRect.width, height: winRect.height))
+            hoverRoot.autoresizingMask = [.width, .height]
+            vView.frame = hoverRoot.bounds
+            hoverRoot.addSubview(vView)
+            hoverRoot.attachHeaderOverlay()
+            attachFoldScreenPill(to: hoverRoot.hoverHeaderView)
+            dWin.contentView = hoverRoot
+            dWin.invalidateShadow()
+            hoverRoot.setTrafficLightsVisible(false, animated: false)
+        } else {
+            guard let content = dWin.contentView else { return }
+            vView.frame = content.bounds
+            content.addSubview(vView)
+        }
 
         self.dexWindow = dWin
         self.dexView = vView
