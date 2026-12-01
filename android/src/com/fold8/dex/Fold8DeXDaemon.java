@@ -1196,6 +1196,22 @@ public final class Fold8DeXDaemon {
                     tx.getClass().getMethod("setLayerStack", SurfaceControl.class, int.class).invoke(tx, sc, 0);
                 } catch (Throwable ignored) {}
                 try {
+                    // Mark as TRUSTED_OVERLAY so Android 12+ InputDispatcher never drops Mac UIBC touches
+                    // with "Untrusted touch due to occlusion by SamportMirrorCurtain/2000".
+                    // Shell (UID 2000) holds ACCESS_SURFACE_FLINGER + INTERNAL_SYSTEM_WINDOW.
+                    boolean trustedSet = false;
+                    try {
+                        tx.getClass().getMethod("setTrustedOverlay", SurfaceControl.class, boolean.class).invoke(tx, sc, true);
+                        trustedSet = true;
+                    } catch (NoSuchMethodException ignored) {}
+                    if (!trustedSet) {
+                        // Android 15+ TrustedOverlay.ENABLED = 2
+                        tx.getClass().getMethod("setTrustedOverlay", SurfaceControl.class, int.class).invoke(tx, sc, 2);
+                    }
+                } catch (Throwable t) {
+                    System.err.println("[Fold8DeXDaemon] setTrustedOverlay warning: " + t);
+                }
+                try {
                     // METADATA_SEC_INTERNAL_ONLY = 32 -> 1 (physical panel ONLY, 100% excluded from WFD mirror!)
                     tx.getClass().getMethod("setMetadata", SurfaceControl.class, int.class, int.class).invoke(tx, sc, 32, 1);
                 } catch (Throwable ignored) {}
@@ -1409,31 +1425,30 @@ public final class Fold8DeXDaemon {
                     if (type == 3) { // EV_ABS
                         if (code == 0x35) { // ABS_MT_POSITION_X
                             curX = val;
-                            if (fingerDown && !haveDownCoords && curY >= 0) {
-                                downX = curX;
-                                downY = curY;
-                                haveDownCoords = true;
-                            }
                         } else if (code == 0x36) { // ABS_MT_POSITION_Y
                             curY = val;
-                            if (fingerDown && !haveDownCoords && curX >= 0) {
-                                downX = curX;
-                                downY = curY;
-                                haveDownCoords = true;
-                            }
                         } else if (code == 0x39) { // ABS_MT_TRACKING_ID
                             if (val >= 0) {
                                 fingerDown = true;
                                 haveDownCoords = false;
                                 downX = -1;
                                 downY = -1;
-                                curX = -1;
-                                curY = -1;
+                                // Note: keep curX/curY across taps because Linux evdev Protocol B omits unchanged axes!
                             } else if (fingerDown) {
                                 fingerDown = false;
+                                if (!haveDownCoords && curX >= 0 && curY >= 0) {
+                                    downX = curX;
+                                    downY = curY;
+                                }
                                 checkDisconnectButtonTap(downX, downY, curX, curY, spec);
                                 haveDownCoords = false;
                             }
+                        }
+                    } else if (type == 0 && code == 0) { // EV_SYN SYN_REPORT
+                        if (fingerDown && !haveDownCoords && curX >= 0 && curY >= 0) {
+                            downX = curX;
+                            downY = curY;
+                            haveDownCoords = true;
                         }
                     } else if (type == 1 && code == 0x14a) { // EV_KEY BTN_TOUCH
                         if (val == 1 && !fingerDown) {
@@ -1441,10 +1456,12 @@ public final class Fold8DeXDaemon {
                             haveDownCoords = false;
                             downX = -1;
                             downY = -1;
-                            curX = -1;
-                            curY = -1;
                         } else if (val == 0 && fingerDown) {
                             fingerDown = false;
+                            if (!haveDownCoords && curX >= 0 && curY >= 0) {
+                                downX = curX;
+                                downY = curY;
+                            }
                             checkDisconnectButtonTap(downX, downY, curX, curY, spec);
                             haveDownCoords = false;
                         }
