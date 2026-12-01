@@ -76,9 +76,11 @@ public final class Fold8DeXDaemon {
     private static volatile int sSavedExtraTspEnabled = -1;
     private static volatile long sWfdSessionGeneration = 0L;
     private static volatile boolean sMirrorCurtainActive = false;
+    private static volatile boolean sPhysicalOledToggledOff = false;
     private static final Object sTouchGrabLock = new Object();
     private static final List<FileInputStream> sGrabbedTouchStreams = new ArrayList<>();
     private static final List<TouchDeviceSpec> sPhysicalTouchDevices = new ArrayList<>();
+    private static final List<String> sPowerKeyDevices = new ArrayList<>();
     private static volatile int sSavedMusicVolume = -1;
     private static volatile boolean sDeviceStateOverridden = false;
 
@@ -304,25 +306,33 @@ public final class Fold8DeXDaemon {
     }
 
     private static void discoverPhysicalTouchDevices() {
-        List<TouchDeviceSpec> found = new ArrayList<>();
+        List<TouchDeviceSpec> foundTouch = new ArrayList<>();
+        List<String> foundPowerKeys = new ArrayList<>();
         try {
-            String out = runShell("getevent -p 2>/dev/null");
+            // IMPORTANT: use runShellMultiline so line breaks are preserved!
+            String out = runShellMultiline("getevent -p 2>/dev/null");
             String curPath = null;
             String curName = "";
             int curMaxX = 4095;
             int curMaxY = 4095;
+            boolean curHasPowerKey = false;
             Pattern maxPat = Pattern.compile("max\\s+(\\d+)");
             for (String rawLine : out.split("\n")) {
                 String line = rawLine.trim();
                 if (line.startsWith("add device")) {
-                    if (curPath != null && isPhysicalTouchscreenName(curName)) {
-                        found.add(new TouchDeviceSpec(curPath, curMaxX, curMaxY));
+                    if (curPath != null) {
+                        if (isPhysicalTouchscreenName(curName)) {
+                            foundTouch.add(new TouchDeviceSpec(curPath, curMaxX, curMaxY));
+                        } else if (curHasPowerKey && isPhysicalPowerKeyName(curName)) {
+                            foundPowerKeys.add(curPath);
+                        }
                     }
                     int colon = line.indexOf(':');
                     curPath = (colon >= 0) ? line.substring(colon + 1).trim() : null;
                     curName = "";
                     curMaxX = 4095;
                     curMaxY = 4095;
+                    curHasPowerKey = false;
                 } else if (line.startsWith("name:")) {
                     curName = line.substring("name:".length()).replace("\"", "").trim();
                 } else if (line.startsWith("0035 ")) {
@@ -335,16 +345,30 @@ public final class Fold8DeXDaemon {
                     if (m.find()) {
                         try { curMaxY = Integer.parseInt(m.group(1)); } catch (Throwable ignored) {}
                     }
+                } else if (line.startsWith("KEY (0001):") && line.contains("0074")) {
+                    curHasPowerKey = true;
                 }
             }
-            if (curPath != null && isPhysicalTouchscreenName(curName)) {
-                found.add(new TouchDeviceSpec(curPath, curMaxX, curMaxY));
+            if (curPath != null) {
+                if (isPhysicalTouchscreenName(curName)) {
+                    foundTouch.add(new TouchDeviceSpec(curPath, curMaxX, curMaxY));
+                } else if (curHasPowerKey && isPhysicalPowerKeyName(curName)) {
+                    foundPowerKeys.add(curPath);
+                }
             }
         } catch (Throwable ignored) {}
         synchronized (sTouchGrabLock) {
             sPhysicalTouchDevices.clear();
-            sPhysicalTouchDevices.addAll(found);
+            sPhysicalTouchDevices.addAll(foundTouch);
+            sPowerKeyDevices.clear();
+            sPowerKeyDevices.addAll(foundPowerKeys);
         }
+    }
+
+    private static boolean isPhysicalPowerKeyName(String name) {
+        if (name == null || name.isEmpty()) return false;
+        String low = name.toLowerCase();
+        return low.contains("pwrkey") || low.contains("power") || low.contains("pmic_pon") || low.contains("gpio_keys") || low.contains("gpio-keys");
     }
 
     private static boolean isPhysicalTouchscreenName(String name) {
@@ -1108,6 +1132,7 @@ public final class Fold8DeXDaemon {
                 discoverPhysicalTouchDevices();
             }
             sMirrorCurtainActive = true;
+            sPhysicalOledToggledOff = false;
             final int EVIOCGRAB = 0x40044590;
             Method ioctlInt = null;
             try {
@@ -1127,7 +1152,47 @@ public final class Fold8DeXDaemon {
                     reader.start();
                 } catch (Throwable ignored) {}
             }
+
+            // Also grab physical Power key (KEY_POWER = 0x74) so pressing Power while mirroring
+            // toggles ONLY the physical phone OLED panel OFF/ON without locking Display 0 on Mac!
+            for (final String pwrPath : sPowerKeyDevices) {
+                try {
+                    final FileInputStream fis = new FileInputStream(pwrPath);
+                    if (ioctlInt != null) {
+                        ioctlInt.invoke(null, fis.getFD(), EVIOCGRAB);
+                    }
+                    sGrabbedTouchStreams.add(fis);
+                    Thread pwrReader = new Thread(() -> readGrabbedPowerKeyLoop(fis), "SamportPwrGrab-" + new File(pwrPath).getName());
+                    pwrReader.setDaemon(true);
+                    pwrReader.start();
+                } catch (Throwable ignored) {}
+            }
         }
+    }
+
+    private static void readGrabbedPowerKeyLoop(FileInputStream fis) {
+        byte[] buf = new byte[24 * 8];
+        try {
+            while (sMirrorCurtainActive) {
+                int n = fis.read(buf);
+                if (n < 24) break;
+                int offset = 0;
+                while (offset + 24 <= n) {
+                    int type = (buf[offset + 16] & 0xFF) | ((buf[offset + 17] & 0xFF) << 8);
+                    int code = (buf[offset + 18] & 0xFF) | ((buf[offset + 19] & 0xFF) << 8);
+                    int val = (buf[offset + 20] & 0xFF)
+                            | ((buf[offset + 21] & 0xFF) << 8)
+                            | ((buf[offset + 22] & 0xFF) << 16)
+                            | ((buf[offset + 23] & 0xFF) << 24);
+                    offset += 24;
+                    // EV_KEY (1), KEY_POWER (0x74 = 116), Key Up (val == 0)
+                    if (type == 1 && code == 0x74 && val == 0 && sMirrorCurtainActive) {
+                        sPhysicalOledToggledOff = !sPhysicalOledToggledOff;
+                        setPhysicalScreensPowerMode(sPhysicalOledToggledOff ? 0 : 2);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static void stopPhysicalTouchGrab() {
@@ -1138,6 +1203,7 @@ public final class Fold8DeXDaemon {
 
     private static void stopPhysicalTouchGrabLocked() {
         sMirrorCurtainActive = false;
+        sPhysicalOledToggledOff = false;
         for (FileInputStream fis : sGrabbedTouchStreams) {
             try { fis.close(); } catch (Throwable ignored) {}
         }
@@ -1203,7 +1269,7 @@ public final class Fold8DeXDaemon {
     }
 
     private static void checkDisconnectButtonTap(int rawX, int rawY, TouchDeviceSpec spec) {
-        if (!sMirrorCurtainActive || rawX < 0 || rawY < 0) return;
+        if (!sMirrorCurtainActive || sPhysicalOledToggledOff || rawX < 0 || rawY < 0) return;
         float nx = (float) rawX / (float) spec.maxX;
         float ny = (float) rawY / (float) spec.maxY;
         // Map portrait panel coordinates into current logical Display 0 orientation (0/90/180/270)
@@ -2006,6 +2072,24 @@ public final class Fold8DeXDaemon {
         } catch (Throwable e) {
             return "";
         }
+    }
+
+    private static String runShellMultiline(String command) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            Process p = new ProcessBuilder("/system/bin/sh", "-c", command)
+                    .redirectErrorStream(true)
+                    .start();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (sb.length() > 0) sb.append('\n');
+                    sb.append(line);
+                }
+            }
+            p.waitFor();
+        } catch (Throwable ignored) {}
+        return sb.toString();
     }
 
     private static String runShell(String command) {
