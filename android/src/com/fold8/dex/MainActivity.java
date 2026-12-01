@@ -213,10 +213,24 @@ public final class MainActivity extends Activity implements DeXController.Status
         }
     }
 
+    private boolean isFoldableDevice() {
+        try {
+            if (getPackageManager().hasSystemFeature("android.hardware.sensor.hinge_angle")) {
+                return true;
+            }
+            String model = Build.MODEL != null ? Build.MODEL.toUpperCase() : "";
+            if (model.startsWith("SM-F9")) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
     private void refreshUiState() {
         final boolean active = DeXController.isDeXMarkedActive(this);
         final int wfdMode = DeXController.getSelectedWfdMode(this);
         final boolean foldInner = DeXController.isFoldInnerScreenSelected(this);
+        final boolean foldable = isFoldableDevice();
         runOnUiThread(() -> {
             btnToggleDeX.setEnabled(true);
             if (wfdMode == 2) {
@@ -230,7 +244,7 @@ public final class MainActivity extends Activity implements DeXController.Status
                 tabPhone.setBackground(roundedBg(Color.parseColor("#2563EB"), 16));
                 tabDeX.setTextColor(Color.parseColor("#8B949E"));
                 tabDeX.setBackground(null);
-                foldScreenPill.setVisibility(android.view.View.VISIBLE);
+                foldScreenPill.setVisibility(foldable ? android.view.View.VISIBLE : android.view.View.GONE);
                 if (foldInner) {
                     tabInnerScreen.setTextColor(Color.WHITE);
                     tabInnerScreen.setBackground(roundedBg(Color.parseColor("#2563EB"), 14));
@@ -245,7 +259,7 @@ public final class MainActivity extends Activity implements DeXController.Status
             }
             if (active) {
                 tvStatus.setText(wfdMode == 0
-                        ? DeXController.tr("Đang chiếu màn hình Fold8", "Phone Mirror Active")
+                        ? DeXController.tr("Đang chiếu màn hình điện thoại", "Phone Mirror Active")
                         : DeXController.tr("Đang phát Samsung DeX", "Samsung DeX Active"));
                 tvStatus.setTextColor(Color.parseColor("#3FB950"));
                 btnToggleDeX.setText(DeXController.tr("Tắt", "Turn Off"));

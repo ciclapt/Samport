@@ -2019,6 +2019,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     var foldCoverLabel: NSTextField!
     var foldInnerLabel: NSTextField!
 
+    var titlebarFoldPillView: NSView?
     var titlebarFoldCoverBgView: NSView?
     var titlebarFoldInnerBgView: NSView?
     var titlebarFoldCoverLabel: NSTextField?
@@ -2063,6 +2064,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     var phoneCallerNumber: String = ""
     var phoneMediaTitle: String = ""
     var phoneMediaArtist: String = ""
+    var phoneDeviceName: String = "Samsung Galaxy"
+    var phoneIsFoldable: Bool = false
 
     var proximityAutoLockEnabled: Bool = false
     var hasEverConnectedPhone: Bool = false
@@ -2073,10 +2076,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     var lastHandoffUrl: String = ""
     var lastHandoffTimestamp: TimeInterval = 0
 
-    let isVietnameseLocale: Bool = {
+    var languagePreference: String {
+        get { UserDefaults.standard.string(forKey: "SamportLanguage") ?? "auto" }
+        set { UserDefaults.standard.set(newValue, forKey: "SamportLanguage") }
+    }
+
+    var isVietnameseLocale: Bool {
+        let pref = languagePreference
+        if pref == "vi" { return true }
+        if pref == "en" { return false }
         let first = Locale.preferredLanguages.first?.lowercased() ?? ""
         return first.hasPrefix("vi")
-    }()
+    }
 
     func tr(_ vi: String, _ en: String) -> String {
         return isVietnameseLocale ? vi : en
@@ -2880,6 +2891,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         DispatchQueue.main.async {
             let activeBlue = NSColor(calibratedRed: 37.0/255.0, green: 99.0/255.0, blue: 235.0/255.0, alpha: 1.0).cgColor
             let mutedText = NSColor(calibratedWhite: 0.65, alpha: 1.0)
+            self.modePhoneLabel?.stringValue = self.tr("Điện thoại", "Phone")
+            self.foldCoverLabel?.stringValue = self.tr("Màn ngoài", "Cover")
+            self.foldInnerLabel?.stringValue = self.tr("Màn trong", "Inner")
+            self.titlebarFoldCoverLabel?.stringValue = self.tr("Màn ngoài", "Cover")
+            self.titlebarFoldInnerLabel?.stringValue = self.tr("Màn trong", "Inner")
+            self.titlebarFoldPillView?.isHidden = !self.phoneIsFoldable
+
             if self.selectedWfdMode == 2 {
                 self.modeDeXBgView?.layer?.backgroundColor = activeBlue
                 self.modeDeXLabel?.textColor = .white
@@ -2891,7 +2909,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                 self.modePhoneLabel?.textColor = .white
                 self.modeDeXBgView?.layer?.backgroundColor = NSColor.clear.cgColor
                 self.modeDeXLabel?.textColor = mutedText
-                self.foldScreenPillView?.isHidden = false
+                self.foldScreenPillView?.isHidden = !self.phoneIsFoldable
             }
 
             if self.selectedFoldInnerScreen {
@@ -2919,8 +2937,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             if let s = self.wfdSession {
                 if s.wfdMode == 0 {
                     self.statusLabel.stringValue = s.useWifiLAN
-                        ? self.tr("Đang chiếu Fold8 (Không dây)", "Phone Mirror (Wireless)")
-                        : self.tr("Đang chiếu Fold8 (Có dây USB-C)", "Phone Mirror (USB-C Wired)")
+                        ? self.tr("Đang chiếu \(self.phoneDeviceName) (Không dây)", "Mirroring \(self.phoneDeviceName) (Wireless)")
+                        : self.tr("Đang chiếu \(self.phoneDeviceName) (Có dây USB-C)", "Mirroring \(self.phoneDeviceName) (USB-C Wired)")
                 } else {
                     self.statusLabel.stringValue = s.useWifiLAN
                         ? self.tr("Đang phát DeX (Không dây)", "DeX Active (Wireless)")
@@ -3053,6 +3071,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         guard let win = dexWindow else { return }
         dexWindow = nil
         dexView = nil
+        titlebarFoldPillView = nil
         titlebarFoldCoverBgView = nil
         titlebarFoldInnerBgView = nil
         titlebarFoldCoverLabel = nil
@@ -3069,7 +3088,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         pill.wantsLayer = true
         pill.layer?.cornerRadius = 11
         pill.layer?.backgroundColor = NSColor(calibratedRed: 17.0/255.0, green: 24.0/255.0, blue: 60.0/255.0, alpha: 0.92).cgColor
+        pill.isHidden = !phoneIsFoldable
         headerView.addSubview(pill)
+        self.titlebarFoldPillView = pill
 
         let coverFrame = NSRect(x: 2, y: 2, width: 76, height: 18)
         let coverBg = NSView(frame: coverFrame)
@@ -3586,10 +3607,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.title = "📱 Samport"
         item.button?.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        self.statusItem = item
+        rebuildMenuBarMenu()
+    }
 
+    func rebuildMenuBarMenu() {
+        guard let item = statusItem else { return }
+        let dev = phoneDeviceName
         let menu = NSMenu(title: "Samport Continuity")
 
-        let header = NSMenuItem(title: tr("Galaxy Z Fold8 • Đang chờ kết nối", "Galaxy Z Fold8 • Waiting for phone"), action: nil, keyEquivalent: "")
+        let header = NSMenuItem(title: tr("\(dev) • Đang chờ kết nối", "\(dev) • Waiting for phone"), action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
         self.menuHeaderItem = header
@@ -3604,57 +3631,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         dexItem.target = self
         menu.addItem(dexItem)
 
-        let mirrorOuterItem = NSMenuItem(title: tr("📱 Chiếu màn hình Fold8 (Màn ngoài)", "📱 Phone Mirror (Cover Screen)"), action: #selector(menuMirrorOuterClicked), keyEquivalent: "")
-        mirrorOuterItem.target = self
-        menu.addItem(mirrorOuterItem)
+        if phoneIsFoldable {
+            let mirrorOuterItem = NSMenuItem(title: tr("📱 Chiếu màn hình \(dev) (Màn ngoài)", "📱 Phone Mirror (Cover Screen)"), action: #selector(menuMirrorOuterClicked), keyEquivalent: "")
+            mirrorOuterItem.target = self
+            menu.addItem(mirrorOuterItem)
 
-        let mirrorInnerItem = NSMenuItem(title: tr("📖 Chiếu màn hình Fold8 (Màn trong)", "📖 Phone Mirror (Inner Screen)"), action: #selector(menuMirrorInnerClicked), keyEquivalent: "")
-        mirrorInnerItem.target = self
-        menu.addItem(mirrorInnerItem)
+            let mirrorInnerItem = NSMenuItem(title: tr("📖 Chiếu màn hình \(dev) (Màn trong)", "📖 Phone Mirror (Inner Screen)"), action: #selector(menuMirrorInnerClicked), keyEquivalent: "")
+            mirrorInnerItem.target = self
+            menu.addItem(mirrorInnerItem)
+        } else {
+            let mirrorItem = NSMenuItem(title: tr("📱 Bật / Tắt Chiếu màn hình điện thoại", "📱 Toggle Phone Mirror"), action: #selector(menuMirrorOuterClicked), keyEquivalent: "")
+            mirrorItem.target = self
+            menu.addItem(mirrorItem)
+        }
 
         menu.addItem(NSMenuItem.separator())
 
-        let nowPlaying = NSMenuItem(title: tr("🎵 Điều khiển Nhạc trên Fold8", "🎵 Fold8 Media Controls"), action: nil, keyEquivalent: "")
+        let nowPlaying = NSMenuItem(title: tr("🎵 Điều khiển Nhạc trên \(dev)", "🎵 Media Controls (\(dev))"), action: nil, keyEquivalent: "")
         nowPlaying.isEnabled = false
         menu.addItem(nowPlaying)
         self.menuNowPlayingItem = nowPlaying
 
-        let playPauseItem = NSMenuItem(title: tr("⏯ Phát / Tạm dừng (Play / Pause)", "⏯ Play / Pause"), action: #selector(menuMediaPlayPauseClicked), keyEquivalent: "")
+        let playPauseItem = NSMenuItem(title: tr("⏯ Phát / Tạm dừng", "⏯ Play / Pause"), action: #selector(menuMediaPlayPauseClicked), keyEquivalent: "")
         playPauseItem.target = self
         menu.addItem(playPauseItem)
 
-        let nextTrackItem = NSMenuItem(title: tr("⏭ Bài tiếp theo (Next Track)", "⏭ Next Track"), action: #selector(menuMediaNextClicked), keyEquivalent: "")
+        let nextTrackItem = NSMenuItem(title: tr("⏭ Bài tiếp theo", "⏭ Next Track"), action: #selector(menuMediaNextClicked), keyEquivalent: "")
         nextTrackItem.target = self
         menu.addItem(nextTrackItem)
 
-        let prevTrackItem = NSMenuItem(title: tr("⏮ Bài trước đó (Previous Track)", "⏮ Previous Track"), action: #selector(menuMediaPrevClicked), keyEquivalent: "")
+        let prevTrackItem = NSMenuItem(title: tr("⏮ Bài trước đó", "⏮ Previous Track"), action: #selector(menuMediaPrevClicked), keyEquivalent: "")
         prevTrackItem.target = self
         menu.addItem(prevTrackItem)
 
         menu.addItem(NSMenuItem.separator())
 
-        let screenshotItem = NSMenuItem(title: tr("📸 Chụp màn hình Fold8 vào Clipboard", "📸 Capture Fold8 Screenshot to Clipboard"), action: #selector(menuCaptureScreenshotClicked), keyEquivalent: "S")
+        let screenshotItem = NSMenuItem(title: tr("📸 Chụp màn hình \(dev) vào Clipboard", "📸 Capture Phone Screenshot to Clipboard"), action: #selector(menuCaptureScreenshotClicked), keyEquivalent: "S")
         screenshotItem.keyEquivalentModifierMask = [.command, .shift]
         screenshotItem.target = self
         menu.addItem(screenshotItem)
 
-        let pullImgItem = NSMenuItem(title: tr("🖼 Lấy ảnh vừa chụp từ Fold8 vào Clipboard", "🖼 Pull Latest Fold8 Photo to Clipboard"), action: #selector(menuPullLatestImageClicked), keyEquivalent: "C")
+        let pullImgItem = NSMenuItem(title: tr("🖼 Lấy ảnh vừa chụp từ điện thoại vào Clipboard", "🖼 Pull Latest Phone Photo to Clipboard"), action: #selector(menuPullLatestImageClicked), keyEquivalent: "C")
         pullImgItem.keyEquivalentModifierMask = [.command, .shift]
         pullImgItem.target = self
         menu.addItem(pullImgItem)
 
-        let pasteImgItem = NSMenuItem(title: tr("📤 Gửi ảnh trong Clipboard Mac sang Fold8", "📤 Send Mac Clipboard Image to Fold8"), action: #selector(menuSendClipboardImageClicked), keyEquivalent: "")
+        let pasteImgItem = NSMenuItem(title: tr("📤 Gửi ảnh trong Clipboard Mac sang điện thoại", "📤 Send Mac Clipboard Image to Phone"), action: #selector(menuSendClipboardImageClicked), keyEquivalent: "")
         pasteImgItem.target = self
         menu.addItem(pasteImgItem)
 
         menu.addItem(NSMenuItem.separator())
 
-        let handoffToPhoneItem = NSMenuItem(title: tr("🌐 Mở Tab Safari / Chrome hiện tại trên Fold8", "🌐 Open Current Safari / Chrome Tab on Fold8"), action: #selector(menuHandoffUrlToPhoneClicked), keyEquivalent: "U")
+        let handoffToPhoneItem = NSMenuItem(title: tr("🌐 Mở Tab Safari / Chrome hiện tại trên điện thoại", "🌐 Open Current Safari / Chrome Tab on Phone"), action: #selector(menuHandoffUrlToPhoneClicked), keyEquivalent: "U")
         handoffToPhoneItem.keyEquivalentModifierMask = [.command, .shift]
         handoffToPhoneItem.target = self
         menu.addItem(handoffToPhoneItem)
 
-        let pullUrlItem = NSMenuItem(title: tr("📲 Mở trang web đang xem từ Fold8 lên Mac", "📲 Open Active Fold8 Web Page on Mac"), action: #selector(menuPullBrowserUrlFromPhoneClicked), keyEquivalent: "")
+        let pullUrlItem = NSMenuItem(title: tr("📲 Mở trang web đang xem từ điện thoại lên Mac", "📲 Open Active Phone Web Page on Mac"), action: #selector(menuPullBrowserUrlFromPhoneClicked), keyEquivalent: "")
         pullUrlItem.target = self
         menu.addItem(pullUrlItem)
 
@@ -3670,14 +3703,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         menu.addItem(dndItem)
         self.menuDndItem = dndItem
 
-        let ringItem = NSMenuItem(title: tr("🔔 Đổ chuông tìm điện thoại (Find My Fold8)", "🔔 Ring My Fold8 at Max Volume"), action: #selector(menuRingPhoneClicked), keyEquivalent: "")
+        let ringItem = NSMenuItem(title: tr("🔔 Đổ chuông tìm điện thoại (Find My Phone)", "🔔 Ring My Galaxy Phone at Max Volume"), action: #selector(menuRingPhoneClicked), keyEquivalent: "")
         ringItem.target = self
         menu.addItem(ringItem)
 
-        let proxItem = NSMenuItem(title: tr("🔒 Tự động khóa Mac khi cầm điện thoại đi xa", "🔒 Auto-Lock Mac When Fold8 Leaves Proximity"), action: #selector(menuToggleProximityLockClicked), keyEquivalent: "")
+        let proxItem = NSMenuItem(title: tr("🔒 Tự động khóa Mac khi cầm điện thoại đi xa", "🔒 Auto-Lock Mac When Phone Leaves Proximity"), action: #selector(menuToggleProximityLockClicked), keyEquivalent: "")
         proxItem.target = self
         menu.addItem(proxItem)
         self.menuProximityLockItem = proxItem
+
+        menu.addItem(NSMenuItem.separator())
+
+        // Language / Ngôn ngữ Submenu
+        let langParent = NSMenuItem(title: tr("🌐 Ngôn ngữ (Language)", "🌐 Language"), action: nil, keyEquivalent: "")
+        let langSub = NSMenu(title: "Language")
+        let pref = languagePreference
+        let itemAuto = NSMenuItem(title: tr("Tự động theo hệ thống (Auto)", "System Default (Auto)"), action: #selector(menuSetLangAuto), keyEquivalent: "")
+        itemAuto.target = self
+        itemAuto.state = (pref == "auto") ? .on : .off
+        langSub.addItem(itemAuto)
+
+        let itemEn = NSMenuItem(title: "English", action: #selector(menuSetLangEn), keyEquivalent: "")
+        itemEn.target = self
+        itemEn.state = (pref == "en") ? .on : .off
+        langSub.addItem(itemEn)
+
+        let itemVi = NSMenuItem(title: "Tiếng Việt", action: #selector(menuSetLangVi), keyEquivalent: "")
+        itemVi.target = self
+        itemVi.state = (pref == "vi") ? .on : .off
+        langSub.addItem(itemVi)
+
+        langParent.submenu = langSub
+        menu.addItem(langParent)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -3686,29 +3743,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         menu.addItem(quitItem)
 
         item.menu = menu
-        self.statusItem = item
+        updateMenuBarUI()
+    }
+
+    @objc func menuSetLangAuto() { applyLanguagePreference("auto") }
+    @objc func menuSetLangEn() { applyLanguagePreference("en") }
+    @objc func menuSetLangVi() { applyLanguagePreference("vi") }
+
+    private func applyLanguagePreference(_ pref: String) {
+        languagePreference = pref
+        rebuildMenuBarMenu()
+        updateToggleUI()
+        setupNativeNotifications()
     }
 
     func updateMenuBarUI() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+            let dev = self.phoneDeviceName
             if self.phoneBatteryPercent >= 0 {
                 let bolt = self.phoneIsCharging ? " ⚡" : ""
                 self.statusItem?.button?.title = "📱 \(self.phoneBatteryPercent)%\(bolt)"
                 let chargeText = self.phoneIsCharging ? self.tr(" (Đang sạc)", " (Charging)") : ""
                 let dndBadge = self.phoneDndActive ? " • 🌙 DND" : ""
                 let hsBadge = self.phoneHotspotActive ? " • 📡 5G Hotspot" : ""
-                self.menuHeaderItem?.title = "Galaxy Z Fold8 • Pin \(self.phoneBatteryPercent)%\(chargeText)\(dndBadge)\(hsBadge)"
+                let battWord = self.tr("Pin", "Battery")
+                self.menuHeaderItem?.title = "\(dev) • \(battWord) \(self.phoneBatteryPercent)%\(chargeText)\(dndBadge)\(hsBadge)"
             } else {
                 self.statusItem?.button?.title = "📱 Samport"
-                self.menuHeaderItem?.title = self.tr("Galaxy Z Fold8 • Chưa kết nối", "Galaxy Z Fold8 • Disconnected")
+                self.menuHeaderItem?.title = self.tr("\(dev) • Chưa kết nối", "\(dev) • Disconnected")
             }
 
             if !self.phoneMediaTitle.isEmpty {
                 let artistSuffix = self.phoneMediaArtist.isEmpty ? "" : " — \(self.phoneMediaArtist)"
                 self.menuNowPlayingItem?.title = "🎵 \(self.phoneMediaTitle)\(artistSuffix)"
             } else {
-                self.menuNowPlayingItem?.title = self.tr("🎵 Điều khiển Nhạc trên Fold8", "🎵 Fold8 Media Controls")
+                self.menuNowPlayingItem?.title = self.tr("🎵 Điều khiển Nhạc trên \(dev)", "🎵 Media Controls (\(dev))")
             }
 
             self.menuHotspotItem?.state = self.phoneHotspotActive ? .on : .off
@@ -3811,11 +3881,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             _ = self.sendDaemonCommandSync("TOGGLE_HOTSPOT:\(nextVal)")
             self.phoneHotspotActive.toggle()
             self.updateMenuBarUI()
+            let dev = self.phoneDeviceName
             DispatchQueue.main.async {
                 self.showFloatingToastBanner(
                     title: self.phoneHotspotActive
-                        ? self.tr("📡 Đã bật Điểm phát sóng 5G trên Fold8", "📡 Fold8 5G Hotspot Enabled")
-                        : self.tr("📡 Đã tắt Điểm phát sóng 5G trên Fold8", "📡 Fold8 5G Hotspot Disabled"),
+                        ? self.tr("📡 Đã bật Điểm phát sóng 5G trên \(dev)", "📡 5G Hotspot Enabled on \(dev)")
+                        : self.tr("📡 Đã tắt Điểm phát sóng 5G trên \(dev)", "📡 5G Hotspot Disabled on \(dev)"),
                     subtitle: "Samport Instant Hotspot",
                     body: "",
                     isOTP: false
@@ -3831,11 +3902,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             _ = self.sendDaemonCommandSync("SET_DND:\(nextVal)")
             self.phoneDndActive.toggle()
             self.updateMenuBarUI()
+            let dev = self.phoneDeviceName
             DispatchQueue.main.async {
                 self.showFloatingToastBanner(
                     title: self.phoneDndActive
-                        ? self.tr("🌙 Đã bật Không làm phiền (DND) trên Fold8", "🌙 Fold8 Do Not Disturb Enabled")
-                        : self.tr("🌙 Đã tắt Không làm phiền (DND) trên Fold8", "🌙 Fold8 Do Not Disturb Disabled"),
+                        ? self.tr("🌙 Đã bật Không làm phiền (DND) trên \(dev)", "🌙 Do Not Disturb Enabled on \(dev)")
+                        : self.tr("🌙 Đã tắt Không làm phiền (DND) trên \(dev)", "🌙 Do Not Disturb Disabled on \(dev)"),
                     subtitle: "Samport Focus Sync",
                     body: "",
                     isOTP: false
@@ -3849,11 +3921,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             guard let self = self else { return }
             let resp = self.sendDaemonCommandSync("RING_PHONE:AUTO") ?? ""
             let ringing = resp.contains("OK:RING:1") || resp.contains("RINGING")
+            let dev = self.phoneDeviceName
             DispatchQueue.main.async {
                 self.showFloatingToastBanner(
                     title: ringing
-                        ? self.tr("🔔 Đang đổ chuông Galaxy Z Fold8 ở âm lượng tối đa!", "🔔 Ringing Galaxy Z Fold8 at Max Volume!")
-                        : self.tr("🔕 Đã tắt chuông tìm điện thoại", "🔕 Stopped Ringing Fold8"),
+                        ? self.tr("🔔 Đang đổ chuông \(dev) ở âm lượng tối đa!", "🔔 Ringing \(dev) at Max Volume!")
+                        : self.tr("🔕 Đã tắt chuông tìm điện thoại", "🔕 Stopped Ringing \(dev)"),
                     subtitle: self.tr("Nhấn lại mục này để tắt chuông sớm", "Click again to stop ringing early"),
                     body: "",
                     isOTP: false
@@ -3866,12 +3939,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         proximityAutoLockEnabled.toggle()
         didTriggerProximityLock = false
         updateMenuBarUI()
+        let dev = phoneDeviceName
         showFloatingToastBanner(
             title: proximityAutoLockEnabled
-                ? tr("🔒 Đã bật Tự động khóa Mac khi cầm Fold8 đi xa", "🔒 Proximity Auto-Lock Enabled")
+                ? tr("🔒 Đã bật Tự động khóa Mac khi cầm \(dev) đi xa", "🔒 Proximity Auto-Lock Enabled")
                 : tr("🔓 Đã tắt Tự động khóa Mac", "🔓 Proximity Auto-Lock Disabled"),
             subtitle: proximityAutoLockEnabled
-                ? tr("Mac sẽ tự khóa màn hình sau 30 giây mất kết nối với Fold8", "Mac will lock 30s after Fold8 disconnects")
+                ? tr("Mac sẽ tự khóa màn hình sau 30 giây mất kết nối với \(dev)", "Mac will lock 30s after \(dev) disconnects")
                 : "",
             body: "",
             isOTP: false
@@ -3936,6 +4010,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             let mArtist = self.decodeBase64UTF8(parts[7])
             let pendingNotifB64 = (parts.count >= 10) ? parts[9] : ""
             let pendingHandoffB64 = (parts.count >= 11) ? parts[10] : ""
+            let devNameDecoded = (parts.count >= 12) ? self.decodeBase64UTF8(parts[11]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let foldableFlag = (parts.count >= 13) ? (parts[12] == "1") : self.phoneIsFoldable
+
+            var profileChanged = false
+            if !devNameDecoded.isEmpty && devNameDecoded != self.phoneDeviceName {
+                self.phoneDeviceName = devNameDecoded
+                profileChanged = true
+            }
+            if parts.count >= 13 && foldableFlag != self.phoneIsFoldable {
+                self.phoneIsFoldable = foldableFlag
+                profileChanged = true
+            }
 
             self.phoneBatteryPercent = batt
             self.phoneIsCharging = charging
@@ -3943,7 +4029,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             self.phoneHotspotActive = hotspot
             self.phoneMediaTitle = mTitle
             self.phoneMediaArtist = mArtist
-            self.updateMenuBarUI()
+            if profileChanged {
+                DispatchQueue.main.async {
+                    self.rebuildMenuBarMenu()
+                    self.updateToggleUI()
+                    self.setupNativeNotifications()
+                }
+            } else {
+                self.updateMenuBarUI()
+            }
 
             DispatchQueue.main.async {
                 if !pendingNotifB64.isEmpty {
@@ -4030,10 +4124,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
 
         // Exact iPhone Mirroring content structure inside macOS native Notification Center:
         // Title: Sender / Bank / Notification title
-        // Subtitle: App Name • từ Galaxy Z Fold8 (or OTP auto-copy pill)
+        // Subtitle: App Name • từ <DeviceName> (or OTP auto-copy pill)
         // Body: Actual message text
-        let displayTitle = !title.isEmpty ? title : (appLabel.isEmpty ? "Galaxy Z Fold8" : appLabel)
-        let sourceTag = tr("từ Galaxy Z Fold8", "from Galaxy Z Fold8")
+        let dev = phoneDeviceName
+        let displayTitle = !title.isEmpty ? title : (appLabel.isEmpty ? dev : appLabel)
+        let sourceTag = tr("từ \(dev)", "from \(dev)")
         let displaySubtitle: String
         if !otp.isEmpty {
             let appPart = appLabel.isEmpty ? sourceTag : "\(appLabel)"
@@ -4090,7 +4185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         NSWorkspace.shared.open(url)
         showFloatingToastBanner(
             title: tr("Đã mở liên kết", "Opened Link"),
-            subtitle: tr("từ Galaxy Z Fold8", "from Galaxy Z Fold8"),
+            subtitle: tr("từ \(phoneDeviceName)", "from \(phoneDeviceName)"),
             body: urlStr,
             isOTP: false,
             showPhoneBadge: true
@@ -4101,7 +4196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         let displayCaller = caller.isEmpty ? tr("Số đang gọi đến", "Incoming Caller") : caller
         let alert = NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = tr("📞 Cuộc gọi đến trên Galaxy Z Fold8", "📞 Incoming Call on Galaxy Z Fold8")
+        alert.messageText = tr("📞 Cuộc gọi đến trên \(phoneDeviceName)", "📞 Incoming Call on \(phoneDeviceName)")
         alert.informativeText = tr("Người gọi: \(displayCaller)\nBạn muốn xử lý cuộc gọi này như thế nào?", "Caller: \(displayCaller)\nHow would you like to handle this call?")
         alert.icon = appLogoImage()
         alert.addButton(withTitle: tr("📞 Nghe máy (Loa ngoài)", "📞 Answer (Speakerphone)"))
@@ -4152,14 +4247,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     }
 
     func capturePhoneScreenshotToClipboard() {
-        statusLabel?.stringValue = tr("📸 Đang chụp màn hình Fold8...", "📸 Capturing Fold8 screenshot...")
+        let dev = phoneDeviceName
+        statusLabel?.stringValue = tr("📸 Đang chụp màn hình \(dev)...", "📸 Capturing \(dev) screenshot...")
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             guard let self = self else { return }
             guard let pngData = self.requestPhoneBinaryImage(magic4: "SCRN"),
                   let img = NSImage(data: pngData) else {
                 DispatchQueue.main.async {
                     self.showFloatingToastBanner(
-                        title: self.tr("Không thể chụp màn hình Fold8", "Failed to Capture Fold8 Screenshot"),
+                        title: self.tr("Không thể chụp màn hình \(dev)", "Failed to Capture \(dev) Screenshot"),
                         subtitle: self.tr("Hãy kiểm tra kết nối với điện thoại", "Check phone connection"),
                         body: "",
                         isOTP: false
@@ -4173,11 +4269,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                 pb.clearContents()
                 pb.setData(pngData, forType: .png)
                 pb.writeObjects([img])
-                self.statusLabel?.stringValue = self.tr("📸 Đã copy ảnh chụp màn hình Fold8!", "📸 Fold8 screenshot copied!")
+                self.statusLabel?.stringValue = self.tr("📸 Đã copy ảnh chụp màn hình \(dev)!", "📸 \(dev) screenshot copied!")
                 self.statusLabel?.textColor = .systemGreen
                 self.showFloatingToastBanner(
-                    title: self.tr("📸 Đã chụp màn hình Fold8 vào Clipboard!", "📸 Fold8 Screenshot Copied to Clipboard!"),
-                    subtitle: self.tr("Nhấn ⌘V để dán ngay vào Zalo, Messenger, Slack, Word...", "Press ⌘V to paste into any Mac app"),
+                    title: self.tr("📸 Đã chụp màn hình \(dev) vào Clipboard!", "📸 \(dev) Screenshot Copied to Clipboard!"),
+                    subtitle: self.tr("Nhấn ⌘V để dán ngay vào ứng dụng trên Mac", "Press ⌘V to paste into any Mac app"),
                     body: "",
                     isOTP: true
                 )
@@ -4186,14 +4282,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     }
 
     func pullLatestPhoneImageToClipboard() {
-        statusLabel?.stringValue = tr("🖼 Đang lấy ảnh mới nhất từ Fold8...", "🖼 Pulling latest image from Fold8...")
+        let dev = phoneDeviceName
+        statusLabel?.stringValue = tr("🖼 Đang lấy ảnh mới nhất từ \(dev)...", "🖼 Pulling latest image from \(dev)...")
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             guard let self = self else { return }
             guard let imgData = self.requestPhoneBinaryImage(magic4: "GIMG"),
                   let img = NSImage(data: imgData) else {
                 DispatchQueue.main.async {
                     self.showFloatingToastBanner(
-                        title: self.tr("Không tìm thấy ảnh mới trên Fold8", "No Recent Image Found on Fold8"),
+                        title: self.tr("Không tìm thấy ảnh mới trên \(dev)", "No Recent Image Found on \(dev)"),
                         subtitle: "",
                         body: "",
                         isOTP: false
@@ -4206,10 +4303,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                 let pb = NSPasteboard.general
                 pb.clearContents()
                 pb.writeObjects([img])
-                self.statusLabel?.stringValue = self.tr("🖼 Đã copy ảnh từ Fold8 vào Clipboard!", "🖼 Fold8 photo copied to Clipboard!")
+                self.statusLabel?.stringValue = self.tr("🖼 Đã copy ảnh từ \(dev) vào Clipboard!", "🖼 Photo from \(dev) copied to Clipboard!")
                 self.statusLabel?.textColor = .systemGreen
                 self.showFloatingToastBanner(
-                    title: self.tr("🖼 Đã lấy ảnh mới nhất từ Fold8 vào Clipboard!", "🖼 Latest Fold8 Photo Copied to Clipboard!"),
+                    title: self.tr("🖼 Đã lấy ảnh mới nhất từ \(dev) vào Clipboard!", "🖼 Latest Photo from \(dev) Copied to Clipboard!"),
                     subtitle: self.tr("Nhấn ⌘V để dán ngay vào ứng dụng trên Mac", "Press ⌘V to paste into any Mac app"),
                     body: "",
                     isOTP: true
@@ -4239,7 +4336,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     }
 
     func pasteImageToPhone(pngData: Data) {
-        statusLabel?.stringValue = tr("📤 Đang gửi ảnh sang Fold8...", "📤 Sending image to Fold8...")
+        let dev = phoneDeviceName
+        statusLabel?.stringValue = tr("📤 Đang gửi ảnh sang \(dev)...", "📤 Sending image to \(dev)...")
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             guard let self = self else { return }
             var success = false
@@ -4265,11 +4363,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             }
             DispatchQueue.main.async {
                 if success {
-                    self.statusLabel?.stringValue = self.tr("📤 Đã gửi ảnh sang Bộ sưu tập Fold8!", "📤 Image saved to Fold8 Gallery!")
+                    self.statusLabel?.stringValue = self.tr("📤 Đã gửi ảnh sang Bộ sưu tập \(dev)!", "📤 Image saved to \(dev) Gallery!")
                     self.statusLabel?.textColor = .systemGreen
                     self.showFloatingToastBanner(
-                        title: self.tr("📤 Đã gửi ảnh từ Clipboard Mac sang Fold8!", "📤 Sent Mac Clipboard Image to Fold8!"),
-                        subtitle: self.tr("Đã lưu vào Bộ sưu tập (Pictures/Samport) & Download trên Fold8", "Saved to Gallery (Pictures/Samport) & Download on Fold8"),
+                        title: self.tr("📤 Đã gửi ảnh từ Clipboard Mac sang \(dev)!", "📤 Sent Mac Clipboard Image to \(dev)!"),
+                        subtitle: self.tr("Đã lưu vào Bộ sưu tập (Pictures/Samport) & Download", "Saved to Gallery (Pictures/Samport) & Download"),
                         body: "",
                         isOTP: false
                     )
@@ -4280,7 +4378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         }
     }
 
-    // MARK: - 2-Way Browser & Link Handoff (Safari / Chrome <-> Galaxy Z Fold8)
+    // MARK: - 2-Way Browser & Link Handoff (Safari / Chrome <-> Samsung Galaxy)
 
     private func detectActiveMacBrowserOrClipboardURL() -> String? {
         // 1. Check if Clipboard already holds an http(s) URL
@@ -4315,12 +4413,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     }
 
     func handoffMacUrlToPhone() {
+        let dev = phoneDeviceName
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             guard let self = self else { return }
             guard let urlStr = self.detectActiveMacBrowserOrClipboardURL() else {
                 DispatchQueue.main.async {
                     self.showFloatingToastBanner(
-                        title: self.tr("Không tìm thấy URL để gửi sang Fold8", "No Active URL Found"),
+                        title: self.tr("Không tìm thấy URL để gửi sang \(dev)", "No Active URL Found"),
                         subtitle: self.tr("Hãy mở một trang trên Safari / Chrome hoặc copy link vào Clipboard", "Open a page in Safari/Chrome or copy a link first"),
                         body: "",
                         isOTP: false
@@ -4333,7 +4432,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             DispatchQueue.main.async {
                 if resp.hasPrefix("OK:") {
                     self.showFloatingToastBanner(
-                        title: self.tr("🌐 Đã mở trang web trên Galaxy Z Fold8!", "🌐 Opened Web Page on Galaxy Z Fold8!"),
+                        title: self.tr("🌐 Đã mở trang web trên \(dev)!", "🌐 Opened Web Page on \(dev)!"),
                         subtitle: urlStr,
                         body: "",
                         isOTP: false
@@ -4344,6 +4443,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     }
 
     func pullBrowserUrlFromPhone() {
+        let dev = phoneDeviceName
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             guard let self = self else { return }
             guard let resp = self.sendDaemonCommandSync("GET_BROWSER_URL"),
@@ -4354,15 +4454,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                 if !urlStr.isEmpty, let url = URL(string: urlStr) {
                     NSWorkspace.shared.open(url)
                     self.showFloatingToastBanner(
-                        title: self.tr("📲 Đã mở trang web từ Fold8 lên Mac!", "📲 Opened Fold8 Web Page on Mac!"),
+                        title: self.tr("📲 Đã mở trang web từ \(dev) lên Mac!", "📲 Opened Web Page from \(dev) on Mac!"),
                         subtitle: urlStr,
                         body: "",
                         isOTP: false
                     )
                 } else {
                     self.showFloatingToastBanner(
-                        title: self.tr("Không tìm thấy trang web đang mở trên Fold8", "No Active Web Page Found on Fold8"),
-                        subtitle: self.tr("Mẹo: Bạn cũng có thể bấm Chia sẻ -> 'Mở trên Mac / PC (Samport)' trên Fold8", "Tip: You can also use Share -> 'Mở trên Mac / PC (Samport)' on Fold8"),
+                        title: self.tr("Không tìm thấy trang web đang mở trên \(dev)", "No Active Web Page Found on \(dev)"),
+                        subtitle: self.tr("Mẹo: Bạn cũng có thể bấm Chia sẻ -> 'Open on Mac / PC (Samport)' trên điện thoại", "Tip: You can also use Share -> 'Open on Mac / PC (Samport)' on your phone"),
                         body: "",
                         isOTP: false
                     )
@@ -4386,7 +4486,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
 
         let openAction = UNNotificationAction(
             identifier: "OPEN_ON_FOLD8",
-            title: tr("Mở trên Galaxy Z Fold8", "Open on Galaxy Z Fold8"),
+            title: tr("Mở trên \(phoneDeviceName)", "Open on \(phoneDeviceName)"),
             options: [.foreground]
         )
         let dismissAction = UNNotificationAction(

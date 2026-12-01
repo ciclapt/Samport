@@ -1124,6 +1124,8 @@ class SamportMainWindow(QMainWindow):
         self.phone_caller = ""
         self.phone_media_title = ""
         self.phone_media_artist = ""
+        self.phone_device_name = "Samsung Galaxy"
+        self.phone_is_foldable = False
         self.proximity_lock_enabled = False
         self.has_ever_connected_phone = False
         self.last_phone_seen_ts = 0.0
@@ -1255,7 +1257,7 @@ class SamportMainWindow(QMainWindow):
         is_dex = self.selected_wfd_mode == 2
         self.btn_mode_dex.setStyleSheet(self._pill_tab_style(is_dex, 16))
         self.btn_mode_phone.setStyleSheet(self._pill_tab_style(not is_dex, 16))
-        self.fold_pill.setVisible(not is_dex)
+        self.fold_pill.setVisible((not is_dex) and self.phone_is_foldable)
 
         self.btn_fold_cover.setStyleSheet(self._pill_tab_style(not self.selected_fold_inner, 14))
         self.btn_fold_inner.setStyleSheet(self._pill_tab_style(self.selected_fold_inner, 14))
@@ -1267,9 +1269,9 @@ class SamportMainWindow(QMainWindow):
         if self.wfd_session is not None and self.wfd_session.is_running:
             if self.wfd_session.wfd_mode == 0:
                 self.status_lbl.setText(
-                    tr("Đang chiếu Fold8 (Không dây)", "Phone Mirror (Wireless)")
+                    tr(f"Đang chiếu {self.phone_device_name} (Không dây)", f"Mirroring {self.phone_device_name} (Wireless)")
                     if self.wfd_session.use_wifi_lan
-                    else tr("Đang chiếu Fold8 (Có dây USB-C)", "Phone Mirror (USB-C Wired)")
+                    else tr(f"Đang chiếu {self.phone_device_name} (Có dây USB-C)", f"Mirroring {self.phone_device_name} (USB-C Wired)")
                 )
             else:
                 self.status_lbl.setText(
@@ -1891,20 +1893,22 @@ class SamportMainWindow(QMainWindow):
     def _update_tray_ui(self) -> None:
         if self.tray_icon is None:
             return
+        dev = self.phone_device_name
         if self.phone_battery >= 0:
             bolt = " ⚡" if self.phone_charging else ""
-            self.tray_icon.setToolTip(f"Samport • Galaxy Z Fold8 ({self.phone_battery}%{bolt})")
+            self.tray_icon.setToolTip(f"Samport • {dev} ({self.phone_battery}%{bolt})")
             charge_txt = tr(" (Đang sạc)", " (Charging)") if self.phone_charging else ""
-            self.act_header.setText(f"Galaxy Z Fold8 • Pin {self.phone_battery}%{charge_txt}")
+            batt_word = tr("Pin", "Battery")
+            self.act_header.setText(f"{dev} • {batt_word} {self.phone_battery}%{charge_txt}")
         else:
             self.tray_icon.setToolTip("Samport Continuity Suite")
-            self.act_header.setText(tr("Galaxy Z Fold8 • Chưa kết nối", "Galaxy Z Fold8 • Disconnected"))
+            self.act_header.setText(tr(f"{dev} • Chưa kết nối", f"{dev} • Disconnected"))
 
         if self.phone_media_title:
             artist = f" — {self.phone_media_artist}" if self.phone_media_artist else ""
             self.act_now_playing.setText(f"🎵 {self.phone_media_title}{artist}")
         else:
-            self.act_now_playing.setText(tr("🎵 Điều khiển Nhạc trên Fold8", "🎵 Fold8 Media Controls"))
+            self.act_now_playing.setText(tr(f"🎵 Điều khiển Nhạc trên {dev}", f"🎵 Media Controls ({dev})"))
 
         self.act_hotspot.setChecked(self.phone_hotspot)
         self.act_dnd.setChecked(self.phone_dnd)
@@ -1963,6 +1967,15 @@ class SamportMainWindow(QMainWindow):
         self.phone_media_artist = self._decode_b64_utf8(parts[7])
         pending_notif_b64 = parts[9] if len(parts) >= 10 else ""
         pending_handoff_b64 = parts[10] if len(parts) >= 11 else ""
+        if len(parts) >= 12:
+            dname = self._decode_b64_utf8(parts[11]).strip()
+            if dname:
+                self.phone_device_name = dname
+        if len(parts) >= 13:
+            new_fold = parts[12] == "1"
+            if new_fold != self.phone_is_foldable:
+                self.phone_is_foldable = new_fold
+                self.signals.status_updated.emit()
 
         self.signals.continuity_updated.emit()
 
@@ -1997,8 +2010,8 @@ class SamportMainWindow(QMainWindow):
         if len(self._recent_notif_keys) > 30:
             self._recent_notif_keys.pop(0)
 
-        disp_title = title or app_label or "Galaxy Z Fold8"
-        source_tag = tr("từ Galaxy Z Fold8", "from Galaxy Z Fold8")
+        disp_title = title or app_label or self.phone_device_name
+        source_tag = tr(f"từ {self.phone_device_name}", f"from {self.phone_device_name}")
         if otp:
             cb = QGuiApplication.clipboard()
             if cb is not None:

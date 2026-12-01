@@ -81,6 +81,11 @@ public final class Fold8DeXDaemon {
     private static volatile String sPendingNotifPayload = "";
     private static volatile String sPendingHandoffUrlB64 = "";
     private static volatile boolean sIsRingingFindPhone = false;
+    private static volatile String sDeviceName = "Samsung Galaxy";
+    private static volatile int sIsFoldableDevice = 0;
+    private static volatile int sTxConnectWifiDisplayWithConfig = 33;
+    private static volatile int sTxDisconnectWifiDisplay = 15;
+    private static volatile Object sDisplayManagerService;
     private static final Object sQueueLock = new Object();
     private static final ConcurrentHashMap<String, byte[]> sAppIconCache = new ConcurrentHashMap<>();
     private static final Pattern URL_EXTRACT_PATTERN = Pattern.compile("(https?://[^\\s\"'<>]+)");
@@ -88,6 +93,7 @@ public final class Fold8DeXDaemon {
     public static void main(String[] args) {
         System.out.println("[Fold8DeXDaemon] Starting on UDP :" + DAEMON_PORT + " and TCP :" + TCP_PORT);
         initReflectionHandles();
+        initDeviceProfile();
         startTcpServerThread();
         startContinuityMonitorThread();
 
@@ -165,6 +171,13 @@ public final class Fold8DeXDaemon {
                 Class<?> audioStub = Class.forName("android.media.IAudioService$Stub");
                 sAudioService = audioStub.getMethod("asInterface", IBinder.class).invoke(null, audioBinder);
             }
+            IBinder dispBinder = (IBinder) smClass.getMethod("getService", String.class).invoke(null, "display");
+            if (dispBinder != null) {
+                Class<?> dispStub = Class.forName("android.hardware.display.IDisplayManager$Stub");
+                sDisplayManagerService = dispStub.getMethod("asInterface", IBinder.class).invoke(null, dispBinder);
+                sTxConnectWifiDisplayWithConfig = resolveStubTransaction(dispStub, "TRANSACTION_connectWifiDisplayWithConfig", 33);
+                sTxDisconnectWifiDisplay = resolveStubTransaction(dispStub, "TRANSACTION_disconnectWifiDisplay", 15);
+            }
         } catch (Throwable t) {
             t.printStackTrace();
         }
@@ -172,19 +185,129 @@ public final class Fold8DeXDaemon {
         try {
             Class<?> scClass = Class.forName("android.view.SurfaceControl");
             sSetDisplayPowerModeMethod = scClass.getMethod("setDisplayPowerMode", IBinder.class, int.class);
-            ClassLoader cl = new dalvik.system.PathClassLoader(
-                    "/system/framework/services.jar",
-                    ClassLoader.getSystemClassLoader()
-            );
-            Class<?> dcClass = cl.loadClass("com.android.server.display.DisplayControl");
-            Method loadLib0 = Runtime.class.getDeclaredMethod("loadLibrary0", Class.class, String.class);
-            loadLib0.setAccessible(true);
-            loadLib0.invoke(Runtime.getRuntime(), dcClass, "android_servers");
-            sGetPhysicalDisplayIdsMethod = dcClass.getMethod("getPhysicalDisplayIds");
-            sGetPhysicalDisplayTokenMethod = dcClass.getMethod("getPhysicalDisplayToken", long.class);
+            try {
+                ClassLoader cl = new dalvik.system.PathClassLoader(
+                        "/system/framework/services.jar",
+                        ClassLoader.getSystemClassLoader()
+                );
+                Class<?> dcClass = cl.loadClass("com.android.server.display.DisplayControl");
+                Method loadLib0 = Runtime.class.getDeclaredMethod("loadLibrary0", Class.class, String.class);
+                loadLib0.setAccessible(true);
+                loadLib0.invoke(Runtime.getRuntime(), dcClass, "android_servers");
+                sGetPhysicalDisplayIdsMethod = dcClass.getMethod("getPhysicalDisplayIds");
+                sGetPhysicalDisplayTokenMethod = dcClass.getMethod("getPhysicalDisplayToken", long.class);
+            } catch (Throwable android15Err) {
+                // Fallback for Android 14 / One UI 6.1 where SurfaceControl exposes physical display APIs directly
+                try {
+                    sGetPhysicalDisplayIdsMethod = scClass.getMethod("getPhysicalDisplayIds");
+                    sGetPhysicalDisplayTokenMethod = scClass.getMethod("getPhysicalDisplayToken", long.class);
+                } catch (Throwable ignored) {}
+            }
         } catch (Throwable t) {
             t.printStackTrace();
         }
+    }
+
+    private static int resolveStubTransaction(Class<?> stubClass, String fieldName, int fallback) {
+        try {
+            Field f = stubClass.getDeclaredField(fieldName);
+            f.setAccessible(true);
+            int val = f.getInt(null);
+            if (val > 0) return val;
+        } catch (Throwable ignored) {}
+        return fallback;
+    }
+
+    private static void initDeviceProfile() {
+        try {
+            String name = runShell("settings get global device_name").trim();
+            if (name.isEmpty() || "null".equalsIgnoreCase(name)) {
+                name = runShell("getprop ro.product.vendor.marketname").trim();
+            }
+            if (name.isEmpty() || "null".equalsIgnoreCase(name)) {
+                name = runShell("getprop ro.product.marketname").trim();
+            }
+            if (name.isEmpty() || "null".equalsIgnoreCase(name)) {
+                name = runShell("getprop ro.product.model").trim();
+            }
+            if (!name.isEmpty() && !"null".equalsIgnoreCase(name)) {
+                sDeviceName = name;
+            }
+            String sfDisplays = runShell("dumpsys SurfaceFlinger --display-id 2>/dev/null | grep -c '^Display '").trim();
+            int physCount = 0;
+            try { physCount = Integer.parseInt(sfDisplays); } catch (Throwable ignored) {}
+            if (physCount >= 2) {
+                sIsFoldableDevice = 1;
+            } else {
+                String states = runShell("cmd device_state print-states 2>/dev/null");
+                if (states.contains("CLOSED") && states.contains("OPENED")) {
+                    sIsFoldableDevice = 1;
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static String triggerDisconnectWifiDisplay() {
+        if (sDisplayManagerService != null) {
+            try {
+                Method m = sDisplayManagerService.getClass().getMethod("disconnectWifiDisplay");
+                m.invoke(sDisplayManagerService);
+                return "REFLECT_OK";
+            } catch (Throwable ignored) {}
+        }
+        return runShell("service call display " + sTxDisconnectWifiDisplay);
+    }
+
+    private static String triggerConnectWifiDisplay(String phoneIP, String sinkName, int wfdModeInt) {
+        // 1. Try native Samsung SemWifiDisplayConfig.Builder + IDisplayManager.connectWifiDisplayWithConfig via reflection (One UI 6 / 7 / 8 / 9)
+        if (sDisplayManagerService != null) {
+            try {
+                Class<?> builderCls = Class.forName("android.hardware.display.SemWifiDisplayConfig$Builder");
+                Object builder = builderCls.getDeclaredConstructor().newInstance();
+                Method setAp = null;
+                for (Method m : builderCls.getMethods()) {
+                    if ("setApConnection".equals(m.getName()) && m.getParameterTypes().length == 4) {
+                        setAp = m;
+                        break;
+                    }
+                }
+                if (setAp != null) {
+                    setAp.invoke(builder, phoneIP, "7236", sinkName, "02:11:22:33:44:55");
+                    try { builderCls.getMethod("setMode", int.class).invoke(builder, wfdModeInt); } catch (Throwable ignored) {}
+                    try {
+                        Method addParam = builderCls.getMethod("addParameter", String.class, String.class, String.class);
+                        addParam.invoke(builder, "initparams", "connection-type", "2");
+                        addParam.invoke(builder, "initparams", "mode", String.valueOf(wfdModeInt));
+                        addParam.invoke(builder, "initparams", "frequency", "5180");
+                        addParam.invoke(builder, "initparams", "high_resolution_mode", "true");
+                    } catch (Throwable ignored) {}
+                    Object config = builderCls.getMethod("build").invoke(builder);
+                    for (Method m : sDisplayManagerService.getClass().getMethods()) {
+                        if ("connectWifiDisplayWithConfig".equals(m.getName())) {
+                            Class<?>[] pts = m.getParameterTypes();
+                            Object[] args = new Object[pts.length];
+                            args[0] = config;
+                            for (int i = 1; i < pts.length; i++) {
+                                if (pts[i] == String.class) args[i] = "com.android.shell";
+                                else args[i] = null;
+                            }
+                            m.invoke(sDisplayManagerService, args);
+                            return "REFLECT_OK";
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        // 2. Fallback to dynamically resolved Binder transaction code (One UI 6/7/8/9)
+        String binderCmd = "service call display " + sTxConnectWifiDisplayWithConfig
+                + " i32 1 s16 \"02:11:22:33:44:55\" s16 \""
+                + phoneIP + "\" s16 \"7236\" s16 \"" + sinkName + "\" i32 2 i32 0 i32 " + wfdModeInt + " i32 4 "
+                + "i32 1 s16 \"connection-type\" s16 \"2\" "
+                + "i32 1 s16 \"mode\" s16 \"" + wfdModeInt + "\" "
+                + "i32 1 s16 \"frequency\" s16 \"5180\" "
+                + "i32 1 s16 \"high_resolution_mode\" s16 \"true\" "
+                + "i32 0 i32 0 null";
+        return runShell(binderCmd);
     }
 
     private static void startTcpServerThread() {
@@ -400,19 +523,21 @@ public final class Fold8DeXDaemon {
             runShell("settings put global touch_keyboard 1; settings put global keyboard_dex 1; settings put secure show_ime_with_hard_keyboard 0");
             saveOriginalMusicVolumeIfNeeded();
             writeHighQualityWfdConfig();
-            runShell("service call display 15");
+            triggerDisconnectWifiDisplay();
             try { Thread.sleep(650); } catch (InterruptedException ignored) {}
             if ("0".equals(wfdMode)) {
-                // Phone Mirror mode: apply requested fold screen (Outer cover vs Inner main screen),
+                // Phone Mirror mode: apply requested fold screen (Outer cover vs Inner main screen on foldables),
                 // wake logical Display 0 so SurfaceFlinger & r_submix audio never sleep, then power off physical AMOLED panel (POWER_MODE_OFF = 0).
-                if ("INNER".equals(foldScreenMode)) {
-                    sDeviceStateOverridden = true;
-                    runShell("cmd device_state state 3 >/dev/null 2>&1");
-                    try { Thread.sleep(250); } catch (InterruptedException ignored) {}
-                } else if ("OUTER".equals(foldScreenMode)) {
-                    sDeviceStateOverridden = true;
-                    runShell("cmd device_state state 0 >/dev/null 2>&1");
-                    try { Thread.sleep(250); } catch (InterruptedException ignored) {}
+                if (sIsFoldableDevice == 1) {
+                    if ("INNER".equals(foldScreenMode)) {
+                        sDeviceStateOverridden = true;
+                        runShell("cmd device_state state 3 >/dev/null 2>&1");
+                        try { Thread.sleep(250); } catch (InterruptedException ignored) {}
+                    } else if ("OUTER".equals(foldScreenMode)) {
+                        sDeviceStateOverridden = true;
+                        runShell("cmd device_state state 0 >/dev/null 2>&1");
+                        try { Thread.sleep(250); } catch (InterruptedException ignored) {}
+                    }
                 }
                 runShell("input keyevent 224; wm dismiss-keyguard >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7");
                 try { Thread.sleep(150); } catch (InterruptedException ignored) {}
@@ -422,22 +547,16 @@ public final class Fold8DeXDaemon {
             }
             runShell("settings put global wifi_display_on 1");
             try { Thread.sleep(200); } catch (InterruptedException ignored) {}
-            String sinkName = "0".equals(wfdMode) ? "MacBook Mirror" : "MacBook DeX";
-            String binderCmd = "service call display 33 i32 1 s16 \"02:11:22:33:44:55\" s16 \""
-                    + phoneIP + "\" s16 \"7236\" s16 \"" + sinkName + "\" i32 2 i32 0 i32 " + wfdMode + " i32 4 "
-                    + "i32 1 s16 \"connection-type\" s16 \"2\" "
-                    + "i32 1 s16 \"mode\" s16 \"" + wfdMode + "\" "
-                    + "i32 1 s16 \"frequency\" s16 \"5180\" "
-                    + "i32 1 s16 \"high_resolution_mode\" s16 \"true\" "
-                    + "i32 0 i32 0 null";
-            String res = runShell(binderCmd);
+            String sinkName = "0".equals(wfdMode) ? "Samport Mirror" : "Samport DeX";
+            int wfdModeInt = "0".equals(wfdMode) ? 0 : 2;
+            String res = triggerConnectWifiDisplay(phoneIP, sinkName, wfdModeInt);
             // Turn off wireless debugging notification if it was temporarily turned on for bootstrap
             runShell("settings put global adb_wifi_enabled 0");
             scheduleWfdAudioUnmute("0".equals(wfdMode));
             return "OK:STARTED:" + wfdMode + ":" + res;
         }
         if ("STOP_WFD_DEX".equals(cmd)) {
-            String res = runShell("service call display 15");
+            String res = triggerDisconnectWifiDisplay();
             clearHighQualityWfdConfig();
             restorePhoneBrightnessIfNeeded();
             restoreOriginalMusicVolumeIfNeeded();
@@ -598,7 +717,12 @@ public final class Fold8DeXDaemon {
                     + ":" + encodeBase64Utf8(sMediaTitle) + ":" + encodeBase64Utf8(sMediaArtist)
                     + ":" + sMediaPlaying
                     + ":" + encodeBase64Utf8(notif)
-                    + ":" + (handoff != null ? handoff : "");
+                    + ":" + (handoff != null ? handoff : "")
+                    + ":" + encodeBase64Utf8(sDeviceName)
+                    + ":" + sIsFoldableDevice;
+        }
+        if ("GET_DEVICE_INFO".equals(cmd)) {
+            return "DEVICE_INFO:" + encodeBase64Utf8(sDeviceName) + ":" + sIsFoldableDevice;
         }
         if (cmd.startsWith("PUSH_NOTIF:")) {
             String payload = cmd.substring("PUSH_NOTIF:".length()).trim();
@@ -1241,8 +1365,12 @@ public final class Fold8DeXDaemon {
                 runShell("cmd telecom end-call >/dev/null 2>&1 || input keyevent 6");
                 if (caller != null && !caller.isEmpty() && caller.matches("^[+0-9\\- ]+$")) {
                     String cleanNum = caller.replaceAll("\\s+", "");
+                    boolean isVi = "vi".equalsIgnoreCase(java.util.Locale.getDefault().getLanguage());
+                    String smsText = isVi
+                            ? "Tôi đang bận, tôi sẽ gọi lại cho bạn sau nhé!"
+                            : "I'm busy right now. I'll call you back shortly.";
                     runShell("am start -a android.intent.action.SENDTO -d \"smsto:" + cleanNum
-                            + "\" --es sms_body \"Tôi đang họp, sẽ gọi lại cho bạn ngay sau nhé!\" >/dev/null 2>&1");
+                            + "\" --es sms_body \"" + smsText + "\" >/dev/null 2>&1");
                 }
             }
         }, "SamportCallAction").start();
@@ -1265,7 +1393,7 @@ public final class Fold8DeXDaemon {
 
     private static byte[] captureDisplayPngBytes(int displayId) {
         try {
-            runShell("rm -f /data/local/tmp/samport_sc*.png; /system/bin/screencap -a -p /data/local/tmp/samport_sc.png >/dev/null 2>&1");
+            runShell("rm -f /data/local/tmp/samport_sc*.png; /system/bin/screencap -a -p /data/local/tmp/samport_sc.png >/dev/null 2>&1 || /system/bin/screencap -p /data/local/tmp/samport_sc.png >/dev/null 2>&1");
             File tmpDir = new File("/data/local/tmp");
             File[] files = tmpDir.listFiles();
             File bestFile = null;
@@ -1280,6 +1408,14 @@ public final class Fold8DeXDaemon {
                             bestFile = f;
                         }
                     }
+                }
+            }
+            if (bestFile == null) {
+                runShell("/system/bin/screencap -p /data/local/tmp/samport_sc.png >/dev/null 2>&1");
+                File single = new File("/data/local/tmp/samport_sc.png");
+                if (single.exists() && single.length() > 64) {
+                    bestFile = single;
+                    bestSize = single.length();
                 }
             }
             if (bestFile != null && bestSize > 64) {
