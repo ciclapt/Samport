@@ -1467,7 +1467,7 @@ public final class Fold8DeXDaemon {
                         updateFastSysfsTelemetry();
                         updateZeroForkBinderTelemetry(now);
                     }
-                    Thread.sleep(2500);
+                    Thread.sleep(5000);
                 } catch (Throwable ignored) {
                     try { Thread.sleep(3000); } catch (InterruptedException ignored2) {}
                 }
@@ -1665,16 +1665,13 @@ public final class Fold8DeXDaemon {
     }
 
     private static String detectActivePhoneUrl() {
+        // Zero-fork clipboard URL extraction (avoids heavy `dumpsys activity` forks & broken-pipe stderr noise)
         String clip = getClipboardText();
         if (clip != null && !clip.isEmpty()) {
             Matcher m = URL_EXTRACT_PATTERN.matcher(clip);
             if (m.find()) {
                 return m.group(1);
             }
-        }
-        String hist = runShell("dumpsys activity activities | grep -Eo 'https?://[^ \"<>]+' | head -n 1").trim();
-        if (!hist.isEmpty()) {
-            return hist;
         }
         return "";
     }

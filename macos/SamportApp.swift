@@ -2205,7 +2205,7 @@ final class PhoneMirrorHoverRootView: NSView {
 
 // MARK: - Main Controller & Native DeX / Phone Mirror Window
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     var window: NSWindow!
     var statusLabel: NSTextField!
     var modePillView: NSView!
@@ -2244,6 +2244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     var autoProvisionedSerial: String?
     var usbForwardedSerial: String?
     var lastUdpDiscoveryTime: TimeInterval = 0
+    var lastContinuityPollTime: TimeInterval = 0
     var refreshTimer: Timer?
     var udpTriggerFD: Int32 = -1
     var lastTriggerTimestamp: TimeInterval = 0
@@ -2736,8 +2737,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         _ = runADB(["shell", "pm", "grant", "com.fold8.dex", "android.permission.WRITE_SECURE_SETTINGS"])
         _ = runADB(["shell", "pm", "grant", "com.fold8.dex", "android.permission.POST_NOTIFICATIONS"])
         _ = runADB(["shell", "dumpsys", "deviceidle", "whitelist", "+com.fold8.dex"])
-        _ = runADB(["shell", "appops", "set", "com.fold8.dex", "RUN_IN_BACKGROUND", "allow"])
-        _ = runADB(["shell", "appops", "set", "com.fold8.dex", "RUN_ANY_IN_BACKGROUND", "allow"])
         _ = runADB(["shell", "settings", "put", "global", "adb_allowed_connection_time", "0"])
         ensurePhoneDaemonRunning()
         if launchOnPhone {
@@ -2764,7 +2763,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             } else {
                 self.checkActiveSessionTransportSwitch()
             }
-            self.pollContinuityState()
+            // Adaptive Zero-Drain Continuity Polling:
+            // - Idle (no active mirror, no proximity auto-lock): poll only once every 30s so phone Wi-Fi sleeps deeply in Doze.
+            //   (Real-time notifications & Share-to-Mac links still arrive instantaneously via UDP push on :7237.)
+            // - Active streaming: poll once every 6s.
+            // - Proximity Auto-Lock enabled: poll once every 8s.
+            let now = ProcessInfo.processInfo.systemUptime
+            let interval: TimeInterval = (self.wfdSession != nil) ? 6.0 : (self.proximityAutoLockEnabled ? 8.0 : 30.0)
+            if (now - self.lastContinuityPollTime) >= interval {
+                self.lastContinuityPollTime = now
+                self.pollContinuityState()
+            }
         }
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -3878,10 +3887,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         rebuildMenuBarMenu()
     }
 
+    func menuWillOpen(_ menu: NSMenu) {
+        // Refresh battery/DND/media immediately when user clicks the Menu Bar icon
+        lastContinuityPollTime = ProcessInfo.processInfo.systemUptime
+        pollContinuityState()
+    }
+
     func rebuildMenuBarMenu() {
         guard let item = statusItem else { return }
         let dev = phoneDeviceName
         let menu = NSMenu(title: "Samport Continuity")
+        menu.delegate = self
 
         let header = NSMenuItem(title: tr("\(dev) • Đang chờ kết nối", "\(dev) • Waiting for phone"), action: nil, keyEquivalent: "")
         header.isEnabled = false
@@ -4370,11 +4386,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         let appLabel = decodeBase64UTF8(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
         let title = decodeBase64UTF8(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
         let text = decodeBase64UTF8(parts[2]).trimmingCharacters(in: .whitespacesAndNewlines)
-        let otp = (parts.count >= 4) ? decodeBase64UTF8(parts[3]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
         let pkg = (parts.count >= 5) ? decodeBase64UTF8(parts[4]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
 
         let now = ProcessInfo.processInfo.systemUptime
-        let dedupKey = "\(pkg)|\(appLabel)|\(title)|\(text)|\(otp)"
+        let dedupKey = "\(pkg)|\(appLabel)|\(title)|\(text)"
         if let prev = recentNotificationTimestamps[dedupKey], (now - prev) < 8.0 {
             return
         }
@@ -4383,27 +4398,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
             recentNotificationTimestamps = recentNotificationTimestamps.filter { (now - $0.value) < 15.0 }
         }
 
-        if !otp.isEmpty {
-            lastSyncedPhoneClipboard = otp
-            let pb = NSPasteboard.general
-            pb.clearContents()
-            pb.setString(otp, forType: .string)
-            statusLabel?.stringValue = tr("🔑 Đã tự copy OTP: \(otp)", "🔑 Auto-copied OTP: \(otp)")
-            statusLabel?.textColor = .systemGreen
-        }
-
         // Exact iPhone Mirroring content structure inside macOS native Notification Center:
-        // Title: Sender / Bank / Notification title
-        // Subtitle: App Name • từ <DeviceName> (or OTP auto-copy pill)
+        // Title: Sender / Notification title
+        // Subtitle: App Name • từ <DeviceName>
         // Body: Actual message text
         let dev = phoneDeviceName
         let displayTitle = !title.isEmpty ? title : (appLabel.isEmpty ? dev : appLabel)
         let sourceTag = tr("từ \(dev)", "from \(dev)")
         let displaySubtitle: String
-        if !otp.isEmpty {
-            let appPart = appLabel.isEmpty ? sourceTag : "\(appLabel)"
-            displaySubtitle = tr("🔑 Đã tự copy OTP: \(otp) (⌘V) • \(appPart)", "🔑 OTP Copied: \(otp) (⌘V) • \(appPart)")
-        } else if !appLabel.isEmpty && appLabel.caseInsensitiveCompare(displayTitle) != .orderedSame {
+        if !appLabel.isEmpty && appLabel.caseInsensitiveCompare(displayTitle) != .orderedSame {
             displaySubtitle = "\(appLabel) • \(sourceTag)"
         } else {
             displaySubtitle = sourceTag
@@ -4415,7 +4418,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                 title: displayTitle,
                 subtitle: displaySubtitle,
                 body: text,
-                isOTP: !otp.isEmpty,
+                isOTP: false,
                 appIconPNG: pngData,
                 showPhoneBadge: true,
                 packageName: pkg

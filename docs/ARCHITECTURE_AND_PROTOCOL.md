@@ -229,11 +229,10 @@ Every TCP connection to `:7240` begins with a 4-byte ASCII magic header:
 | `SICO` | APK -> Daemon | `SamportNotificationService` uploads rendered Android app launcher icon PNGs (`pkgLen` + `pkg` + `pngLen` + `pngBytes`) into the daemon's in-memory `sAppIconCache` (up to 80 packages). |
 | `GICO` | Phone -> Desktop | Desktop fetches the cached real Android app icon PNG by package name and attaches it as a `UNNotificationAttachment` to macOS native notifications (`UNUserNotificationCenter`). |
 
-### 8.2 Native Notification Sync & Auto-OTP Pipeline
+### 8.2 Native Notification Sync Pipeline
 1. `SamportNotificationService` (`NotificationListenerService`, auto-granted via `cmd notification allow_listener`) receives `onNotificationPosted`.
-2. It uploads the source app's rendered launcher icon PNG once via `SICO`, formats the payload (`pkg|appName|title|body|otp`), and queues it via `PUSH_NOTIF:`.
-3. On macOS, `SamportApp.swift` fetches the real app icon via `GICO`, writes it to a temporary PNG attachment, and delivers a single unified native **`UNUserNotificationCenter`** notification (iPhone-Mirroring title/subtitle/body hierarchy; clicking the notification sends `OPEN_APP:<base64Pkg>` to launch that app on the phone).
-4. If an OTP code (4–8 digits matched against OTP/verification keywords) is detected, Samport automatically copies the OTP straight to the desktop clipboard.
+2. It uploads the source app's rendered launcher icon PNG once via `SICO`, formats the payload (`appName:title:body::pkg`), and pushes it immediately over UDP `:7237` (and queues via `PUSH_NOTIF:`).
+3. On macOS, `SamportApp.swift` fetches the real app icon via `GICO`, attaches it as a `UNNotificationAttachment`, and delivers a single unified native **`UNUserNotificationCenter`** notification (iPhone-Mirroring title/subtitle/body hierarchy; clicking the notification sends `OPEN_APP:<base64Pkg>` to launch that app on the phone).
 
 ### 8.3 Zero-Fork Thermal & Battery Engineering (`0.0%` Idle CPU)
 Earlier prototypes polled Android state by spawning `dumpsys` child shells every few seconds, which could warm the phone during idle periods. `Fold8DeXDaemon` eliminates shell-fork overhead:

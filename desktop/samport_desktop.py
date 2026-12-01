@@ -2126,10 +2126,9 @@ class SamportMainWindow(QMainWindow):
         app_label = self._decode_b64_utf8(parts[0]).strip()
         title = self._decode_b64_utf8(parts[1]).strip()
         text = self._decode_b64_utf8(parts[2]).strip()
-        otp = self._decode_b64_utf8(parts[3]).strip() if len(parts) >= 4 else ""
         pkg = self._decode_b64_utf8(parts[4]).strip() if len(parts) >= 5 else ""
 
-        dedup_key = f"{pkg}|{app_label}|{title}|{text}|{otp}"
+        dedup_key = f"{pkg}|{app_label}|{title}|{text}"
         if dedup_key in self._recent_notif_keys:
             return
         self._recent_notif_keys.append(dedup_key)
@@ -2138,16 +2137,8 @@ class SamportMainWindow(QMainWindow):
 
         disp_title = title or app_label or self.phone_device_name
         source_tag = tr(f"từ {self.phone_device_name}", f"from {self.phone_device_name}")
-        if otp:
-            cb = QGuiApplication.clipboard()
-            if cb is not None:
-                cb.setText(otp)
-            self.status_lbl.setText(tr(f"🔑 Đã tự copy OTP: {otp}", f"🔑 Auto-copied OTP: {otp}"))
-            sub = tr(f"🔑 Đã tự copy OTP: {otp} (Ctrl+V) • {app_label or source_tag}", f"🔑 OTP Copied: {otp} (Ctrl+V) • {app_label or source_tag}")
-            self._show_tray_toast(disp_title, f"{sub}\n{text}" if text else sub)
-        else:
-            sub = f"{app_label} • {source_tag}" if (app_label and app_label.lower() != disp_title.lower()) else source_tag
-            self._show_tray_toast(disp_title, f"{sub}\n{text}" if text else sub)
+        sub = f"{app_label} • {source_tag}" if (app_label and app_label.lower() != disp_title.lower()) else source_tag
+        self._show_tray_toast(disp_title, f"{sub}\n{text}" if text else sub)
 
     def _process_incoming_handoff_url(self, b64_url: str) -> None:
         url = self._decode_b64_utf8(b64_url).strip()
