@@ -8,7 +8,6 @@ import android.graphics.PixelFormat;
 import android.graphics.RadialGradient;
 import android.graphics.RectF;
 import android.graphics.Shader;
-import android.graphics.Typeface;
 import android.os.IBinder;
 import android.os.SystemClock;
 import android.util.Base64;
@@ -1240,7 +1239,7 @@ public final class Fold8DeXDaemon {
 
         Paint letterP = new Paint(Paint.ANTI_ALIAS_FLAG);
         letterP.setColor(Color.parseColor("#38BDF8"));
-        letterP.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        letterP.setFakeBoldText(true);
         letterP.setTextSize(iconSize * 0.58f);
         letterP.setTextAlign(Paint.Align.CENTER);
         Paint.FontMetrics fmIcon = letterP.getFontMetrics();
@@ -1250,7 +1249,6 @@ public final class Fold8DeXDaemon {
         String badgeStr = isVi ? "Đang kết nối với máy tính" : "Connected to Mac / PC";
         Paint badgeTextP = new Paint(Paint.ANTI_ALIAS_FLAG);
         badgeTextP.setColor(Color.parseColor("#BAE6FD"));
-        badgeTextP.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         badgeTextP.setTextSize(minDim * 0.034f);
         float badgeTextW = badgeTextP.measureText(badgeStr);
         float dotR = minDim * 0.011f;
@@ -1281,7 +1279,7 @@ public final class Fold8DeXDaemon {
         // 4. Headline & subtitle
         Paint titleP = new Paint(Paint.ANTI_ALIAS_FLAG);
         titleP.setColor(Color.WHITE);
-        titleP.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        titleP.setFakeBoldText(true);
         titleP.setTextSize(minDim * 0.056f);
         titleP.setTextAlign(Paint.Align.CENTER);
         float titleY = badgeY + minDim * 0.14f;
@@ -1295,7 +1293,6 @@ public final class Fold8DeXDaemon {
 
         Paint subP = new Paint(Paint.ANTI_ALIAS_FLAG);
         subP.setColor(Color.parseColor("#94A3B8"));
-        subP.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
         subP.setTextSize(minDim * 0.034f);
         subP.setTextAlign(Paint.Align.CENTER);
         String hintStr = isVi
@@ -1320,7 +1317,7 @@ public final class Fold8DeXDaemon {
 
         Paint btnTxt = new Paint(Paint.ANTI_ALIAS_FLAG);
         btnTxt.setColor(Color.WHITE);
-        btnTxt.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        btnTxt.setFakeBoldText(true);
         btnTxt.setTextSize(minDim * 0.044f);
         btnTxt.setTextAlign(Paint.Align.CENTER);
         Paint.FontMetrics fmBtn = btnTxt.getFontMetrics();
