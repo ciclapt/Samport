@@ -2040,6 +2040,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     var phoneApkReachable = false
     var phoneDaemonAlive = false
     var autoProvisionedSerial: String?
+    var usbForwardedSerial: String?
+    var lastUdpDiscoveryTime: TimeInterval = 0
     var refreshTimer: Timer?
     var udpTriggerFD: Int32 = -1
     var lastTriggerTimestamp: TimeInterval = 0
@@ -2526,7 +2528,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         startMacUdpTriggerListener()
         refreshStatus()
         pollContinuityState()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             if self.wfdSession == nil {
                 self.refreshStatus()
@@ -2980,20 +2982,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
 
     func refreshStatus() {
         DispatchQueue.global(qos: .utility).async {
-            let udpProbe = self.probePhoneAPKOverUDP()
-            let res = self.runController(["status", "--json"])
-            guard let data = res.out.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return
-            }
-            let connected = (obj["connected"] as? Bool) ?? false
-
-            if connected, let dev = obj["selected_device"] as? [String: Any],
-               let serial = dev["serial"] as? String, !serial.isEmpty,
-               self.autoProvisionedSerial != serial {
-                self.autoProvisionedSerial = serial
+            let now = ProcessInfo.processInfo.systemUptime
+            let usbSerial = self.detectPhysicalUSBCableSerial()
+            if let serial = usbSerial {
                 self.activeSerial = serial
-                self.provisionPhoneAppAndDaemon(launchOnPhone: true)
+                if self.autoProvisionedSerial != serial {
+                    self.autoProvisionedSerial = serial
+                    self.provisionPhoneAppAndDaemon(launchOnPhone: true)
+                }
+                if self.usbForwardedSerial != serial {
+                    _ = self.runADB(["forward", "tcp:7240", "tcp:7240"])
+                    self.usbForwardedSerial = serial
+                }
+            } else {
+                self.activeSerial = nil
+                self.usbForwardedSerial = nil
+            }
+
+            // Only broadcast UDP discovery if we don't have a live phone IP or once every 12s
+            var udpProbe: (ip: String, hasPerm: Bool, daemonAlive: Bool)? = nil
+            if self.activeWifiIP == nil || (now - self.lastUdpDiscoveryTime) >= 12.0 {
+                self.lastUdpDiscoveryTime = now
+                udpProbe = self.probePhoneAPKOverUDP()
             }
 
             DispatchQueue.main.async {
@@ -3003,19 +3013,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                     if !probe.ip.isEmpty {
                         self.activeWifiIP = probe.ip
                     }
-                } else {
-                    self.phoneApkReachable = false
-                }
-
-                if connected, let dev = obj["selected_device"] as? [String: Any] {
-                    let serial = (dev["serial"] as? String) ?? ""
-                    let wifiIp = (obj["wifi_ip"] as? String) ?? (self.activeWifiIP ?? "")
-                    self.activeSerial = serial
-                    if !wifiIp.isEmpty {
-                        self.activeWifiIP = wifiIp
-                    }
-                } else {
-                    self.activeSerial = nil
                 }
                 self.updateToggleUI()
             }
@@ -3965,7 +3962,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                 if self.activeSerial != usbSerial {
                     self.activeSerial = usbSerial
                 }
-                _ = self.runADB(["forward", "tcp:7240", "tcp:7240"])
+                if self.usbForwardedSerial != usbSerial {
+                    _ = self.runADB(["forward", "tcp:7240", "tcp:7240"])
+                    self.usbForwardedSerial = usbSerial
+                }
             }
 
             let now = ProcessInfo.processInfo.systemUptime

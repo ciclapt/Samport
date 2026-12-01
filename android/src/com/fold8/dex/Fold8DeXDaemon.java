@@ -86,6 +86,10 @@ public final class Fold8DeXDaemon {
     private static volatile int sTxConnectWifiDisplayWithConfig = 33;
     private static volatile int sTxDisconnectWifiDisplay = 15;
     private static volatile Object sDisplayManagerService;
+    private static volatile Object sNotificationManager;
+    private static volatile Object sTelecomService;
+    private static volatile long sLastClientPollTime = 0L;
+    private static volatile long sLastMediaShellPollTime = 0L;
     private static final Object sQueueLock = new Object();
     private static final ConcurrentHashMap<String, byte[]> sAppIconCache = new ConcurrentHashMap<>();
     private static final Pattern URL_EXTRACT_PATTERN = Pattern.compile("(https?://[^\\s\"'<>]+)");
@@ -177,6 +181,16 @@ public final class Fold8DeXDaemon {
                 sDisplayManagerService = dispStub.getMethod("asInterface", IBinder.class).invoke(null, dispBinder);
                 sTxConnectWifiDisplayWithConfig = resolveStubTransaction(dispStub, "TRANSACTION_connectWifiDisplayWithConfig", 33);
                 sTxDisconnectWifiDisplay = resolveStubTransaction(dispStub, "TRANSACTION_disconnectWifiDisplay", 15);
+            }
+            IBinder notifBinder = (IBinder) smClass.getMethod("getService", String.class).invoke(null, "notification");
+            if (notifBinder != null) {
+                Class<?> notifStub = Class.forName("android.app.INotificationManager$Stub");
+                sNotificationManager = notifStub.getMethod("asInterface", IBinder.class).invoke(null, notifBinder);
+            }
+            IBinder telecomBinder = (IBinder) smClass.getMethod("getService", String.class).invoke(null, "telecom");
+            if (telecomBinder != null) {
+                Class<?> telecomStub = Class.forName("com.android.internal.telecom.ITelecomService$Stub");
+                sTelecomService = telecomStub.getMethod("asInterface", IBinder.class).invoke(null, telecomBinder);
             }
         } catch (Throwable t) {
             t.printStackTrace();
@@ -704,6 +718,8 @@ public final class Fold8DeXDaemon {
             return "OK:COMMITTED";
         }
         if ("GET_CONTINUITY_STATE".equals(cmd)) {
+            sLastClientPollTime = System.currentTimeMillis();
+            updateFastSysfsTelemetry();
             String notif;
             String handoff;
             synchronized (sQueueLock) {
@@ -768,6 +784,7 @@ public final class Fold8DeXDaemon {
             else if ("VOL_UP".equals(action)) kc = 24;
             else if ("VOL_DOWN".equals(action)) kc = 25;
             sendKeyTapOnDisplay(0, kc, 0);
+            sLastMediaShellPollTime = 0L; // Trigger immediate track title refresh on next poll
             return "OK:MEDIA_CTRL:" + action;
         }
         if (cmd.startsWith("CALL_ACTION:")) {
@@ -1199,21 +1216,21 @@ public final class Fold8DeXDaemon {
     private static void startContinuityMonitorThread() {
         Thread t = new Thread(() -> {
             try {
-                // Auto-grant NotificationListenerService permission to Samport APK
+                // Auto-grant NotificationListenerService permission once on startup
                 runShell("cmd notification allow_listener com.fold8.dex/com.fold8.dex.SamportNotificationService >/dev/null 2>&1");
             } catch (Throwable ignored) {}
 
-            int tick = 0;
             while (true) {
                 try {
-                    updateFastSysfsTelemetry();
-                    if (tick % 2 == 0) {
-                        updateDndAndCallAndMediaTelemetry();
+                    long now = System.currentTimeMillis();
+                    // Zero-CPU Idle Sleep: when no Mac/PC has polled in the last 12 seconds, do ZERO work!
+                    if (sLastClientPollTime > 0L && (now - sLastClientPollTime) <= 12000L) {
+                        updateFastSysfsTelemetry();
+                        updateZeroForkBinderTelemetry(now);
                     }
-                    tick++;
-                    Thread.sleep(1500);
+                    Thread.sleep(2500);
                 } catch (Throwable ignored) {
-                    try { Thread.sleep(2000); } catch (InterruptedException ignored2) {}
+                    try { Thread.sleep(3000); } catch (InterruptedException ignored2) {}
                 }
             }
         }, "SamportContinuityMonitor");
@@ -1250,59 +1267,91 @@ public final class Fold8DeXDaemon {
         sHotspotActive = apUp ? 1 : 0;
     }
 
-    private static void updateDndAndCallAndMediaTelemetry() {
-        try {
-            String zen = runShell("settings get global zen_mode").trim();
-            if (!zen.isEmpty()) {
-                int z = Integer.parseInt(zen);
-                sDndActive = (z > 0) ? 1 : 0;
-            }
-        } catch (Throwable ignored) {}
-
-        try {
-            String callOut = runShell("dumpsys telephony.registry | grep -E 'mCallState=|mCallIncomingNumber=' | head -n 4");
-            int foundState = 0;
-            String foundNum = "";
-            for (String token : callOut.split("\\s+")) {
-                if (token.startsWith("mCallState=")) {
-                    try {
-                        int st = Integer.parseInt(token.substring("mCallState=".length()).trim());
-                        if (st > foundState) foundState = st;
-                    } catch (Throwable ignored) {}
-                } else if (token.startsWith("mCallIncomingNumber=")) {
-                    String num = token.substring("mCallIncomingNumber=".length()).trim();
-                    if (!num.isEmpty()) foundNum = num;
+    /**
+     * Zero-fork in-process Binder reflection telemetry (0 shell forks, ~0.0% CPU):
+     * - DND via INotificationManager.getZenMode()
+     * - Incoming call via ITelecomService.isRinging() (only queries caller number if actually ringing)
+     * - Media via IAudioService.isMusicActive() (only refreshes track metadata when audio is actively playing, max once per 12s)
+     */
+    private static void updateZeroForkBinderTelemetry(long nowMs) {
+        // 1. Do Not Disturb (0 forks)
+        if (sNotificationManager != null) {
+            try {
+                Method m = sNotificationManager.getClass().getMethod("getZenMode");
+                Object res = m.invoke(sNotificationManager);
+                if (res instanceof Integer) {
+                    sDndActive = (((Integer) res) > 0) ? 1 : 0;
                 }
-            }
-            sCallState = foundState;
-            if (foundState == 1) {
-                sCallerNumber = foundNum.isEmpty() ? "Cuộc gọi đến (Fold8)" : foundNum;
-            } else if (foundState == 0) {
-                sCallerNumber = "";
-            }
-        } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {}
+        }
 
-        try {
-            String mediaOut = runShell("dumpsys media_session | grep -E 'state=PlaybackState|description=' | head -n 6");
-            int playing = 0;
-            if (mediaOut.contains("state=3") || mediaOut.contains("state=PLAYING")) {
-                playing = 1;
+        // 2. Incoming Call State (0 forks while idle; only reads caller ID when phone is actually ringing)
+        boolean ringing = false;
+        if (sTelecomService != null) {
+            try {
+                for (Method m : sTelecomService.getClass().getMethods()) {
+                    if ("isRinging".equals(m.getName())) {
+                        Class<?>[] pts = m.getParameterTypes();
+                        Object res = (pts.length == 1 && pts[0] == String.class)
+                                ? m.invoke(sTelecomService, "com.android.shell")
+                                : (pts.length == 0 ? m.invoke(sTelecomService) : null);
+                        if (res instanceof Boolean) {
+                            ringing = (Boolean) res;
+                            break;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (ringing) {
+            if (sCallState != 1) {
+                String foundNum = "";
+                try {
+                    String callOut = runShell("dumpsys telephony.registry | grep -E 'mCallIncomingNumber=' | head -n 2");
+                    for (String token : callOut.split("\\s+")) {
+                        if (token.startsWith("mCallIncomingNumber=")) {
+                            String num = token.substring("mCallIncomingNumber=".length()).trim();
+                            if (!num.isEmpty()) { foundNum = num; break; }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                sCallerNumber = foundNum;
             }
-            String title = "";
-            String artist = "";
-            int descIdx = mediaOut.indexOf("description=");
-            if (descIdx >= 0) {
-                String sub = mediaOut.substring(descIdx + "description=".length()).trim();
-                String[] parts = sub.split(",");
-                if (parts.length >= 1) title = parts[0].trim();
-                if (parts.length >= 2) artist = parts[1].trim();
-            }
-            sMediaPlaying = playing;
-            if (!title.isEmpty() && !"null".equalsIgnoreCase(title)) {
-                sMediaTitle = title;
-                sMediaArtist = (!"null".equalsIgnoreCase(artist)) ? artist : "";
-            }
-        } catch (Throwable ignored) {}
+            sCallState = 1;
+        } else {
+            sCallState = 0;
+            sCallerNumber = "";
+        }
+
+        // 3. Music Playing & Metadata (0 forks when no audio is playing; throttled to 12s when playing)
+        boolean musicActive = false;
+        if (sAudioService != null) {
+            try {
+                Method m = sAudioService.getClass().getMethod("isMusicActive");
+                Object res = m.invoke(sAudioService);
+                if (res instanceof Boolean) {
+                    musicActive = (Boolean) res;
+                }
+            } catch (Throwable ignored) {}
+        }
+        sMediaPlaying = musicActive ? 1 : 0;
+        if (musicActive && (nowMs - sLastMediaShellPollTime) >= 12000L) {
+            sLastMediaShellPollTime = nowMs;
+            try {
+                String mediaOut = runShell("dumpsys media_session | grep -E 'description=' | head -n 2");
+                int descIdx = mediaOut.indexOf("description=");
+                if (descIdx >= 0) {
+                    String sub = mediaOut.substring(descIdx + "description=".length()).trim();
+                    String[] parts = sub.split(",");
+                    String title = (parts.length >= 1) ? parts[0].trim() : "";
+                    String artist = (parts.length >= 2) ? parts[1].trim() : "";
+                    if (!title.isEmpty() && !"null".equalsIgnoreCase(title)) {
+                        sMediaTitle = title;
+                        sMediaArtist = (!"null".equalsIgnoreCase(artist)) ? artist : "";
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
     }
 
     private static void setWifiHotspotEnabled(boolean enable) {
