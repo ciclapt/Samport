@@ -2655,20 +2655,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         if targetPort <= 0 {
             targetPort = discoverBonjourAdbTlsPort(forIP: phoneIP)
         }
+        var daemonBootstrapped = false
         if targetPort > 0 {
             let target = "\(phoneIP):\(targetPort)"
             let prevSerial = activeSerial
             activeSerial = nil
-            _ = runADB(["connect", target])
-            activeSerial = target
-            ensurePhoneDaemonRunning()
-            _ = runADB(["shell", "settings", "put", "global", "adb_wifi_enabled", "0"])
+            var connOut = runADB(["connect", target])
+            if !connOut.lowercased().contains("connected to") {
+                // macOS sleep/Wi-Fi roaming can leave the background adb server with a stale route ("No route to host").
+                // Restart the adb server once and retry immediately.
+                _ = runADB(["kill-server"])
+                Thread.sleep(forTimeInterval: 0.35)
+                connOut = runADB(["connect", target])
+            }
+            if connOut.lowercased().contains("connected to") {
+                activeSerial = target
+                ensurePhoneDaemonRunning()
+                _ = runADB(["shell", "settings", "put", "global", "adb_wifi_enabled", "0"])
+                _ = runADB(["disconnect", target])
+                daemonBootstrapped = true
+            }
             activeSerial = prevSerial
+        }
+        if !daemonBootstrapped {
+            // Double-check if daemon is already listening directly on TCP :7240
+            let pingFD = connectTCPSocket(host: phoneIP, port: 7240, timeoutSec: 2)
+            if pingFD >= 0 {
+                close(pingFD)
+                daemonBootstrapped = true
+            }
         }
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.activeWifiIP = phoneIP
-            self.sendUDPToPhoneAPK(phoneIP: phoneIP, message: "MAC_REQUEST_START:\(self.selectedWfdMode)")
+            if daemonBootstrapped {
+                self.openDeXDisplayWindow(useWifiLAN: true, phoneIP: phoneIP, fps: 60, alreadyTriggeredOnPhone: false)
+                self.updateToggleUI()
+            } else {
+                self.sendUDPToPhoneAPK(phoneIP: phoneIP, message: "MAC_REQUEST_START:\(self.selectedWfdMode)")
+            }
         }
     }
 
@@ -2711,6 +2736,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         _ = runADB(["shell", "pm", "grant", "com.fold8.dex", "android.permission.WRITE_SECURE_SETTINGS"])
         _ = runADB(["shell", "pm", "grant", "com.fold8.dex", "android.permission.POST_NOTIFICATIONS"])
         _ = runADB(["shell", "dumpsys", "deviceidle", "whitelist", "+com.fold8.dex"])
+        _ = runADB(["shell", "appops", "set", "com.fold8.dex", "RUN_IN_BACKGROUND", "allow"])
+        _ = runADB(["shell", "appops", "set", "com.fold8.dex", "RUN_ANY_IN_BACKGROUND", "allow"])
         _ = runADB(["shell", "settings", "put", "global", "adb_allowed_connection_time", "0"])
         ensurePhoneDaemonRunning()
         if launchOnPhone {
