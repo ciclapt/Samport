@@ -1732,6 +1732,37 @@ final class WFDSinkSession {
 // MARK: - iPhone-Mirroring-Style Auto-Hiding Hover Titlebar Container (Phone Mirror Mode Only)
 
 final class PhoneMirrorHoverHeaderView: NSView {
+    private let effectView = NSVisualEffectView()
+    private let bottomHairline = NSView()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+
+        effectView.material = .hudWindow
+        effectView.blendingMode = .withinWindow
+        effectView.state = .active
+        effectView.autoresizingMask = [.width, .height]
+        effectView.frame = bounds
+        addSubview(effectView)
+
+        bottomHairline.wantsLayer = true
+        bottomHairline.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        bottomHairline.autoresizingMask = [.width, .maxYMargin]
+        bottomHairline.frame = NSRect(x: 0, y: 0, width: bounds.width, height: 1.0)
+        addSubview(bottomHairline)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        effectView.frame = bounds
+        bottomHairline.frame = NSRect(x: 0, y: 0, width: bounds.width, height: 1.0)
+    }
+
     override func mouseDown(with event: NSEvent) {
         window?.performDrag(with: event)
     }
@@ -1742,6 +1773,7 @@ final class PhoneMirrorHoverRootView: NSView {
     private var trackingArea: NSTrackingArea?
     private var isChromeVisible = false
     private var hoverWatchTimer: Timer?
+    private var animationToken: Int = 0
     private let headerHeight: CGFloat = 34.0
 
     override init(frame frameRect: NSRect) {
@@ -1753,8 +1785,6 @@ final class PhoneMirrorHoverRootView: NSView {
         layer?.borderWidth = 1.0
         layer?.borderColor = NSColor(calibratedWhite: 0.36, alpha: 0.52).cgColor
 
-        hoverHeaderView.wantsLayer = true
-        hoverHeaderView.layer?.backgroundColor = NSColor(calibratedRed: 10.0/255.0, green: 14.0/255.0, blue: 32.0/255.0, alpha: 0.84).cgColor
         hoverHeaderView.alphaValue = 0.0
         hoverHeaderView.isHidden = true
     }
@@ -1822,14 +1852,46 @@ final class PhoneMirrorHoverRootView: NSView {
         return distFromTop >= -2.0 && distFromTop <= 42.0
     }
 
+    private func animateLayerSlide(layer: CALayer?, fromY: CGFloat, toY: CGFloat, show: Bool) {
+        guard let layer = layer else { return }
+        layer.removeAnimation(forKey: "samportHoverSlide")
+        let fromTransform = CATransform3DMakeTranslation(0, fromY, 0)
+        let toTransform = CATransform3DMakeTranslation(0, toY, 0)
+        layer.transform = toTransform
+
+        if show {
+            let spring = CASpringAnimation(keyPath: "transform")
+            spring.fromValue = NSValue(caTransform3D: fromTransform)
+            spring.toValue = NSValue(caTransform3D: toTransform)
+            spring.mass = 1.0
+            spring.stiffness = 320.0
+            spring.damping = 26.0
+            spring.initialVelocity = 1.5
+            spring.duration = spring.settlingDuration
+            layer.add(spring, forKey: "samportHoverSlide")
+        } else {
+            let anim = CABasicAnimation(keyPath: "transform")
+            anim.fromValue = NSValue(caTransform3D: fromTransform)
+            anim.toValue = NSValue(caTransform3D: toTransform)
+            anim.duration = 0.22
+            anim.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.2, 1.0)
+            layer.add(anim, forKey: "samportHoverSlide")
+        }
+    }
+
     func setTrafficLightsVisible(_ visible: Bool, animated: Bool) {
         if isChromeVisible == visible && animated { return }
         isChromeVisible = visible
+        animationToken += 1
+        let token = animationToken
         let buttons = trafficLightButtons()
 
         if visible {
             hoverHeaderView.isHidden = false
-            for btn in buttons { btn.isHidden = false }
+            for btn in buttons {
+                btn.wantsLayer = true
+                btn.isHidden = false
+            }
             if hoverWatchTimer == nil {
                 hoverWatchTimer = Timer.scheduledTimer(withTimeInterval: 0.14, repeats: true) { [weak self] _ in
                     guard let self = self else { return }
@@ -1843,24 +1905,50 @@ final class PhoneMirrorHoverRootView: NSView {
             hoverWatchTimer = nil
         }
 
+        let headerHiddenY: CGFloat = headerHeight
+
         if animated {
+            animateLayerSlide(
+                layer: hoverHeaderView.layer,
+                fromY: visible ? headerHiddenY : 0.0,
+                toY: visible ? 0.0 : headerHiddenY,
+                show: visible
+            )
+            for btn in buttons {
+                let sign: CGFloat = (btn.superview?.isFlipped ?? false) ? -1.0 : 1.0
+                let offset = sign * 14.0
+                animateLayerSlide(
+                    layer: btn.layer,
+                    fromY: visible ? offset : 0.0,
+                    toY: visible ? 0.0 : offset,
+                    show: visible
+                )
+            }
+
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = visible ? 0.14 : 0.18
+                ctx.duration = visible ? 0.22 : 0.20
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
                 self.hoverHeaderView.animator().alphaValue = visible ? 1.0 : 0.0
                 for btn in buttons {
                     btn.animator().alphaValue = visible ? 1.0 : 0.0
                 }
             }, completionHandler: { [weak self] in
-                guard let self = self, !self.isChromeVisible else { return }
+                guard let self = self, self.animationToken == token, !self.isChromeVisible else { return }
                 self.hoverHeaderView.isHidden = true
                 for btn in self.trafficLightButtons() {
                     btn.isHidden = true
                 }
             })
         } else {
+            hoverHeaderView.layer?.removeAnimation(forKey: "samportHoverSlide")
+            hoverHeaderView.layer?.transform = visible ? CATransform3DIdentity : CATransform3DMakeTranslation(0, headerHiddenY, 0)
             hoverHeaderView.alphaValue = visible ? 1.0 : 0.0
             hoverHeaderView.isHidden = !visible
             for btn in buttons {
+                btn.wantsLayer = true
+                let sign: CGFloat = (btn.superview?.isFlipped ?? false) ? -1.0 : 1.0
+                btn.layer?.removeAnimation(forKey: "samportHoverSlide")
+                btn.layer?.transform = visible ? CATransform3DIdentity : CATransform3DMakeTranslation(0, sign * 14.0, 0)
                 btn.alphaValue = visible ? 1.0 : 0.0
                 btn.isHidden = !visible
             }
