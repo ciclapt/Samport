@@ -113,7 +113,7 @@ public final class Fold8DeXDaemon {
     }
 
     // Samport Continuity Suite volatile telemetry & queues
-    private static volatile int sBatteryPct = 100;
+    private static volatile int sBatteryPct = -1;
     private static volatile int sIsCharging = 0;
     private static volatile int sDndActive = 0;
     private static volatile int sHotspotActive = 0;
@@ -132,6 +132,11 @@ public final class Fold8DeXDaemon {
     private static volatile Object sDisplayManagerService;
     private static volatile Object sNotificationManager;
     private static volatile Object sTelecomService;
+    private static volatile Object sBatteryPropertiesRegistrar;
+    private static volatile Method sBatteryGetPropertyMethod;
+    private static volatile Class<?> sBatteryPropertyClass;
+    private static volatile Method sBatteryPropertyGetLongMethod;
+    private static volatile long sLastBatteryDumpsysTime = 0L;
     private static volatile long sLastClientPollTime = 0L;
     private static volatile long sLastMediaShellPollTime = 0L;
     private static final Object sQueueLock = new Object();
@@ -142,6 +147,7 @@ public final class Fold8DeXDaemon {
         System.out.println("[Fold8DeXDaemon] Starting on UDP :" + DAEMON_PORT + " and TCP :" + TCP_PORT);
         initReflectionHandles();
         initDeviceProfile();
+        updateFastSysfsTelemetry();
         ensurePhysicalTouchNotStuckOff();
         startTcpServerThread();
         startContinuityMonitorThread();
@@ -238,6 +244,16 @@ public final class Fold8DeXDaemon {
                 Class<?> telecomStub = Class.forName("com.android.internal.telecom.ITelecomService$Stub");
                 sTelecomService = telecomStub.getMethod("asInterface", IBinder.class).invoke(null, telecomBinder);
             }
+            try {
+                IBinder battBinder = (IBinder) smClass.getMethod("getService", String.class).invoke(null, "batteryproperties");
+                if (battBinder != null) {
+                    Class<?> battStub = Class.forName("android.os.IBatteryPropertiesRegistrar$Stub");
+                    sBatteryPropertiesRegistrar = battStub.getMethod("asInterface", IBinder.class).invoke(null, battBinder);
+                    sBatteryPropertyClass = Class.forName("android.os.BatteryProperty");
+                    sBatteryGetPropertyMethod = sBatteryPropertiesRegistrar.getClass().getMethod("getProperty", int.class, sBatteryPropertyClass);
+                    sBatteryPropertyGetLongMethod = sBatteryPropertyClass.getMethod("getLong");
+                }
+            } catch (Throwable ignored) {}
             try {
                 IBinder semInputBinder = (IBinder) smClass.getMethod("getService", String.class).invoke(null, "SemInputDeviceManagerService");
                 if (semInputBinder != null) {
@@ -631,9 +647,13 @@ public final class Fold8DeXDaemon {
             String phoneIP = arg;
             String wfdMode = "2"; // Default: 2 = Samsung DeX, 0 = Phone Mirror (iPhone Mirroring style)
             String foldScreenMode = ""; // Optional: "INNER" (state 3) or "OUTER" (state 0)
+            int reqWidth = 1920;
+            int reqHeight = 1080;
+            boolean isWifiTransport = false;
             String[] startParts = arg.split(":");
             if (startParts.length >= 1) {
                 phoneIP = startParts[0].trim();
+                isWifiTransport = !"127.0.0.1".equals(phoneIP);
             }
             if (startParts.length >= 2) {
                 String m = startParts[1].trim();
@@ -641,13 +661,33 @@ public final class Fold8DeXDaemon {
                     wfdMode = m;
                 }
             }
-            if (startParts.length >= 3) {
-                foldScreenMode = startParts[2].trim().toUpperCase();
+            for (int i = 2; i < startParts.length; i++) {
+                String tok = startParts[i].trim().toUpperCase();
+                if ("INNER".equals(tok) || "OUTER".equals(tok)) {
+                    foldScreenMode = tok;
+                } else if ("WIFI".equals(tok)) {
+                    isWifiTransport = true;
+                } else if ("USB".equals(tok)) {
+                    isWifiTransport = false;
+                } else if (tok.contains("X")) {
+                    String[] dims = tok.split("X");
+                    if (dims.length == 2) {
+                        try {
+                            int tw = Integer.parseInt(dims[0].trim());
+                            int th = Integer.parseInt(dims[1].trim());
+                            if (tw >= 1280 && tw <= 3840 && th >= 720 && th <= 2160) {
+                                reqWidth = tw;
+                                reqHeight = th;
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                }
             }
             // Route IME policy so typing on Mac never pops up the soft keyboard on the phone.
             runShell("settings put global touch_keyboard 1; settings put global keyboard_dex 1; settings put secure show_ime_with_hard_keyboard 0");
             saveOriginalMusicVolumeIfNeeded();
-            writeHighQualityWfdConfig();
+            int reqFps = (reqWidth >= 3840) ? 30 : 60;
+            writeHighQualityWfdConfig(reqWidth, reqHeight, reqFps, isWifiTransport);
             triggerDisconnectWifiDisplay();
             try { Thread.sleep(650); } catch (InterruptedException ignored) {}
             if ("0".equals(wfdMode)) {
@@ -1494,20 +1534,71 @@ public final class Fold8DeXDaemon {
         }
     }
 
-    private static void writeHighQualityWfdConfig() {
+    private static void writeHighQualityWfdConfig(int width, int height, int fps, boolean isWifi) {
+        // Tune bitrate & QP per resolution and transport:
+        // - USB Cable: high bitrate + tight QP (8..18) for razor-sharp text / Linux-on-DeX / 5K displays
+        // - Wi-Fi LAN: crisp balanced bitrate (prevents TCP Wi-Fi bufferbloat so mouse & video stay low-latency)
+        long brMin;
+        long brInit;
+        long brMax;
+        int qpMin;
+        int qpMax;
+        if (width >= 3840) {
+            if (isWifi) {
+                brMin = 16777216L;  // 16 Mbps
+                brInit = 25165824L; // 24 Mbps
+                brMax = 37748736L;  // 36 Mbps
+                qpMin = 13;
+                qpMax = 25;
+            } else {
+                brMin = 35651584L;  // 34 Mbps
+                brInit = 48234496L; // 46 Mbps
+                brMax = 65011712L;  // 62 Mbps
+                qpMin = 9;
+                qpMax = 20;
+            }
+        } else if (width >= 2560) {
+            if (isWifi) {
+                brMin = 14680064L;  // 14 Mbps
+                brInit = 20971520L; // 20 Mbps
+                brMax = 31457280L;  // 30 Mbps
+                qpMin = 12;
+                qpMax = 24;
+            } else {
+                brMin = 29360128L;  // 28 Mbps
+                brInit = 41943040L; // 40 Mbps
+                brMax = 56623104L;  // 54 Mbps
+                qpMin = 8;
+                qpMax = 18;
+            }
+        } else {
+            if (isWifi) {
+                brMin = 10485760L;  // 10 Mbps
+                brInit = 16777216L; // 16 Mbps
+                brMax = 23068672L;  // 22 Mbps
+                qpMin = 12;
+                qpMax = 23;
+            } else {
+                brMin = 24117248L;  // 23 Mbps
+                brInit = 33554432L; // 32 Mbps
+                brMax = 44040192L;  // 42 Mbps
+                qpMin = 8;
+                qpMax = 18;
+            }
+        }
         String content =
-                "width 1920\n" +
-                "height 1080\n" +
-                "fps 60\n" +
+                "width " + width + "\n" +
+                "height " + height + "\n" +
+                "fps " + fps + "\n" +
                 "video_codec R1_H.264\n" +
                 "audio_codec LPCM\n" +
                 "hdcp 0\n" +
                 "r2 0\n" +
-                "bitrate_min 20971520\n" +
-                "bitrate_init 29360128\n" +
-                "bitrate_max 37748736\n" +
-                "qp_min 10\n" +
-                "qp_max 20\n";
+                "bitrate_min " + brMin + "\n" +
+                "bitrate_init " + brInit + "\n" +
+                "bitrate_max " + brMax + "\n" +
+                "qp_min " + qpMin + "\n" +
+                "qp_max " + qpMax + "\n";
         String[] dirs = new String[]{ "/data/media/0/Documents/wfd", "/sdcard/Documents/wfd" };
         for (String dirPath : dirs) {
             try {
@@ -1656,6 +1747,7 @@ public final class Fold8DeXDaemon {
         try {
             sock.setSoTimeout(0);
             sock.setTcpNoDelay(true);
+            try { sock.setTrafficClass(0xB8); } catch (Throwable ignored) {} // DSCP EF -> Wi-Fi WMM AC_VO priority
             int cachedDisplayId = 0;
             int cachedW = 1920;
             int cachedH = 1080;
@@ -1950,17 +2042,78 @@ public final class Fold8DeXDaemon {
     }
 
     private static void updateFastSysfsTelemetry() {
-        String cap = readFirstLineFast("/sys/class/power_supply/battery/capacity");
-        if (!cap.isEmpty()) {
+        boolean gotBattery = false;
+        boolean gotStatus = false;
+
+        // 1. Primary (0 forks, ~0.1ms, bypasses sysfs SELinux denials on Galaxy S23/S24/S25/Fold6/7/8):
+        //    In-process Binder IBatteryPropertiesRegistrar.getProperty(CAPACITY=4, STATUS=6)
+        if (sBatteryPropertiesRegistrar != null && sBatteryGetPropertyMethod != null
+                && sBatteryPropertyClass != null && sBatteryPropertyGetLongMethod != null) {
             try {
-                int v = Integer.parseInt(cap);
-                if (v >= 0 && v <= 100) sBatteryPct = v;
+                Object capProp = sBatteryPropertyClass.getDeclaredConstructor().newInstance();
+                Object resCap = sBatteryGetPropertyMethod.invoke(sBatteryPropertiesRegistrar, 4, capProp);
+                if (!(resCap instanceof Integer) || ((Integer) resCap) == 0) {
+                    long capVal = (Long) sBatteryPropertyGetLongMethod.invoke(capProp);
+                    if (capVal >= 0 && capVal <= 100) {
+                        sBatteryPct = (int) capVal;
+                        gotBattery = true;
+                    }
+                }
+                Object stProp = sBatteryPropertyClass.getDeclaredConstructor().newInstance();
+                Object resSt = sBatteryGetPropertyMethod.invoke(sBatteryPropertiesRegistrar, 6, stProp);
+                if (!(resSt instanceof Integer) || ((Integer) resSt) == 0) {
+                    long stVal = (Long) sBatteryPropertyGetLongMethod.invoke(stProp);
+                    // BatteryManager.BATTERY_STATUS_CHARGING = 2, BATTERY_STATUS_FULL = 5
+                    if (stVal >= 1 && stVal <= 5) {
+                        sIsCharging = (stVal == 2 || stVal == 5) ? 1 : 0;
+                        gotStatus = true;
+                    }
+                }
             } catch (Throwable ignored) {}
         }
-        String st = readFirstLineFast("/sys/class/power_supply/battery/status").toLowerCase();
-        if (!st.isEmpty()) {
-            sIsCharging = (st.contains("charging") || st.contains("full")) ? 1 : 0;
+
+        // 2. Secondary (0 forks): direct sysfs read when permitted by kernel SELinux
+        if (!gotBattery) {
+            String cap = readFirstLineFast("/sys/class/power_supply/battery/capacity");
+            if (!cap.isEmpty()) {
+                try {
+                    int v = Integer.parseInt(cap);
+                    if (v >= 0 && v <= 100) {
+                        sBatteryPct = v;
+                        gotBattery = true;
+                    }
+                } catch (Throwable ignored) {}
+            }
         }
+        if (!gotStatus) {
+            String st = readFirstLineFast("/sys/class/power_supply/battery/status").toLowerCase();
+            if (!st.isEmpty()) {
+                sIsCharging = (st.contains("charging") || st.contains("full")) ? 1 : 0;
+                gotStatus = true;
+            }
+        }
+
+        // 3. Final fallback (throttled to max once per 15s): `dumpsys battery`
+        if (!gotBattery || !gotStatus) {
+            long now = System.currentTimeMillis();
+            if (now - sLastBatteryDumpsysTime >= 15000L || sBatteryPct < 0) {
+                sLastBatteryDumpsysTime = now;
+                try {
+                    String out = runShellMultiline("dumpsys battery 2>/dev/null");
+                    for (String line : out.split("\n")) {
+                        String t = line.trim();
+                        if (t.startsWith("level:")) {
+                            int v = Integer.parseInt(t.substring("level:".length()).trim());
+                            if (v >= 0 && v <= 100) sBatteryPct = v;
+                        } else if (t.startsWith("status:")) {
+                            int stCode = Integer.parseInt(t.substring("status:".length()).trim());
+                            sIsCharging = (stCode == 2 || stCode == 5) ? 1 : 0;
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+
         boolean apUp = "up".equalsIgnoreCase(readFirstLineFast("/sys/class/net/swlan0/operstate"))
                 || "up".equalsIgnoreCase(readFirstLineFast("/sys/class/net/ap0/operstate"))
                 || "up".equalsIgnoreCase(readFirstLineFast("/sys/class/net/wlan1/operstate"));

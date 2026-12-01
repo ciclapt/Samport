@@ -249,6 +249,9 @@ final class LPCMAudioPlayer {
 final class UIBCClient {
     private var fd: Int32 = -1
     private let queue = DispatchQueue(label: "com.fold8.dex.uibc", qos: .userInteractive)
+    private let moveLock = NSLock()
+    private var pendingMove: (pointerId: UInt8, x: Int, y: Int)?
+    private var moveDrainScheduled = false
     var streamWidth: Int = 1920
     var streamHeight: Int = 1080
 
@@ -256,12 +259,20 @@ final class UIBCClient {
         closeSocket()
         let sock = connectTCPSocket(host: host, port: port, timeoutSec: 5)
         guard sock >= 0 else { return false }
+        var svcType: Int32 = Int32(NET_SERVICE_TYPE_VO)
+        setsockopt(sock, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svcType, socklen_t(MemoryLayout<Int32>.size))
+        var tos: Int32 = 0xB8 // DSCP EF (Wi-Fi WMM AC_VO highest interactive priority)
+        setsockopt(sock, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
         self.fd = sock
         sendHIDKeyboardInit()
         return true
     }
 
     func closeSocket() {
+        moveLock.lock()
+        pendingMove = nil
+        moveDrainScheduled = false
+        moveLock.unlock()
         let old = fd
         fd = -1
         if old >= 0 {
@@ -289,12 +300,12 @@ final class UIBCClient {
         }
     }
 
-    func sendTouch(action: UInt8, pointerId: UInt8 = 0, x: Int, y: Int) {
+    private func buildTouchPacket(action: UInt8, pointerId: UInt8, x: Int, y: Int) -> [UInt8] {
         let maxW = max(1, streamWidth - 1)
         let maxH = max(1, streamHeight - 1)
         let cx = UInt16(max(0, min(maxW, x)))
         let cy = UInt16(max(0, min(maxH, y)))
-        let pkt: [UInt8] = [
+        return [
             0x00, 0x00, 0x00, 14,
             action, 0x00, 6,
             1, pointerId,
@@ -302,9 +313,41 @@ final class UIBCClient {
             UInt8((cy >> 8) & 0xFF), UInt8(cy & 0xFF),
             0x00
         ]
+    }
+
+    func sendTouch(action: UInt8, pointerId: UInt8 = 0, x: Int, y: Int) {
+        if action != 2 {
+            // Cancel any pending stale move before DOWN or UP so clicks/releases are never out-of-order on Wi-Fi
+            moveLock.lock()
+            pendingMove = nil
+            moveLock.unlock()
+        }
+        let pkt = buildTouchPacket(action: action, pointerId: pointerId, x: x, y: y)
         queue.async { [weak self] in
             guard let self = self, self.fd >= 0 else { return }
             _ = sendAll(fd: self.fd, bytes: pkt)
+        }
+    }
+
+    /// Latest-wins coalesced touch move for physical mouse dragging so Wi-Fi jitter never queues stale drag backlogs.
+    func sendTouchMoveCoalesced(pointerId: UInt8 = 0, x: Int, y: Int) {
+        moveLock.lock()
+        pendingMove = (pointerId, x, y)
+        let shouldSchedule = !moveDrainScheduled
+        moveDrainScheduled = true
+        moveLock.unlock()
+        guard shouldSchedule else { return }
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            self.moveLock.lock()
+            let item = self.pendingMove
+            self.pendingMove = nil
+            self.moveDrainScheduled = false
+            self.moveLock.unlock()
+            if let m = item, self.fd >= 0 {
+                let pkt = self.buildTouchPacket(action: 2, pointerId: m.pointerId, x: m.x, y: m.y)
+                _ = sendAll(fd: self.fd, bytes: pkt)
+            }
         }
     }
 
@@ -348,10 +391,14 @@ final class DaemonInputClient {
     private var targetPort: UInt16 = 7240
     private var lastReconnectAttempt: TimeInterval = 0
     private var isClosed = true
+    private var isConnecting = false
     private let queue = DispatchQueue(label: "com.samport.daemoninput", qos: .userInteractive)
-    private let hoverLock = NSLock()
+    private let reconnectQueue = DispatchQueue(label: "com.samport.daemoninput.reconnect", qos: .utility)
+    private let stateLock = NSLock()
     private var pendingHover: (nx: Float, ny: Float)?
     private var hoverDrainScheduled = false
+    private var pendingScroll: (nx: Float, ny: Float, h: Float, v: Float)?
+    private var scrollDrainScheduled = false
 
     func connect(host: String, port: UInt16 = 7240) {
         queue.async { [weak self] in
@@ -359,11 +406,17 @@ final class DaemonInputClient {
             self.targetHost = host
             self.targetPort = port
             self.isClosed = false
-            self.openSocketIfNeeded()
+            self.triggerAsyncReconnectIfNeeded()
         }
     }
 
     func closeSocket() {
+        stateLock.lock()
+        pendingHover = nil
+        hoverDrainScheduled = false
+        pendingScroll = nil
+        scrollDrainScheduled = false
+        stateLock.unlock()
         queue.async { [weak self] in
             guard let self = self else { return }
             self.isClosed = true
@@ -375,25 +428,49 @@ final class DaemonInputClient {
         }
     }
 
-    private func openSocketIfNeeded() -> Bool {
-        if fd >= 0 { return true }
-        guard !isClosed, !targetHost.isEmpty else { return false }
+    private func triggerAsyncReconnectIfNeeded() {
+        if fd >= 0 || isClosed || isConnecting || targetHost.isEmpty { return }
         let now = ProcessInfo.processInfo.systemUptime
-        if now - lastReconnectAttempt < 1.0 { return false }
+        if now - lastReconnectAttempt < 1.5 { return }
         lastReconnectAttempt = now
-        let s = connectTCPSocket(host: targetHost, port: targetPort, timeoutSec: 2)
-        guard s >= 0 else { return false }
-        var noDelay: Int32 = 1
-        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size))
-        var noSigPipe: Int32 = 1
-        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        let magic = Array("INPT".utf8)
-        if !sendAll(fd: s, bytes: magic) {
-            close(s)
-            return false
+        isConnecting = true
+        let host = targetHost
+        let port = targetPort
+        reconnectQueue.async { [weak self] in
+            let s = connectTCPSocket(host: host, port: port, timeoutSec: 2)
+            var readySock: Int32 = -1
+            if s >= 0 {
+                var noDelay: Int32 = 1
+                setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size))
+                var noSigPipe: Int32 = 1
+                setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                var svcType: Int32 = Int32(NET_SERVICE_TYPE_VO)
+                setsockopt(s, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svcType, socklen_t(MemoryLayout<Int32>.size))
+                var tos: Int32 = 0xB8 // DSCP EF (Wi-Fi WMM AC_VO priority)
+                setsockopt(s, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
+                let magic = Array("INPT".utf8)
+                if sendAll(fd: s, bytes: magic) {
+                    readySock = s
+                } else {
+                    close(s)
+                }
+            }
+            self?.queue.async { [weak self] in
+                guard let self = self else {
+                    if readySock >= 0 { close(readySock) }
+                    return
+                }
+                self.isConnecting = false
+                if self.isClosed {
+                    if readySock >= 0 { close(readySock) }
+                    return
+                }
+                if readySock >= 0 {
+                    if self.fd >= 0 { close(self.fd) }
+                    self.fd = readySock
+                }
+            }
         }
-        fd = s
-        return true
     }
 
     private func buildPacket(type: UInt8, nx: Float, ny: Float, vx: Float, vy: Float) -> [UInt8] {
@@ -411,27 +488,38 @@ final class DaemonInputClient {
     }
 
     private func sendPacketOnQueue(_ pkt: [UInt8]) {
-        guard openSocketIfNeeded() else { return }
+        if fd < 0 {
+            // Never block the input queue or buffer stale ticks while reconnecting over Wi-Fi
+            triggerAsyncReconnectIfNeeded()
+            return
+        }
         if !sendAll(fd: fd, bytes: pkt) {
             close(fd)
             fd = -1
+            triggerAsyncReconnectIfNeeded()
         }
     }
 
+    func cancelPendingHover() {
+        stateLock.lock()
+        pendingHover = nil
+        stateLock.unlock()
+    }
+
     func sendHover(nx: Float, ny: Float) {
-        hoverLock.lock()
+        stateLock.lock()
         pendingHover = (nx, ny)
         let shouldSchedule = !hoverDrainScheduled
         hoverDrainScheduled = true
-        hoverLock.unlock()
+        stateLock.unlock()
         guard shouldSchedule else { return }
         queue.async { [weak self] in
             guard let self = self else { return }
-            self.hoverLock.lock()
+            self.stateLock.lock()
             let item = self.pendingHover
             self.pendingHover = nil
             self.hoverDrainScheduled = false
-            self.hoverLock.unlock()
+            self.stateLock.unlock()
             if let p = item {
                 self.sendPacketOnQueue(self.buildPacket(type: 1, nx: p.nx, ny: p.ny, vx: 0, vy: 0))
             }
@@ -439,13 +527,34 @@ final class DaemonInputClient {
     }
 
     func sendScroll(nx: Float, ny: Float, hscroll: Float, vscroll: Float) {
-        let pkt = buildPacket(type: 2, nx: nx, ny: ny, vx: hscroll, vy: vscroll)
+        // Coalesce accumulated wheel deltas if a Wi-Fi send is currently in flight so jitter never causes scroll bursts
+        stateLock.lock()
+        if let cur = pendingScroll {
+            let nh = max(-4.5, min(4.5, cur.h + hscroll))
+            let nv = max(-4.5, min(4.5, cur.v + vscroll))
+            pendingScroll = (nx, ny, nh, nv)
+        } else {
+            pendingScroll = (nx, ny, hscroll, vscroll)
+        }
+        let shouldSchedule = !scrollDrainScheduled
+        scrollDrainScheduled = true
+        stateLock.unlock()
+        guard shouldSchedule else { return }
         queue.async { [weak self] in
-            self?.sendPacketOnQueue(pkt)
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let item = self.pendingScroll
+            self.pendingScroll = nil
+            self.scrollDrainScheduled = false
+            self.stateLock.unlock()
+            if let s = item {
+                self.sendPacketOnQueue(self.buildPacket(type: 2, nx: s.nx, ny: s.ny, vx: s.h, vy: s.v))
+            }
         }
     }
 
     func sendRightClick(nx: Float, ny: Float) {
+        cancelPendingHover()
         let pkt = buildPacket(type: 3, nx: nx, ny: ny, vx: 0, vy: 0)
         queue.async { [weak self] in
             self?.sendPacketOnQueue(pkt)
@@ -727,10 +836,10 @@ final class WFDTSStreamDemuxer {
         }
 
         decodedFrames += 1
-        weak var weakLayer = self.displayLayer
-        DispatchQueue.main.async {
-            guard let layer = weakLayer else { return }
-            if layer.status == .failed {
+        // Enqueue directly on the high-priority RTP demuxer thread (AVSampleBufferDisplayLayer.enqueue is thread-safe)
+        // so Main-Thread UI / mouse events NEVER delay or stutter video frames!
+        if let layer = self.displayLayer {
+            if layer.status == .failed || formatUpdated {
                 layer.flush()
             }
             layer.enqueue(validSample)
@@ -751,6 +860,7 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
     var onFilesDropped: (([URL]) -> Void)?
 
     var isPhoneMirrorMode = false
+    var isWifiLAN = false
     var phoneDisplayWidth: CGFloat = 1248.0
     var phoneDisplayHeight: CGFloat = 1972.0
     var streamWidth: CGFloat = 1920.0
@@ -760,6 +870,8 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
     private var lastHoverTime: TimeInterval = 0
     private var lastHoverNX: Float = -1
     private var lastHoverNY: Float = -1
+    private var isPrimaryMouseDown = false
+    private var lastMouseButtonTime: TimeInterval = 0
     private var lastDragTime: TimeInterval = 0
     private var isScrollDragging = false
     private var scrollCurrentX: Double = 960.0
@@ -794,8 +906,10 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
         displayLayer.contentsScale = scale
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = NSColor.black.cgColor
-        displayLayer.magnificationFilter = .trilinear
+        displayLayer.magnificationFilter = .linear
         displayLayer.minificationFilter = .trilinear
+        displayLayer.allowsEdgeAntialiasing = false
+        displayLayer.shouldRasterize = false
         displayLayer.preventsDisplaySleepDuringVideoPlayback = true
         layer?.addSublayer(displayLayer)
         registerForDraggedTypes([.fileURL])
@@ -863,7 +977,7 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -907,11 +1021,16 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
 
     override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
-        guard let input = daemonInput else { return }
+        guard let input = daemonInput, !isPrimaryMouseDown, !isScrollDragging, !isPinching else { return }
+        guard window?.isKeyWindow == true else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        if now - lastHoverTime < 0.016 { return }
+        // Suppress hover briefly after clicks/releases so INPT hover never races with UIBC clicks over Wi-Fi
+        if now - lastMouseButtonTime < 0.08 { return }
+        let minInterval: TimeInterval = isWifiLAN ? 0.032 : 0.016
+        if now - lastHoverTime < minInterval { return }
         let p = normalizedDisplayCoordinates(for: event)
-        if abs(p.nx - lastHoverNX) < 0.0005 && abs(p.ny - lastHoverNY) < 0.0005 { return }
+        let minDelta: Float = isWifiLAN ? 0.0015 : 0.0005
+        if abs(p.nx - lastHoverNX) < minDelta && abs(p.ny - lastHoverNY) < minDelta { return }
         lastHoverTime = now
         lastHoverNX = p.nx
         lastHoverNY = p.ny
@@ -1007,6 +1126,9 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
         finishScrollDragIfNeeded()
         finishPinchIfNeeded()
         resetMarkedComposition()
+        isPrimaryMouseDown = true
+        lastMouseButtonTime = ProcessInfo.processInfo.systemUptime
+        daemonInput?.cancelPendingHover()
         window?.makeFirstResponder(self)
         let c = dexCoordinates(for: event)
         uibc?.sendTouch(action: 0, x: c.x, y: c.y)
@@ -1014,13 +1136,16 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
 
     override func mouseDragged(with event: NSEvent) {
         let now = ProcessInfo.processInfo.systemUptime
-        if now - lastDragTime < 0.004 { return }
+        let minInterval: TimeInterval = isWifiLAN ? 0.014 : 0.006
+        if now - lastDragTime < minInterval { return }
         lastDragTime = now
         let c = dexCoordinates(for: event)
-        uibc?.sendTouch(action: 2, x: c.x, y: c.y)
+        uibc?.sendTouchMoveCoalesced(x: c.x, y: c.y)
     }
 
     override func mouseUp(with event: NSEvent) {
+        isPrimaryMouseDown = false
+        lastMouseButtonTime = ProcessInfo.processInfo.systemUptime
         let c = dexCoordinates(for: event)
         uibc?.sendTouch(action: 1, x: c.x, y: c.y)
     }
@@ -1090,20 +1215,30 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        // Physical discrete mouse wheel (!hasPreciseScrollingDeltas):
-        // Inject native Android MotionEvent.ACTION_SCROLL (SOURCE_MOUSE) via persistent TCP :7240 "INPT" stream
-        // with smooth log-damped tick normalization so scrolling is 100% consistent (never too fast or too slow, zero erratic touch-fling).
-        if !event.hasPreciseScrollingDeltas {
+        // Physical mouse wheel detection:
+        // Standard notched mice report !hasPreciseScrollingDeltas; Logitech MX Master / Logi Options+ / Mos / SmoothScroll
+        // report hasPreciseScrollingDeltas == true with empty phase & momentumPhase.
+        // Only Apple Trackpad / Magic Mouse gestures have non-empty phase or momentumPhase.
+        let isPhysicalMouseWheel = !event.hasPreciseScrollingDeltas || (event.phase.isEmpty && event.momentumPhase.isEmpty)
+        if isPhysicalMouseWheel {
             finishScrollDragIfNeeded()
-            func normalizeWheelTick(_ raw: Double) -> Float {
+            func normalizeWheelDelta(_ raw: Double, precise: Bool) -> Float {
                 guard abs(raw) >= 0.01 else { return 0 }
                 let sign: Double = raw >= 0 ? 1.0 : -1.0
                 let mag = abs(raw)
-                let normalized = min(4.5, 0.95 + log2(1.0 + mag) * 0.95)
-                return Float(sign * normalized)
+                if precise {
+                    // Pixel-based smooth physical wheel (Logi Options+, Mos, high-res free-spin)
+                    let scaled = min(3.5, max(0.08, mag / 26.0))
+                    return Float(sign * scaled)
+                } else {
+                    // Discrete line-notched wheel: proportional scaling without over-amplifying small ticks
+                    let scaled = (mag < 0.5) ? (mag * 1.2) : min(3.5, 0.55 + log2(1.0 + mag) * 0.78)
+                    return Float(sign * scaled)
+                }
             }
-            let vscroll = normalizeWheelTick(Double(event.scrollingDeltaY))
-            let hscroll = normalizeWheelTick(-Double(event.scrollingDeltaX))
+            let precise = event.hasPreciseScrollingDeltas
+            let vscroll = normalizeWheelDelta(Double(event.scrollingDeltaY), precise: precise)
+            let hscroll = normalizeWheelDelta(-Double(event.scrollingDeltaX), precise: precise)
             guard vscroll != 0 || hscroll != 0 else { return }
             let p = normalizedDisplayCoordinates(for: event)
             if let input = daemonInput {
@@ -1510,6 +1645,8 @@ final class WFDSinkSession {
     let useWifiLAN: Bool
     let phoneIP: String
     let notifyPhoneIP: String
+    let targetWidth: Int
+    let targetHeight: Int
     let fps: Int
     let wfdMode: Int
     let foldInnerScreen: Bool
@@ -1544,6 +1681,8 @@ final class WFDSinkSession {
         useWifiLAN: Bool,
         phoneIP: String,
         notifyPhoneIP: String = "",
+        targetWidth: Int = 1920,
+        targetHeight: Int = 1080,
         fps: Int,
         wfdMode: Int = 2,
         foldInnerScreen: Bool = false,
@@ -1559,6 +1698,8 @@ final class WFDSinkSession {
         self.useWifiLAN = useWifiLAN
         self.phoneIP = phoneIP
         self.notifyPhoneIP = notifyPhoneIP.isEmpty ? phoneIP : notifyPhoneIP
+        self.targetWidth = targetWidth
+        self.targetHeight = targetHeight
         self.fps = fps
         self.wfdMode = wfdMode
         self.foldInnerScreen = foldInnerScreen
@@ -1600,9 +1741,11 @@ final class WFDSinkSession {
     }
 
     func sendUnlockTap() {
-        uibc.sendTouch(action: 0, x: 960, y: 540)
+        let cx = max(1, uibc.streamWidth / 2)
+        let cy = max(1, uibc.streamHeight / 2)
+        uibc.sendTouch(action: 0, x: cx, y: cy)
         DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.045) { [weak self] in
-            self?.uibc.sendTouch(action: 1, x: 960, y: 540)
+            self?.uibc.sendTouch(action: 1, x: cx, y: cy)
         }
     }
 
@@ -1708,13 +1851,23 @@ final class WFDSinkSession {
             onLog("[+] Nhận tín hiệu trực tiếp từ app Samport trên điện thoại (\(connectHost):7236)!")
             Thread.sleep(forTimeInterval: 0.35)
         } else {
-            onLog("[*] Đang kích hoạt engine WFD gốc (IDisplayManager Transaction 33, mode=\(wfdMode), ip=\(listenIP):7236)...")
-            let wfdCfgCmd = "mkdir -p /sdcard/Documents/wfd && printf 'width 1920\\nheight 1080\\nfps 60\\nvideo_codec R1_H.264\\naudio_codec LPCM\\nhdcp 0\\nr2 0\\nbitrate_min 20971520\\nbitrate_init 29360128\\nbitrate_max 37748736\\nqp_min 10\\nqp_max 20\\n' > /sdcard/Documents/wfd/wfdconfig.txt && chmod 644 /sdcard/Documents/wfd/wfdconfig.txt"
+            let effW = (wfdMode == 2) ? targetWidth : 1920
+            let effH = (wfdMode == 2) ? targetHeight : 1080
+            let effFps = (effW >= 3840) ? 30 : fps
+            let brMin = (effW >= 3840) ? 35651584 : (effW >= 2560 ? 29360128 : 24117248)
+            let brInit = (effW >= 3840) ? 48234496 : (effW >= 2560 ? 41943040 : 33554432)
+            let brMax = (effW >= 3840) ? 65011712 : (effW >= 2560 ? 56623104 : 44040192)
+            let qpMin = (effW >= 3840) ? 9 : 8
+            let qpMax = (effW >= 3840) ? 20 : 18
+            onLog("[*] Đang kích hoạt engine WFD gốc (mode=\(wfdMode), \(effW)x\(effH)@\(effFps), ip=\(listenIP):7236)...")
+            let wfdCfgCmd = "mkdir -p /sdcard/Documents/wfd && printf 'width \(effW)\\nheight \(effH)\\nfps \(effFps)\\nvideo_codec R1_H.264\\naudio_codec LPCM\\nhdcp 0\\nr2 0\\nbitrate_min \(brMin)\\nbitrate_init \(brInit)\\nbitrate_max \(brMax)\\nqp_min \(qpMin)\\nqp_max \(qpMax)\\n' > /sdcard/Documents/wfd/wfdconfig.txt && chmod 644 /sdcard/Documents/wfd/wfdconfig.txt"
             if !useWifiLAN {
                 _ = runADBCommand(["shell", wfdCfgCmd])
             }
             let foldSuffix = (wfdMode == 0) ? (foldInnerScreen ? ":INNER" : ":OUTER") : ""
-            if let daemonResp = sendDaemonCommand("START_WFD_DEX:\(listenIP):\(wfdMode)\(foldSuffix)"),
+            let transportTok = useWifiLAN ? "WIFI" : "USB"
+            let resSuffix = (wfdMode == 2) ? ":\(effW)x\(effH):\(transportTok)" : ":\(transportTok)"
+            if let daemonResp = sendDaemonCommand("START_WFD_DEX:\(listenIP):\(wfdMode)\(foldSuffix)\(resSuffix)"),
                daemonResp.hasPrefix("OK:STARTED:") {
                 Thread.sleep(forTimeInterval: 0.65)
             } else {
@@ -1921,8 +2074,8 @@ final class WFDSinkSession {
                     lastStatsTime = now
                     lastBytes = demuxer.totalBytes
                     lastFrames = demuxer.decodedFrames
-                    let audioState = demuxer.audioPlayer.isMuted ? "Tắt tiếng" : "🔊 48kHz Mac"
-                    onStatusUpdate(String(format: "DeX 1920×1080 • %d FPS • %.1f Mbps • %@ • %@", curFps, mbps, audioState, useWifiLAN ? "Wi-Fi LAN" : "USB WFD"))
+                    let audioState = demuxer.audioPlayer.isMuted ? "Tắt tiếng" : "48kHz Mac"
+                    onStatusUpdate(String(format: "DeX %d×%d • %d FPS • %.1f Mbps • %@ • %@", demuxer.streamWidth, demuxer.streamHeight, curFps, mbps, audioState, useWifiLAN ? "Wi-Fi LAN" : "USB WFD"))
                 }
                 return true
             }
@@ -2221,6 +2374,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     var foldCoverLabel: NSTextField!
     var foldInnerLabel: NSTextField!
 
+    // DeX Resolution Selector Pill (1080p | 1440p | 4K) in Launcher
+    var resPillView: NSView!
+    var res1080BgView: NSView!
+    var res1440BgView: NSView!
+    var res4KBgView: NSView!
+    var res1080Label: NSTextField!
+    var res1440Label: NSTextField!
+    var res4KLabel: NSTextField!
+
     var titlebarFoldPillView: NSView?
     var titlebarFoldCoverBgView: NSView?
     var titlebarFoldInnerBgView: NSView?
@@ -2284,6 +2446,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     var languagePreference: String {
         get { UserDefaults.standard.string(forKey: "SamportLanguage") ?? "auto" }
         set { UserDefaults.standard.set(newValue, forKey: "SamportLanguage") }
+    }
+
+    var dexResolutionPreference: String {
+        get { UserDefaults.standard.string(forKey: "SamportDeXResolution") ?? "1080p" }
+        set { UserDefaults.standard.set(newValue, forKey: "SamportDeXResolution") }
+    }
+
+    func dexResolutionSpec() -> (width: Int, height: Int, fps: Int, shortLabel: String) {
+        switch dexResolutionPreference {
+        case "1440p": return (2560, 1440, 60, "1440p60")
+        case "4k":    return (3840, 2160, 30, "4K30")
+        default:      return (1920, 1080, 60, "1080p60")
+        }
     }
 
     var isVietnameseLocale: Bool {
@@ -3043,6 +3218,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         btnFoldInner.action = #selector(selectFoldInnerClicked)
         foldScreenPillView.addSubview(btnFoldInner)
 
+        // DeX Resolution Selector Pill (1080p | 1440p | 4K) — shown in DeX mode for Retina / 5K monitors
+        let resPillFrame = NSRect(x: (rect.width - 210) / 2, y: 102, width: 210, height: 34)
+        resPillView = NSView(frame: resPillFrame)
+        resPillView.wantsLayer = true
+        resPillView.layer?.cornerRadius = 17
+        resPillView.layer?.backgroundColor = NSColor(calibratedRed: 17.0/255.0, green: 24.0/255.0, blue: 60.0/255.0, alpha: 1.0).cgColor
+        content.addSubview(resPillView)
+
+        let resSpecs: [(String, CGFloat, Selector)] = [
+            ("1080p", 3, #selector(selectRes1080Clicked)),
+            ("1440p", 71, #selector(selectRes1440Clicked)),
+            ("4K", 139, #selector(selectRes4KClicked)),
+        ]
+        var resBgs = [NSView]()
+        var resLbls = [NSTextField]()
+        for (title, xPos, sel) in resSpecs {
+            let f = NSRect(x: xPos, y: 3, width: 68, height: 28)
+            let bg = NSView(frame: f)
+            bg.wantsLayer = true
+            bg.layer?.cornerRadius = 14
+            bg.layer?.backgroundColor = NSColor.clear.cgColor
+            resPillView.addSubview(bg)
+            let lbl = NSTextField(labelWithString: title)
+            lbl.font = NSFont.boldSystemFont(ofSize: 12)
+            lbl.textColor = NSColor(calibratedWhite: 0.65, alpha: 1.0)
+            lbl.alignment = .center
+            lbl.frame = NSRect(x: 0, y: 5, width: f.width, height: 17)
+            bg.addSubview(lbl)
+            let btn = NSButton(frame: f)
+            btn.title = ""
+            btn.isTransparent = true
+            btn.isBordered = false
+            btn.target = self
+            btn.action = sel
+            resPillView.addSubview(btn)
+            resBgs.append(bg)
+            resLbls.append(lbl)
+        }
+        res1080BgView = resBgs[0]; res1440BgView = resBgs[1]; res4KBgView = resBgs[2]
+        res1080Label = resLbls[0]; res1440Label = resLbls[1]; res4KLabel = resLbls[2]
+
         let btnFrame = NSRect(x: (rect.width - 200) / 2, y: 34, width: 200, height: 50)
         toggleBgView = NSView(frame: btnFrame)
         toggleBgView.wantsLayer = true
@@ -3084,6 +3300,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc func selectFoldInnerClicked() {
         switchFoldScreen(inner: true)
+    }
+
+    @objc func selectRes1080Clicked() { applyDeXResolution("1080p") }
+    @objc func selectRes1440Clicked() { applyDeXResolution("1440p") }
+    @objc func selectRes4KClicked()   { applyDeXResolution("4k") }
+
+    private func applyDeXResolution(_ pref: String) {
+        let changed = (dexResolutionPreference != pref)
+        dexResolutionPreference = pref
+        updateToggleUI()
+        rebuildMenuBarMenu()
+        if changed && wfdSession != nil && wfdSession?.wfdMode == 2 {
+            statusLabel.stringValue = tr("Đang đổi độ phân giải...", "Switching resolution...")
+            startDeXSession()
+        }
     }
 
     private func switchFoldScreen(inner: Bool) {
@@ -3144,13 +3375,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.modePhoneBgView?.layer?.backgroundColor = NSColor.clear.cgColor
                 self.modePhoneLabel?.textColor = mutedText
                 self.foldScreenPillView?.isHidden = true
+                self.resPillView?.isHidden = false
             } else {
                 self.modePhoneBgView?.layer?.backgroundColor = activeBlue
                 self.modePhoneLabel?.textColor = .white
                 self.modeDeXBgView?.layer?.backgroundColor = NSColor.clear.cgColor
                 self.modeDeXLabel?.textColor = mutedText
                 self.foldScreenPillView?.isHidden = !self.phoneIsFoldable
+                self.resPillView?.isHidden = true
             }
+
+            let curRes = self.dexResolutionPreference
+            self.res1080BgView?.layer?.backgroundColor = (curRes == "1080p") ? activeBlue : NSColor.clear.cgColor
+            self.res1080Label?.textColor = (curRes == "1080p") ? .white : mutedText
+            self.res1440BgView?.layer?.backgroundColor = (curRes == "1440p") ? activeBlue : NSColor.clear.cgColor
+            self.res1440Label?.textColor = (curRes == "1440p") ? .white : mutedText
+            self.res4KBgView?.layer?.backgroundColor = (curRes == "4k") ? activeBlue : NSColor.clear.cgColor
+            self.res4KLabel?.textColor = (curRes == "4k") ? .white : mutedText
 
             if self.selectedFoldInnerScreen {
                 self.foldInnerBgView?.layer?.backgroundColor = activeBlue
@@ -3451,6 +3692,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         let vView = DeXInteractiveView(frame: NSRect(x: 0, y: 0, width: winRect.width, height: winRect.height))
         vView.isPhoneMirrorMode = isPhoneMode
+        vView.isWifiLAN = useWifiLAN
         vView.phoneDisplayWidth = phoneLogicalSize.width
         vView.phoneDisplayHeight = phoneLogicalSize.height
         vView.autoresizingMask = [.width, .height]
@@ -3492,12 +3734,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         dWin.makeKeyAndOrderFront(nil)
         dWin.makeFirstResponder(vView)
 
+        let resSpec = dexResolutionSpec()
+        let effW = isPhoneMode ? 1920 : resSpec.width
+        let effH = isPhoneMode ? 1080 : resSpec.height
+        let effFps = isPhoneMode ? fps : resSpec.fps
         var sessionRef: WFDSinkSession?
         let session = WFDSinkSession(
             useWifiLAN: useWifiLAN,
             phoneIP: phoneIP,
             notifyPhoneIP: activeWifiIP ?? phoneIP,
-            fps: fps,
+            targetWidth: effW,
+            targetHeight: effH,
+            fps: effFps,
             wfdMode: selectedWfdMode,
             foldInnerScreen: selectedFoldInnerScreen,
             alreadyTriggeredOnPhone: alreadyTriggeredOnPhone,
@@ -3512,7 +3760,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self?.sendUDPToPhoneAPK(phoneIP: ip, message: msg)
             },
             onLog: { _ in },
-            onStatusUpdate: { _ in },
+            onStatusUpdate: { [weak self] status in
+                guard let self = self, !isPhoneMode else { return }
+                DispatchQueue.main.async {
+                    self.dexWindow?.title = "Samport — \(status)"
+                }
+            },
             onSessionEnded: { [weak self] in
                 guard let self = self else { return }
                 guard let endedSession = sessionRef, self.wfdSession === endedSession else { return }
@@ -3879,9 +4132,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     // MARK: - Samport Continuity Suite (Menu Bar Extra, Auto-OTP, Screenshot/Image Clipboard, Calls, Media & Web Handoff)
 
+    private func sfSymbol(_ name: String) -> NSImage? {
+        let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        img?.isTemplate = true
+        return img
+    }
+
     func buildMenuBarStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.title = "📱 Samport"
+        item.button?.image = sfSymbol("iphone")
+        item.button?.imagePosition = .imageLeading
+        item.button?.title = " Samport"
         item.button?.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
         self.statusItem = item
         rebuildMenuBarMenu()
@@ -3896,6 +4157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func rebuildMenuBarMenu() {
         guard let item = statusItem else { return }
         let dev = phoneDeviceName
+        let resSpec = dexResolutionSpec()
         let menu = NSMenu(title: "Samport Continuity")
         menu.delegate = self
 
@@ -3904,93 +4166,134 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         menu.addItem(header)
         self.menuHeaderItem = header
 
-        let showWinItem = NSMenuItem(title: tr("🖥 Mở bảng điều khiển Samport", "🖥 Open Samport Control Panel"), action: #selector(menuShowControlPanelClicked), keyEquivalent: "")
+        let showWinItem = NSMenuItem(title: tr("Mở bảng điều khiển Samport", "Open Samport Control Panel"), action: #selector(menuShowControlPanelClicked), keyEquivalent: "")
+        showWinItem.image = sfSymbol("macwindow")
         showWinItem.target = self
         menu.addItem(showWinItem)
 
         menu.addItem(NSMenuItem.separator())
 
-        let dexItem = NSMenuItem(title: tr("🚀 Bật / Tắt Samsung DeX (1080p60)", "🚀 Toggle Samsung DeX (1080p60)"), action: #selector(menuToggleDeXClicked), keyEquivalent: "")
+        let dexItem = NSMenuItem(title: tr("Bật / Tắt Samsung DeX (\(resSpec.shortLabel))", "Toggle Samsung DeX (\(resSpec.shortLabel))"), action: #selector(menuToggleDeXClicked), keyEquivalent: "")
+        dexItem.image = sfSymbol("display")
         dexItem.target = self
         menu.addItem(dexItem)
 
+        // DeX Resolution Submenu (1080p / 1440p QHD / 4K UHD for 4K & 5K monitors)
+        let resParent = NSMenuItem(title: tr("Độ phân giải DeX (\(resSpec.shortLabel))", "DeX Resolution (\(resSpec.shortLabel))"), action: nil, keyEquivalent: "")
+        resParent.image = sfSymbol("aspectratio")
+        let resSub = NSMenu(title: "DeX Resolution")
+        let curRes = dexResolutionPreference
+        let item1080 = NSMenuItem(title: "1080p Full HD (1920×1080 • 60fps)", action: #selector(menuSetRes1080Clicked), keyEquivalent: "")
+        item1080.target = self
+        item1080.state = (curRes == "1080p") ? .on : .off
+        resSub.addItem(item1080)
+
+        let item1440 = NSMenuItem(title: tr("1440p QHD (2560×1440 • 60fps — Chuẩn màn 5K/Retina)", "1440p QHD (2560×1440 • 60fps — Best for 5K/Retina)"), action: #selector(menuSetRes1440Clicked), keyEquivalent: "")
+        item1440.target = self
+        item1440.state = (curRes == "1440p") ? .on : .off
+        resSub.addItem(item1440)
+
+        let item4K = NSMenuItem(title: "4K UHD (3840×2160 • 30fps)", action: #selector(menuSetRes4KClicked), keyEquivalent: "")
+        item4K.target = self
+        item4K.state = (curRes == "4k") ? .on : .off
+        resSub.addItem(item4K)
+
+        resParent.submenu = resSub
+        menu.addItem(resParent)
+
         if phoneIsFoldable {
-            let mirrorOuterItem = NSMenuItem(title: tr("📱 Chiếu màn hình \(dev) (Màn ngoài)", "📱 Phone Mirror (Cover Screen)"), action: #selector(menuMirrorOuterClicked), keyEquivalent: "")
+            let mirrorOuterItem = NSMenuItem(title: tr("Chiếu màn hình \(dev) (Màn ngoài)", "Phone Mirror (Cover Screen)"), action: #selector(menuMirrorOuterClicked), keyEquivalent: "")
+            mirrorOuterItem.image = sfSymbol("iphone")
             mirrorOuterItem.target = self
             menu.addItem(mirrorOuterItem)
 
-            let mirrorInnerItem = NSMenuItem(title: tr("📖 Chiếu màn hình \(dev) (Màn trong)", "📖 Phone Mirror (Inner Screen)"), action: #selector(menuMirrorInnerClicked), keyEquivalent: "")
+            let mirrorInnerItem = NSMenuItem(title: tr("Chiếu màn hình \(dev) (Màn trong)", "Phone Mirror (Inner Screen)"), action: #selector(menuMirrorInnerClicked), keyEquivalent: "")
+            mirrorInnerItem.image = sfSymbol("ipad")
             mirrorInnerItem.target = self
             menu.addItem(mirrorInnerItem)
         } else {
-            let mirrorItem = NSMenuItem(title: tr("📱 Bật / Tắt Chiếu màn hình điện thoại", "📱 Toggle Phone Mirror"), action: #selector(menuMirrorOuterClicked), keyEquivalent: "")
+            let mirrorItem = NSMenuItem(title: tr("Bật / Tắt Chiếu màn hình điện thoại", "Toggle Phone Mirror"), action: #selector(menuMirrorOuterClicked), keyEquivalent: "")
+            mirrorItem.image = sfSymbol("iphone")
             mirrorItem.target = self
             menu.addItem(mirrorItem)
         }
 
         menu.addItem(NSMenuItem.separator())
 
-        let nowPlaying = NSMenuItem(title: tr("🎵 Điều khiển Nhạc trên \(dev)", "🎵 Media Controls (\(dev))"), action: nil, keyEquivalent: "")
+        let nowPlaying = NSMenuItem(title: tr("Điều khiển Nhạc trên \(dev)", "Media Controls (\(dev))"), action: nil, keyEquivalent: "")
+        nowPlaying.image = sfSymbol("music.note")
         nowPlaying.isEnabled = false
         menu.addItem(nowPlaying)
         self.menuNowPlayingItem = nowPlaying
 
-        let playPauseItem = NSMenuItem(title: tr("⏯ Phát / Tạm dừng", "⏯ Play / Pause"), action: #selector(menuMediaPlayPauseClicked), keyEquivalent: "")
+        let playPauseItem = NSMenuItem(title: tr("Phát / Tạm dừng", "Play / Pause"), action: #selector(menuMediaPlayPauseClicked), keyEquivalent: "")
+        playPauseItem.image = sfSymbol("playpause.fill")
         playPauseItem.target = self
         menu.addItem(playPauseItem)
 
-        let nextTrackItem = NSMenuItem(title: tr("⏭ Bài tiếp theo", "⏭ Next Track"), action: #selector(menuMediaNextClicked), keyEquivalent: "")
+        let nextTrackItem = NSMenuItem(title: tr("Bài tiếp theo", "Next Track"), action: #selector(menuMediaNextClicked), keyEquivalent: "")
+        nextTrackItem.image = sfSymbol("forward.end.fill")
         nextTrackItem.target = self
         menu.addItem(nextTrackItem)
 
-        let prevTrackItem = NSMenuItem(title: tr("⏮ Bài trước đó", "⏮ Previous Track"), action: #selector(menuMediaPrevClicked), keyEquivalent: "")
+        let prevTrackItem = NSMenuItem(title: tr("Bài trước đó", "Previous Track"), action: #selector(menuMediaPrevClicked), keyEquivalent: "")
+        prevTrackItem.image = sfSymbol("backward.end.fill")
         prevTrackItem.target = self
         menu.addItem(prevTrackItem)
 
         menu.addItem(NSMenuItem.separator())
 
-        let screenshotItem = NSMenuItem(title: tr("📸 Chụp màn hình \(dev) vào Clipboard", "📸 Capture Phone Screenshot to Clipboard"), action: #selector(menuCaptureScreenshotClicked), keyEquivalent: "S")
+        let screenshotItem = NSMenuItem(title: tr("Chụp màn hình \(dev) vào Clipboard", "Capture Phone Screenshot to Clipboard"), action: #selector(menuCaptureScreenshotClicked), keyEquivalent: "S")
         screenshotItem.keyEquivalentModifierMask = [.command, .shift]
+        screenshotItem.image = sfSymbol("camera")
         screenshotItem.target = self
         menu.addItem(screenshotItem)
 
-        let pullImgItem = NSMenuItem(title: tr("🖼 Lấy ảnh vừa chụp từ điện thoại vào Clipboard", "🖼 Pull Latest Phone Photo to Clipboard"), action: #selector(menuPullLatestImageClicked), keyEquivalent: "C")
+        let pullImgItem = NSMenuItem(title: tr("Lấy ảnh vừa chụp từ điện thoại vào Clipboard", "Pull Latest Phone Photo to Clipboard"), action: #selector(menuPullLatestImageClicked), keyEquivalent: "C")
         pullImgItem.keyEquivalentModifierMask = [.command, .shift]
+        pullImgItem.image = sfSymbol("photo")
         pullImgItem.target = self
         menu.addItem(pullImgItem)
 
-        let pasteImgItem = NSMenuItem(title: tr("📤 Gửi ảnh trong Clipboard Mac sang điện thoại", "📤 Send Mac Clipboard Image to Phone"), action: #selector(menuSendClipboardImageClicked), keyEquivalent: "")
+        let pasteImgItem = NSMenuItem(title: tr("Gửi ảnh trong Clipboard Mac sang điện thoại", "Send Mac Clipboard Image to Phone"), action: #selector(menuSendClipboardImageClicked), keyEquivalent: "")
+        pasteImgItem.image = sfSymbol("square.and.arrow.up")
         pasteImgItem.target = self
         menu.addItem(pasteImgItem)
 
         menu.addItem(NSMenuItem.separator())
 
-        let handoffToPhoneItem = NSMenuItem(title: tr("🌐 Mở Tab Safari / Chrome hiện tại trên điện thoại", "🌐 Open Current Safari / Chrome Tab on Phone"), action: #selector(menuHandoffUrlToPhoneClicked), keyEquivalent: "U")
+        let handoffToPhoneItem = NSMenuItem(title: tr("Mở Tab Safari / Chrome hiện tại trên điện thoại", "Open Current Safari / Chrome Tab on Phone"), action: #selector(menuHandoffUrlToPhoneClicked), keyEquivalent: "U")
         handoffToPhoneItem.keyEquivalentModifierMask = [.command, .shift]
+        handoffToPhoneItem.image = sfSymbol("safari")
         handoffToPhoneItem.target = self
         menu.addItem(handoffToPhoneItem)
 
-        let pullUrlItem = NSMenuItem(title: tr("📲 Mở trang web đang xem từ điện thoại lên Mac", "📲 Open Active Phone Web Page on Mac"), action: #selector(menuPullBrowserUrlFromPhoneClicked), keyEquivalent: "")
+        let pullUrlItem = NSMenuItem(title: tr("Mở trang web đang xem từ điện thoại lên Mac", "Open Active Phone Web Page on Mac"), action: #selector(menuPullBrowserUrlFromPhoneClicked), keyEquivalent: "")
+        pullUrlItem.image = sfSymbol("arrow.up.forward.app")
         pullUrlItem.target = self
         menu.addItem(pullUrlItem)
 
         menu.addItem(NSMenuItem.separator())
 
-        let hotspotItem = NSMenuItem(title: tr("📡 Điểm phát sóng 5G (Instant Hotspot)", "📡 5G Instant Wi-Fi Hotspot"), action: #selector(menuToggleHotspotClicked), keyEquivalent: "")
+        let hotspotItem = NSMenuItem(title: tr("Điểm phát sóng 5G (Instant Hotspot)", "5G Instant Wi-Fi Hotspot"), action: #selector(menuToggleHotspotClicked), keyEquivalent: "")
+        hotspotItem.image = sfSymbol("personalhotspot")
         hotspotItem.target = self
         menu.addItem(hotspotItem)
         self.menuHotspotItem = hotspotItem
 
-        let dndItem = NSMenuItem(title: tr("🌙 Không làm phiền (Do Not Disturb)", "🌙 Do Not Disturb (Focus Sync)"), action: #selector(menuToggleDndClicked), keyEquivalent: "")
+        let dndItem = NSMenuItem(title: tr("Không làm phiền (Do Not Disturb)", "Do Not Disturb (Focus Sync)"), action: #selector(menuToggleDndClicked), keyEquivalent: "")
+        dndItem.image = sfSymbol("moon.fill")
         dndItem.target = self
         menu.addItem(dndItem)
         self.menuDndItem = dndItem
 
-        let ringItem = NSMenuItem(title: tr("🔔 Đổ chuông tìm điện thoại (Find My Phone)", "🔔 Ring My Galaxy Phone at Max Volume"), action: #selector(menuRingPhoneClicked), keyEquivalent: "")
+        let ringItem = NSMenuItem(title: tr("Đổ chuông tìm điện thoại (Find My Phone)", "Ring My Galaxy Phone at Max Volume"), action: #selector(menuRingPhoneClicked), keyEquivalent: "")
+        ringItem.image = sfSymbol("bell")
         ringItem.target = self
         menu.addItem(ringItem)
 
-        let proxItem = NSMenuItem(title: tr("🔒 Tự động khóa Mac khi cầm điện thoại đi xa", "🔒 Auto-Lock Mac When Phone Leaves Proximity"), action: #selector(menuToggleProximityLockClicked), keyEquivalent: "")
+        let proxItem = NSMenuItem(title: tr("Tự động khóa Mac khi cầm điện thoại đi xa", "Auto-Lock Mac When Phone Leaves Proximity"), action: #selector(menuToggleProximityLockClicked), keyEquivalent: "")
+        proxItem.image = sfSymbol("lock.fill")
         proxItem.target = self
         menu.addItem(proxItem)
         self.menuProximityLockItem = proxItem
@@ -3998,7 +4301,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         menu.addItem(NSMenuItem.separator())
 
         // Language / Ngôn ngữ Submenu
-        let langParent = NSMenuItem(title: tr("🌐 Ngôn ngữ (Language)", "🌐 Language"), action: nil, keyEquivalent: "")
+        let langParent = NSMenuItem(title: tr("Ngôn ngữ (Language)", "Language"), action: nil, keyEquivalent: "")
+        langParent.image = sfSymbol("globe")
         let langSub = NSMenu(title: "Language")
         let pref = languagePreference
         let itemAuto = NSMenuItem(title: tr("Tự động theo hệ thống (Auto)", "System Default (Auto)"), action: #selector(menuSetLangAuto), keyEquivalent: "")
@@ -4029,6 +4333,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         updateMenuBarUI()
     }
 
+    @objc func menuSetRes1080Clicked() { applyDeXResolution("1080p") }
+    @objc func menuSetRes1440Clicked() { applyDeXResolution("1440p") }
+    @objc func menuSetRes4KClicked() { applyDeXResolution("4k") }
+
     @objc func menuSetLangAuto() { applyLanguagePreference("auto") }
     @objc func menuSetLangEn() { applyLanguagePreference("en") }
     @objc func menuSetLangVi() { applyLanguagePreference("vi") }
@@ -4045,23 +4353,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             guard let self = self else { return }
             let dev = self.phoneDeviceName
             if self.phoneBatteryPercent >= 0 {
-                let bolt = self.phoneIsCharging ? " ⚡" : ""
-                self.statusItem?.button?.title = "📱 \(self.phoneBatteryPercent)%\(bolt)"
+                let symName = self.phoneIsCharging ? "bolt.fill" : "iphone"
+                self.statusItem?.button?.image = self.sfSymbol(symName)
+                self.statusItem?.button?.title = " \(self.phoneBatteryPercent)%"
                 let chargeText = self.phoneIsCharging ? self.tr(" (Đang sạc)", " (Charging)") : ""
-                let dndBadge = self.phoneDndActive ? " • 🌙 DND" : ""
-                let hsBadge = self.phoneHotspotActive ? " • 📡 5G Hotspot" : ""
+                let dndBadge = self.phoneDndActive ? " • DND" : ""
+                let hsBadge = self.phoneHotspotActive ? " • 5G Hotspot" : ""
                 let battWord = self.tr("Pin", "Battery")
                 self.menuHeaderItem?.title = "\(dev) • \(battWord) \(self.phoneBatteryPercent)%\(chargeText)\(dndBadge)\(hsBadge)"
             } else {
-                self.statusItem?.button?.title = "📱 Samport"
+                self.statusItem?.button?.image = self.sfSymbol("iphone")
+                self.statusItem?.button?.title = " Samport"
                 self.menuHeaderItem?.title = self.tr("\(dev) • Chưa kết nối", "\(dev) • Disconnected")
             }
 
             if !self.phoneMediaTitle.isEmpty {
                 let artistSuffix = self.phoneMediaArtist.isEmpty ? "" : " — \(self.phoneMediaArtist)"
-                self.menuNowPlayingItem?.title = "🎵 \(self.phoneMediaTitle)\(artistSuffix)"
+                self.menuNowPlayingItem?.title = "\(self.phoneMediaTitle)\(artistSuffix)"
             } else {
-                self.menuNowPlayingItem?.title = self.tr("🎵 Điều khiển Nhạc trên \(dev)", "🎵 Media Controls (\(dev))")
+                self.menuNowPlayingItem?.title = self.tr("Điều khiển Nhạc trên \(dev)", "Media Controls (\(dev))")
             }
 
             self.menuHotspotItem?.state = self.phoneHotspotActive ? .on : .off
@@ -4168,8 +4478,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             DispatchQueue.main.async {
                 self.showFloatingToastBanner(
                     title: self.phoneHotspotActive
-                        ? self.tr("📡 Đã bật Điểm phát sóng 5G trên \(dev)", "📡 5G Hotspot Enabled on \(dev)")
-                        : self.tr("📡 Đã tắt Điểm phát sóng 5G trên \(dev)", "📡 5G Hotspot Disabled on \(dev)"),
+                        ? self.tr("Đã bật Điểm phát sóng 5G trên \(dev)", "5G Hotspot Enabled on \(dev)")
+                        : self.tr("Đã tắt Điểm phát sóng 5G trên \(dev)", "5G Hotspot Disabled on \(dev)"),
                     subtitle: "Samport Instant Hotspot",
                     body: "",
                     isOTP: false
@@ -4189,8 +4499,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             DispatchQueue.main.async {
                 self.showFloatingToastBanner(
                     title: self.phoneDndActive
-                        ? self.tr("🌙 Đã bật Không làm phiền (DND) trên \(dev)", "🌙 Do Not Disturb Enabled on \(dev)")
-                        : self.tr("🌙 Đã tắt Không làm phiền (DND) trên \(dev)", "🌙 Do Not Disturb Disabled on \(dev)"),
+                        ? self.tr("Đã bật Không làm phiền (DND) trên \(dev)", "Do Not Disturb Enabled on \(dev)")
+                        : self.tr("Đã tắt Không làm phiền (DND) trên \(dev)", "Do Not Disturb Disabled on \(dev)"),
                     subtitle: "Samport Focus Sync",
                     body: "",
                     isOTP: false
@@ -4208,8 +4518,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             DispatchQueue.main.async {
                 self.showFloatingToastBanner(
                     title: ringing
-                        ? self.tr("🔔 Đang đổ chuông \(dev) ở âm lượng tối đa!", "🔔 Ringing \(dev) at Max Volume!")
-                        : self.tr("🔕 Đã tắt chuông tìm điện thoại", "🔕 Stopped Ringing \(dev)"),
+                        ? self.tr("Đang đổ chuông \(dev) ở âm lượng tối đa", "Ringing \(dev) at Max Volume")
+                        : self.tr("Đã tắt chuông tìm điện thoại", "Stopped Ringing \(dev)"),
                     subtitle: self.tr("Nhấn lại mục này để tắt chuông sớm", "Click again to stop ringing early"),
                     body: "",
                     isOTP: false
@@ -4225,8 +4535,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let dev = phoneDeviceName
         showFloatingToastBanner(
             title: proximityAutoLockEnabled
-                ? tr("🔒 Đã bật Tự động khóa Mac khi cầm \(dev) đi xa", "🔒 Proximity Auto-Lock Enabled")
-                : tr("🔓 Đã tắt Tự động khóa Mac", "🔓 Proximity Auto-Lock Disabled"),
+                ? tr("Đã bật Tự động khóa Mac khi cầm \(dev) đi xa", "Proximity Auto-Lock Enabled")
+                : tr("Đã tắt Tự động khóa Mac", "Proximity Auto-Lock Disabled"),
             subtitle: proximityAutoLockEnabled
                 ? tr("Mac sẽ tự khóa màn hình sau 30 giây mất kết nối với \(dev)", "Mac will lock 30s after \(dev) disconnects")
                 : "",
@@ -4469,12 +4779,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let displayCaller = caller.isEmpty ? tr("Số đang gọi đến", "Incoming Caller") : caller
         let alert = NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = tr("📞 Cuộc gọi đến trên \(phoneDeviceName)", "📞 Incoming Call on \(phoneDeviceName)")
+        alert.messageText = tr("Cuộc gọi đến trên \(phoneDeviceName)", "Incoming Call on \(phoneDeviceName)")
         alert.informativeText = tr("Người gọi: \(displayCaller)\nBạn muốn xử lý cuộc gọi này như thế nào?", "Caller: \(displayCaller)\nHow would you like to handle this call?")
         alert.icon = appLogoImage()
-        alert.addButton(withTitle: tr("📞 Nghe máy (Loa ngoài)", "📞 Answer (Speakerphone)"))
-        alert.addButton(withTitle: tr("📵 Từ chối cuộc gọi", "📵 Reject Call"))
-        alert.addButton(withTitle: tr("💬 Từ chối & Nhắn SMS bận", "💬 Reject & Send Busy SMS"))
+        alert.addButton(withTitle: tr("Nghe máy (Loa ngoài)", "Answer (Speakerphone)"))
+        alert.addButton(withTitle: tr("Từ chối cuộc gọi", "Reject Call"))
+        alert.addButton(withTitle: tr("Từ chối & Nhắn SMS bận", "Reject & Send Busy SMS"))
         alert.addButton(withTitle: tr("Đóng", "Dismiss"))
 
         NSApp.activate(ignoringOtherApps: true)
@@ -4521,7 +4831,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func capturePhoneScreenshotToClipboard() {
         let dev = phoneDeviceName
-        statusLabel?.stringValue = tr("📸 Đang chụp màn hình \(dev)...", "📸 Capturing \(dev) screenshot...")
+        statusLabel?.stringValue = tr("Đang chụp màn hình \(dev)...", "Capturing \(dev) screenshot...")
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             guard let self = self else { return }
             guard let pngData = self.requestPhoneBinaryImage(magic4: "SCRN"),
@@ -4542,10 +4852,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 pb.clearContents()
                 pb.setData(pngData, forType: .png)
                 pb.writeObjects([img])
-                self.statusLabel?.stringValue = self.tr("📸 Đã copy ảnh chụp màn hình \(dev)!", "📸 \(dev) screenshot copied!")
+                self.statusLabel?.stringValue = self.tr("Đã copy ảnh chụp màn hình \(dev)", "\(dev) screenshot copied")
                 self.statusLabel?.textColor = .systemGreen
                 self.showFloatingToastBanner(
-                    title: self.tr("📸 Đã chụp màn hình \(dev) vào Clipboard!", "📸 \(dev) Screenshot Copied to Clipboard!"),
+                    title: self.tr("Đã chụp màn hình \(dev) vào Clipboard", "\(dev) Screenshot Copied to Clipboard"),
                     subtitle: self.tr("Nhấn ⌘V để dán ngay vào ứng dụng trên Mac", "Press ⌘V to paste into any Mac app"),
                     body: "",
                     isOTP: true
@@ -4556,7 +4866,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func pullLatestPhoneImageToClipboard() {
         let dev = phoneDeviceName
-        statusLabel?.stringValue = tr("🖼 Đang lấy ảnh mới nhất từ \(dev)...", "🖼 Pulling latest image from \(dev)...")
+        statusLabel?.stringValue = tr("Đang lấy ảnh mới nhất từ \(dev)...", "Pulling latest image from \(dev)...")
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             guard let self = self else { return }
             guard let imgData = self.requestPhoneBinaryImage(magic4: "GIMG"),
@@ -4576,10 +4886,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 let pb = NSPasteboard.general
                 pb.clearContents()
                 pb.writeObjects([img])
-                self.statusLabel?.stringValue = self.tr("🖼 Đã copy ảnh từ \(dev) vào Clipboard!", "🖼 Photo from \(dev) copied to Clipboard!")
+                self.statusLabel?.stringValue = self.tr("Đã copy ảnh từ \(dev) vào Clipboard", "Photo from \(dev) copied to Clipboard")
                 self.statusLabel?.textColor = .systemGreen
                 self.showFloatingToastBanner(
-                    title: self.tr("🖼 Đã lấy ảnh mới nhất từ \(dev) vào Clipboard!", "🖼 Latest Photo from \(dev) Copied to Clipboard!"),
+                    title: self.tr("Đã lấy ảnh mới nhất từ \(dev) vào Clipboard", "Latest Photo from \(dev) Copied to Clipboard"),
                     subtitle: self.tr("Nhấn ⌘V để dán ngay vào ứng dụng trên Mac", "Press ⌘V to paste into any Mac app"),
                     body: "",
                     isOTP: true
@@ -4610,7 +4920,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func pasteImageToPhone(pngData: Data) {
         let dev = phoneDeviceName
-        statusLabel?.stringValue = tr("📤 Đang gửi ảnh sang \(dev)...", "📤 Sending image to \(dev)...")
+        statusLabel?.stringValue = tr("Đang gửi ảnh sang \(dev)...", "Sending image to \(dev)...")
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             guard let self = self else { return }
             var success = false
@@ -4636,10 +4946,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
             DispatchQueue.main.async {
                 if success {
-                    self.statusLabel?.stringValue = self.tr("📤 Đã gửi ảnh sang Bộ sưu tập \(dev)!", "📤 Image saved to \(dev) Gallery!")
+                    self.statusLabel?.stringValue = self.tr("Đã gửi ảnh sang Bộ sưu tập \(dev)", "Image saved to \(dev) Gallery")
                     self.statusLabel?.textColor = .systemGreen
                     self.showFloatingToastBanner(
-                        title: self.tr("📤 Đã gửi ảnh từ Clipboard Mac sang \(dev)!", "📤 Sent Mac Clipboard Image to \(dev)!"),
+                        title: self.tr("Đã gửi ảnh từ Clipboard Mac sang \(dev)", "Sent Mac Clipboard Image to \(dev)"),
                         subtitle: self.tr("Đã lưu vào Bộ sưu tập (Pictures/Samport) & Download", "Saved to Gallery (Pictures/Samport) & Download"),
                         body: "",
                         isOTP: false
@@ -4705,7 +5015,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             DispatchQueue.main.async {
                 if resp.hasPrefix("OK:") {
                     self.showFloatingToastBanner(
-                        title: self.tr("🌐 Đã mở trang web trên \(dev)!", "🌐 Opened Web Page on \(dev)!"),
+                        title: self.tr("Đã mở trang web trên \(dev)", "Opened Web Page on \(dev)"),
                         subtitle: urlStr,
                         body: "",
                         isOTP: false
@@ -4727,7 +5037,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 if !urlStr.isEmpty, let url = URL(string: urlStr) {
                     NSWorkspace.shared.open(url)
                     self.showFloatingToastBanner(
-                        title: self.tr("📲 Đã mở trang web từ \(dev) lên Mac!", "📲 Opened Web Page from \(dev) on Mac!"),
+                        title: self.tr("Đã mở trang web từ \(dev) lên Mac", "Opened Web Page from \(dev) on Mac"),
                         subtitle: urlStr,
                         body: "",
                         isOTP: false

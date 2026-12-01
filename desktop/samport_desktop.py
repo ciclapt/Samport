@@ -314,6 +314,10 @@ class DaemonInputClient:
         try:
             s = socket.create_connection((self._host, self._port), timeout=2.0)
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            try:
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)  # DSCP EF (Wi-Fi WMM interactive priority)
+            except Exception:
+                pass
             s.sendall(b"INPT")
             self._sock = s
             return True
@@ -587,8 +591,12 @@ class WFDSinkSession:
                 )
                 if not self.use_wifi_lan and self.serial:
                     run_adb(["shell", wfd_cfg_cmd], self.serial)
+                transport_tok = "WIFI" if self.use_wifi_lan else "USB"
                 fold_suffix = (":INNER" if self.fold_inner_screen else ":OUTER") if self.wfd_mode == 0 else ""
-                resp = self.send_daemon_cmd(f"START_WFD_DEX:{listen_ip}:{self.wfd_mode}{fold_suffix}")
+                res_w = getattr(self, "target_width", 1920)
+                res_h = getattr(self, "target_height", 1080)
+                res_suffix = f":{res_w}x{res_h}:{transport_tok}" if self.wfd_mode == 2 else f":{transport_tok}"
+                resp = self.send_daemon_cmd(f"START_WFD_DEX:{listen_ip}:{self.wfd_mode}{fold_suffix}{res_suffix}")
                 if resp and resp.startswith("OK:STARTED:"):
                     time.sleep(0.65)
                 else:
@@ -1579,6 +1587,11 @@ class SamportMainWindow(QMainWindow):
             on_audio_pcm_le=lambda pcm: self.signals.audio_pcm.emit(pcm),
             on_session_ended=lambda: self.signals.session_ended.emit(),
         )
+        res_map = {"1080p": (1920, 1080, 60), "1440p": (2560, 1440, 60), "4k": (3840, 2160, 30)}
+        tw, th, tfps = res_map.get(getattr(self, "selected_dex_res", "1080p"), (1920, 1080, 60))
+        session.target_width = 1920 if is_phone_mode else tw
+        session.target_height = 1080 if is_phone_mode else th
+        session.fps = 60 if is_phone_mode else tfps
 
         vwidget = DeXInteractiveWidget(
             is_phone_mirror=is_phone_mode,
@@ -1921,87 +1934,102 @@ class SamportMainWindow(QMainWindow):
         tray.setToolTip("Samport Continuity Suite")
 
         menu = QMenu(self)
-        self.act_header = QAction(tr("Galaxy Z Fold8 • Đang chờ kết nối", "Galaxy Z Fold8 • Waiting for phone"), self)
+        self.act_header = QAction(tr("Galaxy • Đang chờ kết nối", "Galaxy • Waiting for phone"), self)
         self.act_header.setEnabled(False)
         menu.addAction(self.act_header)
 
-        act_show = QAction(tr("🖥 Mở bảng điều khiển Samport", "🖥 Open Samport Control Panel"), self)
+        act_show = QAction(tr("Mở bảng điều khiển Samport", "Open Samport Control Panel"), self)
         act_show.triggered.connect(lambda: (self.showNormal(), self.raise_(), self.activateWindow()))
         menu.addAction(act_show)
 
         menu.addSeparator()
 
-        act_dex = QAction(tr("🚀 Bật / Tắt Samsung DeX (1080p60)", "🚀 Toggle Samsung DeX (1080p60)"), self)
+        act_dex = QAction(tr("Bật / Tắt Samsung DeX", "Toggle Samsung DeX"), self)
         act_dex.triggered.connect(lambda: (setattr(self, "selected_wfd_mode", 2), self._update_toggle_ui(), self._on_toggle_clicked()))
         menu.addAction(act_dex)
 
-        act_mirror_out = QAction(tr("📱 Chiếu màn hình Fold8 (Màn ngoài)", "📱 Phone Mirror (Cover Screen)"), self)
+        res_menu = menu.addMenu(tr("Độ phân giải DeX", "DeX Resolution"))
+        self.selected_dex_res = getattr(self, "selected_dex_res", "1080p")
+        self._res_actions = {}
+        for res_key, res_label in [
+            ("1080p", "1080p Full HD (1920x1080 • 60fps)"),
+            ("1440p", tr("1440p QHD (2560x1440 • 60fps — Chuẩn 4K/5K)", "1440p QHD (2560x1440 • 60fps — Best for 4K/5K)")),
+            ("4k", "4K UHD (3840x2160 • 30fps)"),
+        ]:
+            act_r = QAction(res_label, self)
+            act_r.setCheckable(True)
+            act_r.setChecked(self.selected_dex_res == res_key)
+            act_r.triggered.connect(lambda checked=False, k=res_key: self._set_dex_resolution(k))
+            res_menu.addAction(act_r)
+            self._res_actions[res_key] = act_r
+
+        act_mirror_out = QAction(tr("Chiếu màn hình (Màn ngoài)", "Phone Mirror (Cover Screen)"), self)
         act_mirror_out.triggered.connect(lambda: (setattr(self, "selected_wfd_mode", 0), self._switch_fold_screen(False), self._start_session() if self.wfd_session is None else None))
         menu.addAction(act_mirror_out)
 
-        act_mirror_in = QAction(tr("📖 Chiếu màn hình Fold8 (Màn trong)", "📖 Phone Mirror (Inner Screen)"), self)
+        act_mirror_in = QAction(tr("Chiếu màn hình (Màn trong)", "Phone Mirror (Inner Screen)"), self)
         act_mirror_in.triggered.connect(lambda: (setattr(self, "selected_wfd_mode", 0), self._switch_fold_screen(True), self._start_session() if self.wfd_session is None else None))
         menu.addAction(act_mirror_in)
 
         menu.addSeparator()
 
-        self.act_now_playing = QAction(tr("🎵 Điều khiển Nhạc trên Fold8", "🎵 Fold8 Media Controls"), self)
+        self.act_now_playing = QAction(tr("Điều khiển Nhạc", "Media Controls"), self)
         self.act_now_playing.setEnabled(False)
         menu.addAction(self.act_now_playing)
 
-        act_play = QAction(tr("⏯ Phát / Tạm dừng (Play / Pause)", "⏯ Play / Pause"), self)
+        act_play = QAction(tr("Phát / Tạm dừng (Play / Pause)", "Play / Pause"), self)
         act_play.triggered.connect(lambda: threading.Thread(target=lambda: self.send_daemon_cmd_sync("MEDIA_CTRL:PLAY_PAUSE"), daemon=True).start())
         menu.addAction(act_play)
 
-        act_next = QAction(tr("⏭ Bài tiếp theo (Next Track)", "⏭ Next Track"), self)
+        act_next = QAction(tr("Bài tiếp theo (Next Track)", "Next Track"), self)
         act_next.triggered.connect(lambda: threading.Thread(target=lambda: self.send_daemon_cmd_sync("MEDIA_CTRL:NEXT"), daemon=True).start())
         menu.addAction(act_next)
 
-        act_prev = QAction(tr("⏮ Bài trước đó (Previous Track)", "⏮ Previous Track"), self)
+        act_prev = QAction(tr("Bài trước đó (Previous Track)", "Previous Track"), self)
         act_prev.triggered.connect(lambda: threading.Thread(target=lambda: self.send_daemon_cmd_sync("MEDIA_CTRL:PREV"), daemon=True).start())
         menu.addAction(act_prev)
 
         menu.addSeparator()
 
-        act_scrn = QAction(tr("📸 Chụp màn hình Fold8 vào Clipboard (Ctrl+Shift+S)", "📸 Capture Fold8 Screenshot to Clipboard (Ctrl+Shift+S)"), self)
+        act_scrn = QAction(tr("Chụp màn hình vào Clipboard (Ctrl+Shift+S)", "Capture Screenshot to Clipboard (Ctrl+Shift+S)"), self)
         act_scrn.triggered.connect(self._capture_screenshot_to_clipboard)
         menu.addAction(act_scrn)
 
-        act_pull_img = QAction(tr("🖼 Lấy ảnh vừa chụp từ Fold8 vào Clipboard (Ctrl+Shift+C)", "🖼 Pull Latest Fold8 Photo to Clipboard (Ctrl+Shift+C)"), self)
+        act_pull_img = QAction(tr("Lấy ảnh vừa chụp từ điện thoại vào Clipboard (Ctrl+Shift+C)", "Pull Latest Phone Photo to Clipboard (Ctrl+Shift+C)"), self)
         act_pull_img.triggered.connect(self._pull_latest_image_to_clipboard)
         menu.addAction(act_pull_img)
 
-        act_push_img = QAction(tr("📤 Gửi ảnh trong Clipboard PC sang Fold8", "📤 Send PC Clipboard Image to Fold8"), self)
+        act_push_img = QAction(tr("Gửi ảnh trong Clipboard PC sang điện thoại", "Send PC Clipboard Image to Phone"), self)
         act_push_img.triggered.connect(self._send_clipboard_image_menu)
         menu.addAction(act_push_img)
 
         menu.addSeparator()
 
-        act_handoff = QAction(tr("🌐 Mở Link trong Clipboard PC trên Fold8 (Ctrl+Shift+U)", "🌐 Open PC Clipboard URL on Fold8 (Ctrl+Shift+U)"), self)
+        act_handoff = QAction(tr("Mở Link trong Clipboard PC trên điện thoại (Ctrl+Shift+U)", "Open PC Clipboard URL on Phone (Ctrl+Shift+U)"), self)
         act_handoff.triggered.connect(self._handoff_url_to_phone)
         menu.addAction(act_handoff)
 
-        act_pull_url = QAction(tr("📲 Mở trang web đang xem từ Fold8 lên PC", "📲 Open Active Fold8 Web Page on PC"), self)
+        act_pull_url = QAction(tr("Mở trang web đang xem từ điện thoại lên PC", "Open Active Phone Web Page on PC"), self)
         act_pull_url.triggered.connect(self._pull_browser_url_from_phone)
         menu.addAction(act_pull_url)
 
         menu.addSeparator()
 
-        self.act_hotspot = QAction(tr("📡 Điểm phát sóng 5G (Instant Hotspot)", "📡 5G Instant Wi-Fi Hotspot"), self)
+        self.act_hotspot = QAction(tr("Điểm phát sóng 5G (Instant Hotspot)", "5G Instant Wi-Fi Hotspot"), self)
         self.act_hotspot.setCheckable(True)
         self.act_hotspot.triggered.connect(self._toggle_hotspot_menu)
         menu.addAction(self.act_hotspot)
 
-        self.act_dnd = QAction(tr("🌙 Không làm phiền (Do Not Disturb)", "🌙 Do Not Disturb (Focus Sync)"), self)
+        self.act_dnd = QAction(tr("Không làm phiền (Do Not Disturb)", "Do Not Disturb (Focus Sync)"), self)
         self.act_dnd.setCheckable(True)
         self.act_dnd.triggered.connect(self._toggle_dnd_menu)
         menu.addAction(self.act_dnd)
 
-        act_ring = QAction(tr("🔔 Đổ chuông tìm điện thoại (Find My Fold8)", "🔔 Ring My Fold8 at Max Volume"), self)
+        act_ring = QAction(tr("Đổ chuông tìm điện thoại (Find My Phone)", "Ring My Galaxy Phone at Max Volume"), self)
         act_ring.triggered.connect(self._ring_phone_menu)
         menu.addAction(act_ring)
 
-        self.act_prox_lock = QAction(tr("🔒 Tự động khóa PC khi cầm điện thoại đi xa", "🔒 Auto-Lock PC When Fold8 Leaves Proximity"), self)
+        self.act_prox_lock = QAction(tr("Tự động khóa PC khi cầm điện thoại đi xa", "Auto-Lock PC When Phone Leaves Proximity"), self)
         self.act_prox_lock.setCheckable(True)
         self.act_prox_lock.triggered.connect(self._toggle_proximity_lock_menu)
         menu.addAction(self.act_prox_lock)
@@ -2016,14 +2044,20 @@ class SamportMainWindow(QMainWindow):
         tray.show()
         self.tray_icon = tray
 
+    def _set_dex_resolution(self, key: str) -> None:
+        self.selected_dex_res = key
+        for k, act in getattr(self, "_res_actions", {}).items():
+            act.setChecked(k == key)
+        if self.wfd_session is not None and self.selected_wfd_mode == 2:
+            self._start_session()
+
     def _update_tray_ui(self) -> None:
         if self.tray_icon is None:
             return
         dev = self.phone_device_name
         if self.phone_battery >= 0:
-            bolt = " ⚡" if self.phone_charging else ""
-            self.tray_icon.setToolTip(f"Samport • {dev} ({self.phone_battery}%{bolt})")
             charge_txt = tr(" (Đang sạc)", " (Charging)") if self.phone_charging else ""
+            self.tray_icon.setToolTip(f"Samport • {dev} ({self.phone_battery}%{charge_txt})")
             batt_word = tr("Pin", "Battery")
             self.act_header.setText(f"{dev} • {batt_word} {self.phone_battery}%{charge_txt}")
         else:
@@ -2032,9 +2066,9 @@ class SamportMainWindow(QMainWindow):
 
         if self.phone_media_title:
             artist = f" — {self.phone_media_artist}" if self.phone_media_artist else ""
-            self.act_now_playing.setText(f"🎵 {self.phone_media_title}{artist}")
+            self.act_now_playing.setText(f"{self.phone_media_title}{artist}")
         else:
-            self.act_now_playing.setText(tr(f"🎵 Điều khiển Nhạc trên {dev}", f"🎵 Media Controls ({dev})"))
+            self.act_now_playing.setText(tr(f"Điều khiển Nhạc trên {dev}", f"Media Controls ({dev})"))
 
         self.act_hotspot.setChecked(self.phone_hotspot)
         self.act_dnd.setChecked(self.phone_dnd)
@@ -2151,18 +2185,18 @@ class SamportMainWindow(QMainWindow):
         self._last_handoff_ts = now
         webbrowser.open(url)
         self._show_tray_toast(
-            tr("🌐 Đã mở liên kết từ Galaxy Z Fold8", "🌐 Opened Link from Galaxy Z Fold8"),
+            tr("Đã mở liên kết từ điện thoại", "Opened Link from Phone"),
             url,
         )
 
     def _present_incoming_call_dialog(self, caller: str) -> None:
         disp = caller or tr("Số đang gọi đến", "Incoming Caller")
         box = QMessageBox(self)
-        box.setWindowTitle(tr("📞 Cuộc gọi đến trên Galaxy Z Fold8", "📞 Incoming Call on Galaxy Z Fold8"))
+        box.setWindowTitle(tr("Cuộc gọi đến", "Incoming Call"))
         box.setText(tr(f"Người gọi: {disp}\nBạn muốn xử lý cuộc gọi này như thế nào?", f"Caller: {disp}\nHow would you like to handle this call?"))
-        btn_ans = box.addButton(tr("📞 Nghe máy (Loa ngoài)", "📞 Answer (Speakerphone)"), QMessageBox.ButtonRole.AcceptRole)
-        btn_rej = box.addButton(tr("📵 Từ chối cuộc gọi", "📵 Reject Call"), QMessageBox.ButtonRole.DestructiveRole)
-        btn_sms = box.addButton(tr("💬 Từ chối & Nhắn SMS bận", "💬 Reject & Send Busy SMS"), QMessageBox.ButtonRole.ActionRole)
+        btn_ans = box.addButton(tr("Nghe máy (Loa ngoài)", "Answer (Speakerphone)"), QMessageBox.ButtonRole.AcceptRole)
+        btn_rej = box.addButton(tr("Từ chối cuộc gọi", "Reject Call"), QMessageBox.ButtonRole.DestructiveRole)
+        btn_sms = box.addButton(tr("Từ chối & Nhắn SMS bận", "Reject & Send Busy SMS"), QMessageBox.ButtonRole.ActionRole)
         box.addButton(tr("Đóng", "Dismiss"), QMessageBox.ButtonRole.RejectRole)
         box.exec()
         clicked = box.clickedButton()
@@ -2202,7 +2236,7 @@ class SamportMainWindow(QMainWindow):
         return None
 
     def _capture_screenshot_to_clipboard(self) -> None:
-        self.status_lbl.setText(tr("📸 Đang chụp màn hình Fold8...", "📸 Capturing Fold8 screenshot..."))
+        self.status_lbl.setText(tr("Đang chụp màn hình...", "Capturing screenshot..."))
 
         def worker() -> None:
             raw = self._request_phone_binary_image(b"SCRN")
@@ -2214,10 +2248,10 @@ class SamportMainWindow(QMainWindow):
                     0,
                     lambda: (
                         QGuiApplication.clipboard().setImage(img),
-                        self.status_lbl.setText(tr("📸 Đã copy ảnh chụp màn hình Fold8!", "📸 Fold8 screenshot copied!")),
+                        self.status_lbl.setText(tr("Đã copy ảnh chụp màn hình", "Screenshot copied")),
                         self._show_tray_toast(
-                            tr("📸 Đã chụp màn hình Fold8 vào Clipboard!", "📸 Fold8 Screenshot Copied to Clipboard!"),
-                            tr("Nhấn Ctrl+V để dán ngay vào Zalo, Messenger, Word...", "Press Ctrl+V to paste into any app"),
+                            tr("Đã chụp màn hình vào Clipboard", "Screenshot Copied to Clipboard"),
+                            tr("Nhấn Ctrl+V để dán ngay vào ứng dụng trên PC", "Press Ctrl+V to paste into any app"),
                         ),
                     ),
                 )
@@ -2225,7 +2259,7 @@ class SamportMainWindow(QMainWindow):
         threading.Thread(target=worker, daemon=True).start()
 
     def _pull_latest_image_to_clipboard(self) -> None:
-        self.status_lbl.setText(tr("🖼 Đang lấy ảnh mới nhất từ Fold8...", "🖼 Pulling latest image from Fold8..."))
+        self.status_lbl.setText(tr("Đang lấy ảnh mới nhất từ điện thoại...", "Pulling latest image from phone..."))
 
         def worker() -> None:
             raw = self._request_phone_binary_image(b"GIMG")
@@ -2237,9 +2271,9 @@ class SamportMainWindow(QMainWindow):
                     0,
                     lambda: (
                         QGuiApplication.clipboard().setImage(img),
-                        self.status_lbl.setText(tr("🖼 Đã copy ảnh từ Fold8 vào Clipboard!", "🖼 Fold8 photo copied to Clipboard!")),
+                        self.status_lbl.setText(tr("Đã copy ảnh từ điện thoại vào Clipboard", "Phone photo copied to Clipboard")),
                         self._show_tray_toast(
-                            tr("🖼 Đã lấy ảnh mới nhất từ Fold8 vào Clipboard!", "🖼 Latest Fold8 Photo Copied to Clipboard!"),
+                            tr("Đã lấy ảnh mới nhất từ điện thoại vào Clipboard", "Latest Phone Photo Copied to Clipboard"),
                             tr("Nhấn Ctrl+V để dán ngay vào ứng dụng trên PC", "Press Ctrl+V to paste into any app"),
                         ),
                     ),
@@ -2268,7 +2302,7 @@ class SamportMainWindow(QMainWindow):
                         resp = s.recv(512).decode("utf-8", errors="replace")
                         if resp.startswith("OK:"):
                             self.signals.toast_message.emit(
-                                tr("📤 Đã gửi ảnh từ Clipboard PC sang Fold8!", "📤 Sent PC Clipboard Image to Fold8!"),
+                                tr("Đã gửi ảnh từ Clipboard PC sang điện thoại", "Sent PC Clipboard Image to Phone"),
                                 tr("Đã lưu vào Bộ sưu tập (Pictures/Samport) & Download", "Saved to Gallery (Pictures/Samport) & Download"),
                             )
                             break
@@ -2291,7 +2325,7 @@ class SamportMainWindow(QMainWindow):
             target=lambda: (
                 self.send_daemon_cmd_sync(f"OPEN_URL:{b64}"),
                 self.signals.toast_message.emit(
-                    tr("🌐 Đã mở trang web trên Galaxy Z Fold8!", "🌐 Opened Web Page on Galaxy Z Fold8!"),
+                    tr("Đã mở trang web trên điện thoại", "Opened Web Page on Phone"),
                     url,
                 ),
             ),
@@ -2306,7 +2340,7 @@ class SamportMainWindow(QMainWindow):
                 if url:
                     webbrowser.open(url)
                     self.signals.toast_message.emit(
-                        tr("📲 Đã mở trang web từ Fold8 lên PC!", "📲 Opened Fold8 Web Page on PC!"),
+                        tr("Đã mở trang web từ điện thoại lên PC", "Opened Phone Web Page on PC"),
                         url,
                     )
 
@@ -2329,7 +2363,7 @@ class SamportMainWindow(QMainWindow):
             target=lambda: (
                 self.send_daemon_cmd_sync("RING_PHONE:AUTO"),
                 self.signals.toast_message.emit(
-                    tr("🔔 Đã gửi lệnh đổ chuông tìm Galaxy Z Fold8!", "🔔 Triggered Find My Fold8 Ring!"),
+                    tr("Đã gửi lệnh đổ chuông tìm điện thoại", "Triggered Find My Phone Ring"),
                     tr("Nhấn lại mục này để tắt chuông sớm", "Click again to stop ringing early"),
                 ),
             ),
