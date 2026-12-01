@@ -5,22 +5,22 @@
 <h1 align="center">Samport</h1>
 
 <p align="center">
-  <strong>Native Samsung Wireless &amp; Wired DeX + Phone Mirroring + Ecosystem Continuity Suite for macOS, Windows &amp; Linux (One UI 7 / 8 / 9 &amp; Android 15–17)</strong><br/>
-  Dual-Engine (<code>DeX</code> &amp; <code>Phone Mirror</code> like iPhone Mirroring) • 1-Click Fold <code>Cover | Inner</code> Screen Switcher • Physical AMOLED Screen Power-Off (0 nits) • 1080p60 High-Bitrate Hardware Decoding • 48kHz Stereo Desktop Audio • Menu Bar / System Tray Continuity Suite (Live Battery, 1-Click 5G Hotspot, DND, Find My Fold8, Media Control, Proximity Lock) • Real-Time Notification Sync &amp; Auto-OTP Clipboard Extractor • 2-Way Text &amp; Image Clipboard + 1-Click Native Screenshot (<code>Cmd/Ctrl+Shift+S</code>) • Incoming Call Popup &amp; 2-Way Web Handoff
+  <strong>Universal Native Samsung Wireless &amp; Wired DeX + iPhone-Mirroring-Style Phone Mirror + Ecosystem Continuity Suite for macOS, Windows &amp; Linux (One UI 6 / 7 / 8 / 9 — Android 14–17)</strong><br/>
+  Dual-Engine (<code>DeX</code> &amp; <code>Phone Mirror</code>) • Frameless Hover-Reveal Phone Bezel (Zero Status-Bar Overlap) • Hardware AMOLED Power-Off (0 nits) + Physical Touchscreen Lock • Dynamic Fold <code>Cover | Inner</code> Switcher • 1080p60 Hardware H.264 + 48 kHz Stereo Audio • Native macOS Notification Sync w/ Real Android App Icons &amp; Auto-OTP • 2-Way Text/Image Clipboard &amp; Lossless Screenshot (<code>Cmd/Ctrl+Shift+S</code>) • Zero-Fork 0.0% Idle CPU Daemon • Live English / Vietnamese UI
 </p>
 
 <p align="center">
   <a href="https://github.com/lechaukha12/Samport/releases/latest"><strong>Download Latest Release (.dmg, .apk, Windows &amp; Linux)</strong></a> •
-  <a href="docs/ARCHITECTURE_AND_PROTOCOL.md"><strong>Protocol &amp; Reverse-Engineering Docs</strong></a>
+  <a href="docs/ARCHITECTURE_AND_PROTOCOL.md"><strong>Technical Architecture &amp; Protocol Docs</strong></a>
 </p>
 
 ---
 
 ## Overview
 
-Samsung discontinued the official **DeX for Mac** client years ago, never released a **DeX for Linux** client, and starting with **One UI 7, One UI 8, and One UI 9 (Android 15–17)** on modern flagships such as the **Galaxy Z Fold8 (`SM-F971B`)**, completely stripped the legacy `DeXonPC` USB/daemon stack (`com.sec.android.app.dexonpc`) on **Windows** as well.
+Samsung discontinued the official **DeX for Mac** client years ago, never released a **DeX for Linux** client, and starting with **One UI 7, One UI 8, and One UI 9 (Android 15–17)** completely removed the legacy `DeXonPC` USB/daemon stack (`com.sec.android.app.dexonpc`) on **Windows** as well.
 
-**Samport** brings back a first-class, native **Samsung DeX** (`mode = 2`) and **iPhone-Mirroring-style Phone Mirroring** (`mode = 0`) experience across **macOS, Windows, and Linux** by implementing Samsung's proprietary **Wi-Fi Display (WFD) Sink &amp; UIBC protocol** directly on the desktop — paired with a companion **Samport Android APK** and lightweight `UID 2000` in-memory daemon on the Galaxy device for instant, single-tap Wireless or Wired USB-C launching without keeping ADB or Developer Options open.
+**Samport** restores a first-class, native **Samsung DeX** (`mode = 2`) and **iPhone-Mirroring-style Phone Mirroring** (`mode = 0`) experience across **macOS, Windows, and Linux** for **all modern Samsung Galaxy devices** (Galaxy S, Note, A, Tab, Z Fold, and Z Flip running **One UI 6–9 / Android 14–17**, verified live on **Galaxy Z Fold8 `SM-F971B`**). It implements Samsung's proprietary **Wi-Fi Display (WFD) Sink &amp; UIBC protocol** directly on the desktop, paired with the companion **Samport Android APK** and a zero-fork `UID 2000` in-memory daemon for instant single-tap Wireless Wi-Fi LAN or Wired USB-C sessions without keeping ADB or Developer Options active.
 
 ---
 
@@ -28,23 +28,21 @@ Samsung discontinued the official **DeX for Mac** client years ago, never releas
 
 | Feature | Description |
 | :--- | :--- |
-| **Dual-Engine Mode (`DeX` \| `Phone Mirror`)** | Switch live with 1 click between **Samsung DeX Desktop (`mode = 2`, 1920×1080 16:9)** and **Phone Mirror (`mode = 0`, vertical iPhone Mirroring style)** from either the desktop app or the Android app. |
-| **1-Click Fold `Cover \| Inner` Screen Switcher** | On Galaxy Z Fold devices (`SM-F971B`), switch between the **Outer Cover Screen (`1248 × 1972`, `468 × 740` window)** and the **Inner Main Tablet Screen (`2448 × 1848`, `860 × 649` window)** via `cmd device_state state 0 / 3` right from the desktop window titlebar — **without physically unfolding the phone on your desk**. Also auto-morphs when you physically fold/unfold the device. |
-| **Hardware Physical AMOLED Screen Power-Off (0 nits)** | During **Phone Mirror (`mode = 0`)**, `Fold8DeXDaemon` calls `SurfaceControl.setDisplayPowerMode(physicalDisplayToken, POWER_MODE_OFF = 0)` via `DisplayControl` (`libandroid_servers.so`), turning the phone's physical AMOLED panels **100% OFF (0 nits pitch-black, just like iPhone Mirroring)** while `SurfaceFlinger` and `WifiDisplaySource` continue streaming `Display 0` at 60fps. |
-| **Automatic Wireless (Wi-Fi LAN) ↔ Wired (USB-C) Handover** | Streams wirelessly over Wi-Fi LAN by default, and **automatically switches to a zero-latency wired USB-C tunnel (`127.0.0.1`)** the moment you plug in a USB-C cable (and seamlessly hands back over to wireless Wi-Fi LAN if unplugged mid-session). |
-| **1080p60 Hardware H.264 Video Decoding** | Receives Samsung's RFC 4571 RTP-over-TCP MPEG-TS stream on port `19000` (PID `0x1011`) and decodes via Apple **`VideoToolbox` / `AVSampleBufferDisplayLayer`** on macOS and **FFmpeg / PyAV (`D3D11VA` / `VAAPI` / `NVDEC`)** on Windows &amp; Linux with zero frame buffering latency. |
-| **Full-Scale 48 kHz 16-bit Stereo Audio on Desktop** | Negotiates `wfd_audio_codecs: LPCM 00000002 00` (MPEG-TS PID `0x1100`), forces non-attenuated 0 dB `r_submix` routing (`forceRemoteSubmixFullVolume` + `l_dex_key;path=dex`), and plays through **macOS `AudioToolbox`**, **Windows `WASAPI`**, or **Linux `PipeWire / PulseAudio`** (`Qt6 QAudioSink`). |
-| **Native UIBC Mouse, PC Right-Click, 2-Finger Scroll &amp; Pinch-to-Zoom** | Zero-lag cursor movement, left-click, drag, **native PC Right-Click Context Menu** in DeX (`MotionEvent.BUTTON_SECONDARY`; right-click acts as Android `BACK` in Phone Mirror mode, or `Cmd/Ctrl + [`), smooth **2-finger trackpad scrolling** with native Android `OverScroller` fling, and **2-finger Trackpad Pinch-to-Zoom** (`UIBC MultiTouch`). |
-| **Virtual USB HID Keyboard (`"DeX keyboard"`) &amp; Local IME Policy** | Registers a real kernel `/dev/uhid` USB keyboard via `HIDC` (`inputCategory = 1`) and sets `touch_keyboard = 1`, `keyboard_dex = 1`, `show_ime_with_hard_keyboard = 0` so **your phone screen never wakes up or pops up the on-screen soft keyboard** when typing on your computer. |
-| **2-Way Universal Text &amp; Image Clipboard (`Cmd/Ctrl + C/V/X/A/Z`)** | Copy/Paste UTF-8 text OR **images (`PNG` / `TIFF`)** bi-directionally between your computer and your Galaxy phone. Press `Cmd/Ctrl + V` while an image is in your Mac/PC clipboard to save it straight into the phone's Gallery (`Pictures/Samport`), or press `Cmd/Ctrl + Shift + C` to pull the latest phone photo/screenshot directly into your desktop clipboard. |
-| **1-Click Native Lossless Screenshot to Clipboard (`Cmd/Ctrl + Shift + S`)** | Press `Cmd + Shift + S` (macOS) or `Ctrl + Shift + S` (Windows/Linux) to capture a raw lossless PNG screenshot directly from the active Fold8 / DeX display (`/system/bin/screencap -p`) straight into your computer's Clipboard — ready to `Cmd/Ctrl + V` paste into Slack, Zalo, Messenger, Figma, or Word in under 0.5s. |
-| **Real-Time Notification Sync &amp; Auto-OTP Extractor** | Zero-config `NotificationListenerService` (auto-authorized by `Fold8DeXDaemon` UID 2000) pushes phone notifications to macOS / Desktop with a floating HUD toast banner. Automatically extracts **4–8 digit SMS/App OTP codes** (`OTP`, `code`, `mã xác thực`, `PIN`) and **auto-copies the OTP directly to your Mac/PC Clipboard** so you just press `Cmd/Ctrl + V`! |
-| **Menu Bar / System Tray Continuity Center** | Persistent macOS Menu Bar Extra (`NSStatusItem`) &amp; Windows/Linux System Tray showing **Live Phone Battery % &amp; Charging (`📱 95% ⚡`)**, **1-Click 5G Wi-Fi Hotspot Toggle**, **1-Click Do Not Disturb (DND) Sync**, **Find My Fold8 (Max-Volume Ring)**, **Now Playing Media Controller (`⏯ / ⏭ / ⏮`)**, and **Proximity Auto-Lock** (automatically locks your Mac/PC screen 30s after you walk away with your phone). |
-| **Incoming Call Popup &amp; Quick Call Actions** | Displays an instant incoming call alert on your Mac/PC with caller ID and 3 actions — **📞 Answer on Speakerphone**, **📵 Reject Call**, or **💬 Reject &amp; Send Busy SMS** — even when the DeX/Mirror window is closed. |
-| **2-Way Browser &amp; Link Handoff (`Cmd/Ctrl + Shift + U`)** | Press `Cmd/Ctrl + Shift + U` on Mac/PC to open your active **Safari / Chrome tab** immediately on your Galaxy phone. On your phone, share any link from Samsung Internet, Chrome, YouTube, or TikTok to **"Mở trên Mac / PC (Samport)"** (or click *"Open Active Fold8 Web Page on Mac"* in the Menu Bar) to open it instantly in your computer's default browser. |
-| **Native Vietnamese (Telex / VNI / OpenKey / EVKey) &amp; Unicode IME** | Full `NSTextInputClient` (macOS) &amp; `QInputMethodEvent` (Windows/Linux) integration with real-time longest-common-prefix diff composition (`COMMIT_TEXT`) so you can type Vietnamese with full diacritics and emojis seamlessly. |
-| **Drag &amp; Drop File Transfer to `/sdcard/Download/`** | Drag any file(s) from macOS Finder, Windows Explorer, or Linux File Manager and drop them onto the Samport window to stream them directly into `/sdcard/Download/` (auto-indexed by Android MediaScanner). |
-| **Auto English / Vietnamese UI &amp; Post-Reboot Self-Healing** | Minimalist dark-navy UI (`#060A2E`) automatically localized to English or Vietnamese, plus an Android Quick Settings Tile (**"Samport DeX"**). Survives phone reboots permanently via `WRITE_SECURE_SETTINGS`. |
+| **Universal Samsung Galaxy Support (One UI 6–9)** | Dynamically resolves `IDisplayManager$Stub` Binder transactions across One UI 6, 7, 8, and 9, auto-detects the device's real name (`device_name` / `marketname`), and detects foldable vs. flat hardware (`isFoldable`) so foldable-only controls automatically hide on Galaxy S / Note / A / Tab devices. |
+| **Dual-Engine Mode (`DeX` \| `Phone Mirror`)** | Switch with 1 click between **Samsung DeX Desktop (`mode = 2`, 1920×1080 16:9)** and **Phone Mirror (`mode = 0`, edge-to-edge portrait/tablet mirroring)**. On macOS, the main Samport control window automatically hides during an active remote session and reappears when you close it. |
+| **iPhone-Mirroring Frameless Phone Bezel &amp; Spring Hover Titlebar (macOS)** | In **Phone Mirror mode**, the desktop window renders as a clean rounded phone bezel with **no permanent titlebar or traffic-light buttons**. Moving the pointer to the top edge smoothly pops up a floating frosted-glass control bar (`CASpringAnimation`) with native traffic lights (and `Cover \| Inner` switcher on foldables) in a dedicated `34pt` slot strictly **above** the phone screen — **0% overlap with the Android status bar**. DeX mode keeps a standard desktop window. |
+| **Hardware AMOLED Power-Off (0 nits) + Physical Touchscreen Lock** | During **Phone Mirror (`mode = 0`)**, `Fold8DeXDaemon` turns physical AMOLED panels **100% OFF (0 nits pitch-black)** via `SurfaceControl.setDisplayPowerMode(POWER_MODE_OFF = 0)` **AND hardware-disables the physical touchscreen digitizers** (`DEFAULT_TSP` &amp; `EXTRA_TSP`) via Samsung's `ISemInputDeviceManager.setTspEnabled(..., FORCE_OFF = 21)` — eliminating accidental touches on the black phone screen while keeping Mac WFD UIBC virtual touch (`Smart View input device`) and 60fps streaming 100% responsive. Includes generation-guarded restore, real `FOLD_STATE` detection, and startup crash-recovery so touch can never stay stuck off. |
+| **1-Click Virtual Fold `Cover \| Inner` Switcher (Foldables)** | On Galaxy Z Fold devices, toggle between the **Outer Cover Screen** and **Inner Main Tablet Screen** (`cmd device_state state 0 / 3`) straight from the hover bar without physically unfolding the phone on your desk. Also auto-morphs window geometry when you physically fold or unfold the device. |
+| **Direct Wi-Fi LAN Wireless ↔ Wired USB-C Automatic Handover** | Connects directly over Wi-Fi LAN (`<phoneIP>:7240` → RTSP `<phoneIP>:7236`) with **zero ADB required**, and automatically switches to a zero-latency wired USB-C tunnel (`127.0.0.1`) the instant a USB-C cable is plugged in (and seamlessly hands back to Wi-Fi LAN if unplugged mid-session). |
+| **1080p60 Hardware H.264 Decoding &amp; 48 kHz Stereo Audio** | Receives Samsung's RFC 4571 RTP-over-TCP MPEG-TS stream on port `19000` (H.264 PID `0x1011`, WFD LPCM 48 kHz 16-bit Stereo PID `0x1100`), decoded via Apple **`VideoToolbox` / `AudioToolbox`** on macOS and **FFmpeg / PyAV + Qt6 `QAudioSink` (WASAPI / PipeWire / PulseAudio)** on Windows &amp; Linux, with forced 0 dB full-scale `r_submix` routing. |
+| **Native UIBC Mouse, PC Right-Click, 2-Finger Scroll &amp; Pinch-to-Zoom** | Zero-lag cursor movement, left-click/drag, **native PC Right-Click Context Menu** in DeX (`MotionEvent.BUTTON_SECONDARY`; right-click acts as Android `BACK` in Phone Mirror, or `Cmd/Ctrl + [`), smooth cursor-anchored **2-finger trackpad scroll** with native Android `OverScroller` fling, and **2-finger Pinch-to-Zoom** (`UIBC MultiTouch`). |
+| **Virtual USB HID Keyboard (`"DeX keyboard"`) &amp; Local IME Policy** | Registers a kernel `/dev/uhid` keyboard via `HIDC` (`inputCategory = 1`) and enforces `touch_keyboard = 1`, `keyboard_dex = 1`, `show_ime_with_hard_keyboard = 0` so typing on your computer never wakes the phone screen or pops up the on-screen soft keyboard. |
+| **Native Notification Sync w/ Real Android App Icons &amp; Auto-OTP** | Zero-config `SamportNotificationService` pushes live phone notifications directly into **native macOS Notification Center (`UNUserNotificationCenter`)** (and Qt Tray notifications on Windows/Linux) complete with the **real Android app icon** (`SICO`/`GICO` attachment cache) and click-to-open-app on phone (`OPEN_APP`). Automatically extracts **4–8 digit OTP codes** and copies them straight to your Mac/PC Clipboard for instant `Cmd/Ctrl + V`. |
+| **Menu Bar / System Tray Continuity Center** | Persistent macOS Menu Bar (`NSStatusItem`) &amp; Windows/Linux System Tray featuring **Live Phone Battery &amp; Charging (`📱 95% ⚡`)**, **1-Click 5G Wi-Fi Hotspot**, **1-Click Do Not Disturb (DND) Sync**, **Find My Phone (Max-Volume Ring)**, **Now Playing Media Controls (`⏯ / ⏭ / ⏮`)**, **Proximity Auto-Lock** (auto-locks computer 30s after walking away), and live **`🌐 Language / Ngôn ngữ`** switching (`Auto / English / Tiếng Việt`). |
+| **2-Way Text &amp; Image Clipboard + 1-Click Lossless Screenshot (`Cmd/Ctrl+Shift+S`)** | Copy/Paste UTF-8 text or **images (`PNG`/`TIFF`)** bi-directionally. Press `Cmd/Ctrl + Shift + S` to capture a lossless PNG screenshot from the active phone/DeX display directly into your computer's Clipboard, or `Cmd/Ctrl + Shift + C` to pull the latest phone screenshot/photo. |
+| **Incoming Call Popup &amp; 2-Way Browser Handoff (`Cmd/Ctrl+Shift+U`)** | Instant incoming call popup with **Answer on Speaker**, **Reject**, and **Reject + Busy SMS** even when the remote window is closed. Press `Cmd/Ctrl + Shift + U` to open your active Mac/PC browser tab on the phone, or share any mobile link to **"Samport (Open on Mac / PC)"**. |
+| **Native Vietnamese (Telex / VNI / OpenKey / EVKey) &amp; Drag-and-Drop Files** | Full `NSTextInputClient` (macOS) &amp; `QInputMethodEvent` (Windows/Linux) composition with real-time diff commit (`COMMIT_TEXT`), plus Finder / Explorer Drag &amp; Drop file transfers directly to `/sdcard/Download/`. |
+| **Zero-Fork Thermal &amp; Battery Engine (`0.0%` Idle CPU)** | Uses in-process Binder reflection (`INotificationManager`, `ITelecomService`, `IAudioService`) and direct `/sys/class/power_supply/battery/` reads instead of periodic `dumpsys` shell forks, with 12-second idle backoff sleep and zero background ADB polling storms — keeping the phone cool at **`0.0%` idle CPU**. |
 
 ---
 
@@ -62,31 +60,30 @@ Samsung discontinued the official **DeX for Mac** client years ago, never releas
 sequenceDiagram
     participant Phone as Galaxy Phone (Samport.apk)
     participant Daemon as Fold8DeXDaemon (UID 2000)
-    participant WFD as One UI 9 WFD Source (:7236)
+    participant WFD as One UI 6-9 WFD Source (:7236)
     participant Desktop as macOS / Windows / Linux (Samport)
 
-    Note over Phone,Desktop: Daily Wireless or USB-C Use (Zero Manual ADB)
-    Phone->>Daemon: Tap "Bật / Turn On" (START_WFD_DEX:<ip>:<mode>:<INNER|OUTER>)
-    Daemon->>WFD: IDisplayManager Transaction 33 (connectionType=2, mode=2 DeX or mode=0 Phone)
-    Daemon->>Daemon: If mode=0: SurfaceControl.setDisplayPowerMode(POWER_MODE_OFF=0) + unmute r_submix
-    Phone->>Desktop: UDP Broadcast FOLD8_WFD_READY:<phoneIP>:7236:<mode> (Port 7237)
+    Note over Phone,Desktop: Daily Wireless Wi-Fi LAN or Wired USB-C Use (Zero Manual ADB)
+    Desktop->>Daemon: TCP :7240 START_WFD_DEX:<ip>:<mode>:<INNER|OUTER>
+    Daemon->>WFD: IDisplayManager connectWifiDisplayWithConfig (connectionType=2, mode=2 DeX or mode=0 Mirror)
+    Daemon->>Daemon: If mode=0: SurfaceControl POWER_MODE_OFF(0) + SemInputDeviceManager TSP FORCE_OFF(21) + r_submix unmute
     Desktop->>WFD: TCP Connect RTSP :7236 (M1 -> M7 Handshake)
     WFD->>Desktop: RTP-over-TCP :19000 (MPEG-TS H.264 1080p60 PID 0x1011 + LPCM 48kHz PID 0x1100)
     Desktop->>WFD: UIBC TCP Channel (Touch / Mouse / Scroll / Pinch / HIDC /dev/uhid Keyboard)
-    Desktop->>Daemon: TCP :7240 (Universal Clipboard, Vietnamese IME, Drag & Drop Files, Fold Screen Switch)
+    Desktop->>Daemon: TCP :7240 (Clipboard, Screenshots, App Icons, Notifications, Vietnamese IME, Files, Fold Switch)
 ```
 
-For full binary-level reverse-engineering details (Binder parcel layouts, RTSP M1–M7 headers, MPEG-TS LPCM sub-headers, UIBC & `/dev/uhid` packets, `WFDMode` pillarbox coordinate math, and `SurfaceControl` display power-off), see **[docs/ARCHITECTURE_AND_PROTOCOL.md](docs/ARCHITECTURE_AND_PROTOCOL.md)**.
+For full binary-level reverse-engineering details (dynamic Binder transaction resolution, RTSP M1–M7 headers, MPEG-TS LPCM sub-headers, UIBC &amp; `/dev/uhid` packets, hardware AMOLED power-off &amp; `SemInputDeviceManagerService` touch lock, zero-fork Continuity telemetry, and TCP `:7240` binary sub-protocols), see **[docs/ARCHITECTURE_AND_PROTOCOL.md](docs/ARCHITECTURE_AND_PROTOCOL.md)**.
 
 ---
 
 ## Quick Start (Installation)
 
-### 1. macOS (Apple Silicon &amp; Intel, macOS 13.0+)
+### 1. macOS (Apple Silicon &amp; Intel, macOS 12.0+)
 1. Download **`Samport.dmg`** and **`Samport.apk`** from the [**Latest Release**](https://github.com/lechaukha12/Samport/releases/latest).
 2. Open `Samport.dmg`, drag **`Samport.app`** to `/Applications`, and launch it. *(If Gatekeeper prompts on first launch, run `xattr -cr /Applications/Samport.app` once).*
-3. **One-Time USB Setup**: Plug your Galaxy phone into your Mac with USB Debugging enabled **one time**. `Samport.app` automatically installs `Samport.apk`, grants `android.permission.WRITE_SECURE_SETTINGS`, starts `Fold8DeXDaemon`, and launches **Samport** on your phone.
-4. **Unplug the cable** — you can now use **Samport** wirelessly over Wi-Fi (or plug in USB-C anytime for automatic zero-latency wired handover).
+3. **One-Time USB Setup**: Plug your Samsung Galaxy phone into your Mac with USB Debugging enabled **one time**. `Samport.app` automatically installs `Samport.apk`, grants `android.permission.WRITE_SECURE_SETTINGS`, starts `Fold8DeXDaemon`, and launches **Samport** on your phone.
+4. **Unplug the cable** — you can now use **Samport** wirelessly over Wi-Fi LAN (or plug in USB-C anytime for automatic zero-latency wired handover).
 
 ### 2. Windows 10 / 11 &amp; Linux (Ubuntu / Debian / Fedora / Arch)
 1. Ensure **Python 3.10+** and **ADB (`platform-tools`)** are installed on your PC:
@@ -94,7 +91,7 @@ For full binary-level reverse-engineering details (Binder parcel layouts, RTSP M
    - **Ubuntu / Debian**: `sudo apt install adb python3-pip`
    - **Fedora**: `sudo dnf install android-tools python3-pip`
    - **Arch Linux**: `sudo pacman -S android-tools python-pip`
-2. Install dependencies and launch **Samport Desktop**:
+2. Install dependencies and launch **Samport Desktop** (or extract `Samport-Windows-Linux.zip` from the Latest Release):
    ```bash
    pip install -r desktop/requirements.txt
    python desktop/samport_desktop.py
@@ -115,6 +112,7 @@ For full binary-level reverse-engineering details (Binder parcel layouts, RTSP M
 | **Right Click (in Phone Mirror)** | **Right Click (in Phone Mirror)** | Android `BACK` navigation |
 | **`Cmd + Right Click`** or **`Cmd + [`** | **`Ctrl + Right Click`** or **`Ctrl + [`** | Android `BACK` navigation (in any mode) |
 | **Middle Click** | **Middle Click** | Android `BACK` navigation |
+| **Hover Top Edge (Phone Mirror)** | — | Spring-animated frosted hover titlebar (Traffic Lights + `Cover \| Inner`) |
 | **2-Finger Trackpad / Wheel Scroll** | **Mouse Wheel / Touchpad Scroll** | Smooth 60fps cursor-anchored scrolling with inertial fling |
 | **2-Finger Trackpad Pinch** | **Trackpad Pinch** | Multi-touch Pinch-to-Zoom in browsers, Gallery &amp; Maps |
 | **`Cmd + C` / `Cmd + X`** | **`Ctrl + C` / `Ctrl + X`** | Copy / Cut text from phone to Desktop Clipboard |
@@ -134,9 +132,9 @@ For full binary-level reverse-engineering details (Binder parcel layouts, RTSP M
 ```text
 Samport/
 ├── macos/
-│   ├── SamportApp.swift      # Native macOS WFD RTSP/RTP/MPEG-TS/VideoToolbox/CoreAudio/UIBC Client
+│   ├── SamportApp.swift      # Native macOS WFD Sink, VideoToolbox/CoreAudio, UIBC, Hover Bezel, Continuity Menu Bar & UNUserNotificationCenter
 │   ├── Info.plist            # macOS App Bundle metadata
-│   ├── AppIcon.icns          # macOS iconset
+│   ├── AppIcon.icns          # macOS S-ribbon iconset
 │   └── build_macos.sh        # Compiles and signs dist/Samport.app
 ├── desktop/
 │   ├── samport_desktop.py    # Native Windows & Linux Desktop Client (PySide6/Qt6 + PyAV/FFmpeg + QAudioSink)
@@ -144,20 +142,22 @@ Samport/
 │   ├── build_windows.bat     # Builds standalone dist/Samport.exe on Windows
 │   └── build_linux.sh        # Builds standalone dist/Samport-Linux-x86_64 on Linux
 ├── android/
-│   ├── AndroidManifest.xml   # Android manifest (MainActivity, DeXBridgeService, DeXTileService, BootReceiver)
-│   ├── res/                  # One UI Adaptive Icons & drawable resources
+│   ├── AndroidManifest.xml   # Android manifest (Activities, Bridge, NotificationListener, Quick Tile, BootReceiver)
+│   ├── res/                  # One UI Adaptive Icons & drawable resources (S-ribbon logo kit)
 │   ├── src/com/fold8/dex/
-│   │   ├── MainActivity.java       # Minimalist Android UI with DeX | Phone & Cover | Inner pills
-│   │   ├── DeXController.java      # Local daemon client + USB-C check + NsdManager post-reboot bootstrap
-│   │   ├── DeXBridgeService.java   # UDP LAN discovery & remote wake service (Port 7238)
-│   │   ├── DeXTileService.java     # Quick Settings Tile ("Samport DeX")
-│   │   ├── BootReceiver.java       # Auto-starts bridge listener on device boot
-│   │   └── Fold8DeXDaemon.java     # UID 2000 daemon (UDP :7239 & TCP :7240: WFD, Clipboard, IME, Files, Screen Power-Off)
+│   │   ├── MainActivity.java               # Minimalist Android UI with DeX | Phone & dynamic Fold switcher
+│   │   ├── DeXController.java              # Local daemon client + USB-C check + NsdManager post-reboot bootstrap
+│   │   ├── DeXBridgeService.java           # UDP LAN discovery & remote wake service (Port 7238)
+│   │   ├── DeXTileService.java             # Quick Settings Tile ("Samport DeX")
+│   │   ├── SamportNotificationService.java # Real-time NotificationListenerService + Android App Icon PNG uploader + OTP sync
+│   │   ├── ShareToMacActivity.java         # Android Share Sheet target ("Open on Mac / PC") for 2-way Web Handoff
+│   │   ├── BootReceiver.java               # Auto-starts bridge listener on device boot
+│   │   └── Fold8DeXDaemon.java             # Zero-fork UID 2000 daemon (UDP :7239 & TCP :7240: WFD, OLED/TSP lock, Clipboard, IME, Continuity)
 │   └── build_android.sh      # Compiles and signs dist/Samport.apk + dist/fold8-dex-daemon.jar
 ├── cli/
 │   └── samport-dex.py        # Standalone Python WFD Sink & diagnostic CLI controller
 ├── docs/
-│   └── ARCHITECTURE_AND_PROTOCOL.md # Deep-dive reverse engineering of One UI 9 Wireless DeX & Phone Mirroring
+│   └── ARCHITECTURE_AND_PROTOCOL.md # Deep-dive reverse engineering & protocol spec (One UI 6–9)
 └── assets/
     ├── samport-icon.png
     ├── dex-desktop-1080p60.png
