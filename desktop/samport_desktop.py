@@ -1366,6 +1366,9 @@ class SamportMainWindow(QMainWindow):
         if self.active_wifi_ip:
             self.send_udp_to_phone(self.active_wifi_ip, "MAC_REQUEST_STOP")
         self._update_toggle_ui()
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
 
     def _close_display_window(self) -> None:
         win = self.display_win
@@ -1477,6 +1480,7 @@ class SamportMainWindow(QMainWindow):
                 orig_close(ev)
 
         dwin.closeEvent = on_dwin_close  # type: ignore[method-assign]
+        self.hide()
         dwin.show()
         vwidget.setFocus()
 
@@ -1508,6 +1512,10 @@ class SamportMainWindow(QMainWindow):
             if detect_physical_usb_serial() is None and self.active_wifi_ip:
                 self.status_lbl.setText(tr("Đang chuyển sang Không dây...", "Switching to Wireless..."))
                 self.send_udp_to_phone(self.active_wifi_ip, f"MAC_REQUEST_START:{self.selected_wfd_mode}")
+                return
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
 
     # -----------------------------------------------------------------------
     # Daemon TCP :7240 & UDP :7238/:7239 Commands
@@ -1976,30 +1984,31 @@ class SamportMainWindow(QMainWindow):
         parts = payload.split(":")
         if len(parts) < 3:
             return
-        app_label = self._decode_b64_utf8(parts[0])
-        title = self._decode_b64_utf8(parts[1])
-        text = self._decode_b64_utf8(parts[2])
-        otp = self._decode_b64_utf8(parts[3]) if len(parts) >= 4 else ""
+        app_label = self._decode_b64_utf8(parts[0]).strip()
+        title = self._decode_b64_utf8(parts[1]).strip()
+        text = self._decode_b64_utf8(parts[2]).strip()
+        otp = self._decode_b64_utf8(parts[3]).strip() if len(parts) >= 4 else ""
+        pkg = self._decode_b64_utf8(parts[4]).strip() if len(parts) >= 5 else ""
 
-        dedup_key = f"{app_label}|{title}|{text}|{otp}"
+        dedup_key = f"{pkg}|{app_label}|{title}|{text}|{otp}"
         if dedup_key in self._recent_notif_keys:
             return
         self._recent_notif_keys.append(dedup_key)
         if len(self._recent_notif_keys) > 30:
             self._recent_notif_keys.pop(0)
 
+        disp_title = title or app_label or "Galaxy Z Fold8"
+        source_tag = tr("từ Galaxy Z Fold8", "from Galaxy Z Fold8")
         if otp:
             cb = QGuiApplication.clipboard()
             if cb is not None:
                 cb.setText(otp)
             self.status_lbl.setText(tr(f"🔑 Đã tự copy OTP: {otp}", f"🔑 Auto-copied OTP: {otp}"))
-            self._show_tray_toast(
-                tr(f"🔑 Đã tự động copy mã OTP: {otp}", f"🔑 Auto-Copied OTP Code: {otp}"),
-                f"{app_label} — {title}: {text}",
-            )
+            sub = tr(f"🔑 Đã tự copy OTP: {otp} (Ctrl+V) • {app_label or source_tag}", f"🔑 OTP Copied: {otp} (Ctrl+V) • {app_label or source_tag}")
+            self._show_tray_toast(disp_title, f"{sub}\n{text}" if text else sub)
         else:
-            hdr = f"{app_label} — {title}" if app_label else title
-            self._show_tray_toast(hdr, text)
+            sub = f"{app_label} • {source_tag}" if (app_label and app_label.lower() != disp_title.lower()) else source_tag
+            self._show_tray_toast(disp_title, f"{sub}\n{text}" if text else sub)
 
     def _process_incoming_handoff_url(self, b64_url: str) -> None:
         url = self._decode_b64_utf8(b64_url).strip()

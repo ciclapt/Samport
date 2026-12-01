@@ -3,12 +3,23 @@ package com.fold8.dex;
 import android.app.Notification;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.drawable.BitmapDrawable;
+import android.graphics.drawable.Drawable;
 import android.os.Bundle;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import android.util.Base64;
 
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -24,14 +35,14 @@ public final class SamportNotificationService extends NotificationListenerServic
     );
     private static final Pattern OTP_DIGITS_PATTERN = Pattern.compile("\\b(\\d{4,8})\\b");
 
-    private String lastSignature = "";
-    private long lastPostTime = 0L;
+    private final ConcurrentHashMap<String, Long> recentSigs = new ConcurrentHashMap<>();
+    private final Set<String> uploadedIconPkgs = Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
         if (sbn == null) return;
         try {
-            String pkg = sbn.getPackageName();
+            final String pkg = sbn.getPackageName();
             if (pkg == null || pkg.isEmpty()) return;
             if ("com.fold8.dex".equals(pkg) || "android".equals(pkg) || "com.android.systemui".equals(pkg)) {
                 return;
@@ -60,20 +71,62 @@ public final class SamportNotificationService extends NotificationListenerServic
 
             long now = System.currentTimeMillis();
             String sig = pkg + "|" + title + "|" + text;
-            if (sig.equals(lastSignature) && (now - lastPostTime) < 2500L) {
+            Long prevTs = recentSigs.get(sig);
+            if (prevTs != null && (now - prevTs) < 6000L) {
                 return;
             }
-            lastSignature = sig;
-            lastPostTime = now;
+            recentSigs.put(sig, now);
+            if (recentSigs.size() > 64) {
+                recentSigs.clear();
+                recentSigs.put(sig, now);
+            }
 
             String appLabel = resolveAppLabel(pkg);
             String otp = extractOtpCode(title + " " + text);
 
-            final String payload = b64(appLabel) + ":" + b64(title) + ":" + b64(text) + ":" + b64(otp);
+            final String payload = b64(appLabel) + ":" + b64(title) + ":" + b64(text) + ":" + b64(otp) + ":" + b64(pkg);
             new Thread(() -> {
+                ensureAppIconUploadedToDaemon(pkg);
                 DeXController.sendLocalDaemonCommand("PUSH_NOTIF:" + payload, 600);
                 DeXController.sendUdpToMac(getApplicationContext(), "FOLD8_NOTIF:" + payload);
             }, "SamportNotifPush").start();
+        } catch (Throwable ignored) {}
+    }
+
+    private void ensureAppIconUploadedToDaemon(String pkg) {
+        if (pkg == null || pkg.isEmpty() || uploadedIconPkgs.contains(pkg)) return;
+        try {
+            PackageManager pm = getPackageManager();
+            Drawable d = pm.getApplicationIcon(pkg);
+            if (d == null) return;
+            Bitmap bmp;
+            if (d instanceof BitmapDrawable && ((BitmapDrawable) d).getBitmap() != null) {
+                Bitmap orig = ((BitmapDrawable) d).getBitmap();
+                bmp = Bitmap.createScaledBitmap(orig, 72, 72, true);
+            } else {
+                bmp = Bitmap.createBitmap(72, 72, Bitmap.Config.ARGB_8888);
+                Canvas canvas = new Canvas(bmp);
+                d.setBounds(0, 0, canvas.getWidth(), canvas.getHeight());
+                d.draw(canvas);
+            }
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(4096);
+            bmp.compress(Bitmap.CompressFormat.PNG, 90, bos);
+            byte[] pngBytes = bos.toByteArray();
+            if (pngBytes.length < 32 || pngBytes.length > 256 * 1024) return;
+
+            byte[] pkgBytes = pkg.getBytes(StandardCharsets.UTF_8);
+            try (Socket sock = new Socket()) {
+                sock.connect(new InetSocketAddress("127.0.0.1", 7240), 600);
+                sock.setSoTimeout(1000);
+                DataOutputStream dos = new DataOutputStream(sock.getOutputStream());
+                dos.writeBytes("SICO");
+                dos.writeInt(pkgBytes.length);
+                dos.write(pkgBytes);
+                dos.writeInt(pngBytes.length);
+                dos.write(pngBytes);
+                dos.flush();
+                uploadedIconPkgs.add(pkg);
+            }
         } catch (Throwable ignored) {}
     }
 

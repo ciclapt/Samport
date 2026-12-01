@@ -29,6 +29,7 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -81,6 +82,7 @@ public final class Fold8DeXDaemon {
     private static volatile String sPendingHandoffUrlB64 = "";
     private static volatile boolean sIsRingingFindPhone = false;
     private static final Object sQueueLock = new Object();
+    private static final ConcurrentHashMap<String, byte[]> sAppIconCache = new ConcurrentHashMap<>();
     private static final Pattern URL_EXTRACT_PATTERN = Pattern.compile("(https?://[^\\s\"'<>]+)");
 
     public static void main(String[] args) {
@@ -266,6 +268,52 @@ public final class Fold8DeXDaemon {
                 String savedPath = saveAndPasteClipboardImageOnPhone(imgBytes);
                 out.write(("OK:" + savedPath + "\n").getBytes(StandardCharsets.UTF_8));
                 out.flush();
+                return;
+            }
+
+            if ("SICO".equals(header)) {
+                // Store cached Android App Icon PNG from SamportNotificationService
+                int pkgLen = in.readInt();
+                if (pkgLen <= 0 || pkgLen > 512) return;
+                byte[] pkgBytes = new byte[pkgLen];
+                in.readFully(pkgBytes);
+                String pkg = new String(pkgBytes, StandardCharsets.UTF_8).trim();
+                int pngLen = in.readInt();
+                if (pngLen <= 32 || pngLen > 512 * 1024) return;
+                byte[] pngBytes = new byte[pngLen];
+                in.readFully(pngBytes);
+                if (!pkg.isEmpty()) {
+                    if (sAppIconCache.size() > 80) sAppIconCache.clear();
+                    sAppIconCache.put(pkg, pngBytes);
+                }
+                out.write("OK:ICON\n".getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                return;
+            }
+
+            if ("GICO".equals(header)) {
+                // Return cached Android App Icon PNG to Mac/PC for iPhone-Mirroring-style notification cards
+                int pkgLen = in.readInt();
+                DataOutputStream dos = new DataOutputStream(out);
+                if (pkgLen <= 0 || pkgLen > 512) {
+                    dos.writeBytes("ERIM");
+                    dos.writeInt(0);
+                    dos.flush();
+                    return;
+                }
+                byte[] pkgBytes = new byte[pkgLen];
+                in.readFully(pkgBytes);
+                String pkg = new String(pkgBytes, StandardCharsets.UTF_8).trim();
+                byte[] pngBytes = sAppIconCache.get(pkg);
+                if (pngBytes != null && pngBytes.length > 32) {
+                    dos.writeBytes("OKIM");
+                    dos.writeInt(pngBytes.length);
+                    dos.write(pngBytes);
+                } else {
+                    dos.writeBytes("ERIM");
+                    dos.writeInt(0);
+                }
+                dos.flush();
                 return;
             }
 
@@ -621,6 +669,18 @@ public final class Fold8DeXDaemon {
         if ("GET_BROWSER_URL".equals(cmd)) {
             String url = detectActivePhoneUrl();
             return "BROWSER_URL:" + encodeBase64Utf8(url);
+        }
+        if (cmd.startsWith("OPEN_APP:")) {
+            String b64 = cmd.substring("OPEN_APP:".length()).trim();
+            String pkg = decodeBase64Utf8(b64).trim();
+            if (!pkg.isEmpty() && pkg.matches("^[a-zA-Z0-9._]+$")) {
+                final String safePkg = pkg;
+                new Thread(() -> {
+                    runShell("input keyevent 224; monkey -p " + safePkg + " -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1");
+                }).start();
+                return "OK:OPENED_APP";
+            }
+            return "ERR:BAD_PKG";
         }
         return "ERR:UNKNOWN";
     }
