@@ -1,11 +1,14 @@
 package com.fold8.dex;
 
 import android.content.ClipData;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.RadialGradient;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.os.IBinder;
@@ -87,6 +90,9 @@ public final class Fold8DeXDaemon {
     private static volatile boolean sMirrorCurtainActive = false;
     private static volatile boolean sPhysicalOledToggledOff = false;
     private static volatile SurfaceControl sCurtainSurfaceControl = null;
+    private static volatile int sCurtainWidth = 0;
+    private static volatile int sCurtainHeight = 0;
+    private static final ConcurrentHashMap<String, byte[]> sCurtainPngCache = new ConcurrentHashMap<>();
     private static final Object sCurtainLock = new Object();
     private static final Object sTouchGrabLock = new Object();
     private static final List<FileInputStream> sGrabbedTouchStreams = new ArrayList<>();
@@ -493,6 +499,23 @@ public final class Fold8DeXDaemon {
                 String savedPath = saveAndPasteClipboardImageOnPhone(imgBytes);
                 out.write(("OK:" + savedPath + "\n").getBytes(StandardCharsets.UTF_8));
                 out.flush();
+                return;
+            }
+
+            if ("SCRT".equals(header)) {
+                // Pre-rendered phone-only Mirror Curtain PNG from DeXBridgeService (real S-ribbon logo + real fonts)
+                int cw = in.readInt();
+                int ch = in.readInt();
+                int pngLen = in.readInt();
+                if (pngLen <= 64 || pngLen > 8 * 1024 * 1024) return;
+                byte[] pngBytes = new byte[pngLen];
+                in.readFully(pngBytes);
+                sCurtainPngCache.put(cw + "x" + ch, pngBytes);
+                out.write("OK:CURTAIN\n".getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                if (sMirrorCurtainActive) {
+                    blitCurtainPngIfActive(cw, ch, pngBytes);
+                }
                 return;
             }
 
@@ -1159,17 +1182,12 @@ public final class Fold8DeXDaemon {
                 builder.setBufferSize(panelW, panelH);
                 builder.setFormat(PixelFormat.RGBA_8888);
                 SurfaceControl sc = builder.build();
+                sCurtainSurfaceControl = sc;
+                sCurtainWidth = panelW;
+                sCurtainHeight = panelH;
 
-                Surface surf = new Surface(sc);
-                try {
-                    Canvas c = surf.lockCanvas(null);
-                    if (c != null) {
-                        drawMirrorCurtainCanvas(c, panelW, panelH);
-                        surf.unlockCanvasAndPost(c);
-                    }
-                } finally {
-                    surf.release();
-                }
+                byte[] cachedPng = sCurtainPngCache.get(panelW + "x" + panelH);
+                blitCurtainSurface(sc, panelW, panelH, cachedPng);
 
                 SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
                 tx.setLayer(sc, 2000000000);
@@ -1182,10 +1200,49 @@ public final class Fold8DeXDaemon {
                     tx.getClass().getMethod("setMetadata", SurfaceControl.class, int.class, int.class).invoke(tx, sc, 32, 1);
                 } catch (Throwable ignored) {}
                 tx.apply();
-                sCurtainSurfaceControl = sc;
+
+                if (cachedPng == null) {
+                    // Request high-res real-logo + real-font curtain PNG from DeXBridgeService (takes ~40ms)
+                    final int reqW = panelW;
+                    final int reqH = panelH;
+                    new Thread(() -> sendLocalApkUdp("RENDER_CURTAIN:" + reqW + ":" + reqH), "SamportReqCurtain").start();
+                }
             } catch (Throwable t) {
                 t.printStackTrace();
             }
+        }
+    }
+
+    private static void blitCurtainPngIfActive(int cw, int ch, byte[] pngBytes) {
+        synchronized (sCurtainLock) {
+            if (sCurtainSurfaceControl != null && sCurtainWidth == cw && sCurtainHeight == ch) {
+                blitCurtainSurface(sCurtainSurfaceControl, cw, ch, pngBytes);
+            }
+        }
+    }
+
+    private static void blitCurtainSurface(SurfaceControl sc, int w, int h, byte[] pngBytes) {
+        Surface surf = new Surface(sc);
+        try {
+            Canvas c = surf.lockCanvas(null);
+            if (c != null) {
+                boolean drewBitmap = false;
+                if (pngBytes != null && pngBytes.length > 64) {
+                    Bitmap bmp = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.length);
+                    if (bmp != null) {
+                        c.drawBitmap(bmp, null, new Rect(0, 0, w, h), null);
+                        bmp.recycle();
+                        drewBitmap = true;
+                    }
+                }
+                if (!drewBitmap) {
+                    // Pure vector fallback (ZERO drawText / ZERO Typeface calls -> 100% crash-proof in app_process!)
+                    drawVectorFallbackCurtain(c, w, h);
+                }
+                surf.unlockCanvasAndPost(c);
+            }
+        } finally {
+            surf.release();
         }
     }
 
@@ -1198,6 +1255,8 @@ public final class Fold8DeXDaemon {
     private static void hideSurfaceControlMirrorCurtainLocked() {
         SurfaceControl sc = sCurtainSurfaceControl;
         sCurtainSurfaceControl = null;
+        sCurtainWidth = 0;
+        sCurtainHeight = 0;
         if (sc != null) {
             try {
                 new SurfaceControl.Transaction().reparent(sc, null).apply();
@@ -1208,120 +1267,32 @@ public final class Fold8DeXDaemon {
         }
     }
 
-    private static void drawMirrorCurtainCanvas(Canvas c, int w, int h) {
-        boolean isVi = "vi".equalsIgnoreCase(java.util.Locale.getDefault().getLanguage());
+    private static void drawVectorFallbackCurtain(Canvas c, int w, int h) {
         float minDim = Math.min(w, h);
         float cx = w * 0.5f;
-
-        // 1. Sleek deep navy obsidian backdrop + subtle radial sapphire aura
         c.drawColor(Color.parseColor("#060A2E"));
         Paint glow = new Paint(Paint.ANTI_ALIAS_FLAG);
         glow.setShader(new RadialGradient(
-                cx, h * 0.38f, minDim * 0.65f,
-                new int[]{ Color.parseColor("#332563EB"), Color.parseColor("#111D4ED8"), Color.TRANSPARENT },
-                new float[]{ 0f, 0.45f, 1f },
+                cx, h * 0.40f, minDim * 0.65f,
+                new int[]{ Color.parseColor("#332563EB"), Color.TRANSPARENT },
+                new float[]{ 0f, 1f },
                 Shader.TileMode.CLAMP
         ));
         c.drawRect(0, 0, w, h, glow);
-
-        // 2. Minimalist Samport emblem (rounded squircle + stylized S-mark)
-        float iconSize = minDim * 0.20f;
-        float iconY = h * 0.33f;
-        RectF iconRect = new RectF(cx - iconSize / 2f, iconY - iconSize / 2f, cx + iconSize / 2f, iconY + iconSize / 2f);
-        Paint iconBg = new Paint(Paint.ANTI_ALIAS_FLAG);
-        iconBg.setColor(Color.parseColor("#142254"));
-        c.drawRoundRect(iconRect, iconSize * 0.26f, iconSize * 0.26f, iconBg);
-        Paint iconBorder = new Paint(Paint.ANTI_ALIAS_FLAG);
-        iconBorder.setStyle(Paint.Style.STROKE);
-        iconBorder.setStrokeWidth(minDim * 0.005f);
-        iconBorder.setColor(Color.parseColor("#4D60A5FA"));
-        c.drawRoundRect(iconRect, iconSize * 0.26f, iconSize * 0.26f, iconBorder);
-
-        Paint letterP = new Paint(Paint.ANTI_ALIAS_FLAG);
-        letterP.setColor(Color.parseColor("#38BDF8"));
-        letterP.setFakeBoldText(true);
-        letterP.setTextSize(iconSize * 0.58f);
-        letterP.setTextAlign(Paint.Align.CENTER);
-        Paint.FontMetrics fmIcon = letterP.getFontMetrics();
-        c.drawText("S", cx, iconY - (fmIcon.ascent + fmIcon.descent) / 2f, letterP);
-
-        // 3. Status pill ("● Đang kết nối với máy tính")
-        String badgeStr = isVi ? "Đang kết nối với máy tính" : "Connected to Mac / PC";
-        Paint badgeTextP = new Paint(Paint.ANTI_ALIAS_FLAG);
-        badgeTextP.setColor(Color.parseColor("#BAE6FD"));
-        badgeTextP.setTextSize(minDim * 0.034f);
-        float badgeTextW = badgeTextP.measureText(badgeStr);
-        float dotR = minDim * 0.011f;
-        float padH = minDim * 0.040f;
-        float badgeW = badgeTextW + dotR * 2f + minDim * 0.024f + padH * 2f;
-        float badgeH = minDim * 0.082f;
-        float badgeY = iconY + iconSize * 0.85f;
-        RectF badgeRect = new RectF(cx - badgeW / 2f, badgeY - badgeH / 2f, cx + badgeW / 2f, badgeY + badgeH / 2f);
-
-        Paint badgeBg = new Paint(Paint.ANTI_ALIAS_FLAG);
-        badgeBg.setColor(Color.parseColor("#1F3B82F6"));
-        c.drawRoundRect(badgeRect, badgeH / 2f, badgeH / 2f, badgeBg);
-        Paint badgeStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
-        badgeStroke.setStyle(Paint.Style.STROKE);
-        badgeStroke.setStrokeWidth(minDim * 0.003f);
-        badgeStroke.setColor(Color.parseColor("#5560A5FA"));
-        c.drawRoundRect(badgeRect, badgeH / 2f, badgeH / 2f, badgeStroke);
-
-        Paint dotP = new Paint(Paint.ANTI_ALIAS_FLAG);
-        dotP.setColor(Color.parseColor("#38BDF8"));
-        float dotCx = badgeRect.left + padH + dotR;
-        c.drawCircle(dotCx, badgeY, dotR, dotP);
-
-        Paint.FontMetrics fmBadge = badgeTextP.getFontMetrics();
-        badgeTextP.setTextAlign(Paint.Align.LEFT);
-        c.drawText(badgeStr, dotCx + dotR + minDim * 0.024f, badgeY - (fmBadge.ascent + fmBadge.descent) / 2f, badgeTextP);
-
-        // 4. Headline & subtitle
-        Paint titleP = new Paint(Paint.ANTI_ALIAS_FLAG);
-        titleP.setColor(Color.WHITE);
-        titleP.setFakeBoldText(true);
-        titleP.setTextSize(minDim * 0.056f);
-        titleP.setTextAlign(Paint.Align.CENTER);
-        float titleY = badgeY + minDim * 0.14f;
-        if (isVi) {
-            c.drawText("Điện thoại đang được", cx, titleY, titleP);
-            c.drawText("điều khiển từ máy tính", cx, titleY + minDim * 0.074f, titleP);
-        } else {
-            c.drawText("Phone is in use", cx, titleY, titleP);
-            c.drawText("remotely via Samport", cx, titleY + minDim * 0.074f, titleP);
-        }
-
-        Paint subP = new Paint(Paint.ANTI_ALIAS_FLAG);
-        subP.setColor(Color.parseColor("#94A3B8"));
-        subP.setTextSize(minDim * 0.034f);
-        subP.setTextAlign(Paint.Align.CENTER);
-        String hintStr = isVi
-                ? "Nhấn nút Nguồn để tắt / bật màn hình"
-                : "Press Power button to toggle screen";
-        c.drawText(hintStr, cx, titleY + minDim * 0.165f, subP);
-
-        // 5. Single red "Disconnect" pill button centered at ny = 0.83 (x in 0.24..0.76, y in 0.785..0.875)
+        // Glowing ring emblem
+        Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+        ring.setStyle(Paint.Style.STROKE);
+        ring.setStrokeWidth(minDim * 0.012f);
+        ring.setColor(Color.parseColor("#38BDF8"));
+        c.drawCircle(cx, h * 0.40f, minDim * 0.11f, ring);
+        // Red disconnect pill placeholder at ny = 0.83
         float btnW = w * 0.52f;
         float btnH = Math.min(h * 0.082f, minDim * 0.135f);
         float btnCy = h * 0.83f;
         RectF btnRect = new RectF(cx - btnW / 2f, btnCy - btnH / 2f, cx + btnW / 2f, btnCy + btnH / 2f);
-
         Paint btnBg = new Paint(Paint.ANTI_ALIAS_FLAG);
         btnBg.setColor(Color.parseColor("#DC2626"));
         c.drawRoundRect(btnRect, btnH / 2f, btnH / 2f, btnBg);
-        Paint btnStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
-        btnStroke.setStyle(Paint.Style.STROKE);
-        btnStroke.setStrokeWidth(minDim * 0.004f);
-        btnStroke.setColor(Color.parseColor("#66FCA5A5"));
-        c.drawRoundRect(btnRect, btnH / 2f, btnH / 2f, btnStroke);
-
-        Paint btnTxt = new Paint(Paint.ANTI_ALIAS_FLAG);
-        btnTxt.setColor(Color.WHITE);
-        btnTxt.setFakeBoldText(true);
-        btnTxt.setTextSize(minDim * 0.044f);
-        btnTxt.setTextAlign(Paint.Align.CENTER);
-        Paint.FontMetrics fmBtn = btnTxt.getFontMetrics();
-        c.drawText(isVi ? "Ngắt kết nối" : "Disconnect", cx, btnCy - (fmBtn.ascent + fmBtn.descent) / 2f, btnTxt);
     }
 
     private static void startPhysicalTouchGrab() {

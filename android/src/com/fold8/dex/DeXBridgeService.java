@@ -9,6 +9,8 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
@@ -28,7 +30,11 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.lang.reflect.Method;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
@@ -195,27 +201,22 @@ public final class DeXBridgeService extends Service {
             return;
         }
 
-        if (msg.equals("SHOW_MIRROR_OVERLAY")) {
-            mainHandler.post(this::showMirrorStatusOverlay);
-            sendReply(sock, pkt, "OK:OVERLAY_SHOWN");
-            return;
-        }
-
-        if (msg.equals("HIDE_MIRROR_OVERLAY")) {
-            mainHandler.post(this::hideMirrorStatusOverlay);
-            sendReply(sock, pkt, "OK:OVERLAY_HIDDEN");
+        if (msg.startsWith("RENDER_CURTAIN:")) {
+            String[] p = msg.split(":");
+            final int w = (p.length >= 2) ? parseIntSafe(p[1], 1248) : 1248;
+            final int h = (p.length >= 3) ? parseIntSafe(p[2], 1972) : 1972;
+            new Thread(() -> renderAndUploadCurtainPng(w, h), "SamportRenderCurtain").start();
+            sendReply(sock, pkt, "OK:RENDERING");
             return;
         }
 
         if (msg.equals("PHONE_OVERLAY_DISCONNECT")) {
-            mainHandler.post(this::hideMirrorStatusOverlay);
             DeXController.stopDeXAsync(getApplicationContext(), null);
             sendReply(sock, pkt, "OK:DISCONNECTING");
             return;
         }
 
         if (msg.startsWith("MAC_REQUEST_STOP") || msg.startsWith("MAC_DEX_DISCONNECTED")) {
-            mainHandler.post(this::hideMirrorStatusOverlay);
             DeXController.stopDeXAsync(getApplicationContext(), null);
             sendReply(sock, pkt, "ACK:STOPPED");
             return;
@@ -244,31 +245,29 @@ public final class DeXBridgeService extends Service {
         } catch (Throwable ignored) {}
     }
 
+    private static int parseIntSafe(String s, int fallback) {
+        try { return Integer.parseInt(s.trim()); } catch (Throwable e) { return fallback; }
+    }
+
     private int dp(int v) {
         return (int) TypedValue.applyDimension(
                 TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
     }
 
     /**
-     * Displays a sleek iPhone-Mirroring-style status curtain on the phone's physical screen at normal brightness.
-     * Uses Samsung's SEM_EXTENSION_FLAG_INTERNAL_PRESENTATION_ONLY (0x80000000) so SurfaceFlinger excludes
-     * this layer 100% from the WFD stream mirrored to Mac/PC, and FLAG_NOT_TOUCHABLE so 100% of Mac UIBC
-     * mouse/touch input passes through cleanly while Fold8DeXDaemon's EVIOCGRAB handles physical finger taps
-     * on the "Disconnect" pill button.
+     * Renders the iPhone-Mirroring-style status screen offscreen using real Android Views,
+     * real S-ribbon logo (R.drawable.ic_samport_logo), and real Samsung One UI Vietnamese fonts,
+     * then uploads the PNG to Fold8DeXDaemon (TCP 127.0.0.1:7240 "SCRT") so Fold8DeXDaemon blits
+     * it directly onto a SurfaceFlinger layer (Z=2B, METADATA_SEC_INTERNAL_ONLY=32) above
+     * StatusBar, Heads-Up Notifications, and NavigationBar while staying 100% invisible on Mac.
      */
-    private void showMirrorStatusOverlay() {
+    private void renderAndUploadCurtainPng(int panelW, int panelH) {
         try {
-            if (mirrorOverlayView != null) return;
-            if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
-                return;
-            }
-            WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
-            if (wm == null) return;
-
+            int w = Math.max(480, Math.min(3200, panelW));
+            int h = Math.max(480, Math.min(3200, panelH));
             FrameLayout root = new FrameLayout(this);
             root.setBackgroundColor(Color.parseColor("#060A2E"));
 
-            // Center status block (Logo + Title + Subtitle)
             LinearLayout centerBox = new LinearLayout(this);
             centerBox.setOrientation(LinearLayout.VERTICAL);
             centerBox.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -276,19 +275,18 @@ public final class DeXBridgeService extends Service {
             ImageView logo = new ImageView(this);
             logo.setImageResource(R.drawable.ic_samport_logo);
             logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(84), dp(84));
+            LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(92), dp(92));
             logoLp.bottomMargin = dp(24);
             centerBox.addView(logo, logoLp);
 
-            // Live status badge pill ("● Đang kết nối")
             LinearLayout badge = new LinearLayout(this);
             badge.setOrientation(LinearLayout.HORIZONTAL);
             badge.setGravity(Gravity.CENTER_VERTICAL);
-            badge.setPadding(dp(14), dp(6), dp(14), dp(6));
+            badge.setPadding(dp(16), dp(7), dp(16), dp(7));
             GradientDrawable badgeBg = new GradientDrawable();
-            badgeBg.setColor(Color.parseColor("#1A3B82F6"));
+            badgeBg.setColor(Color.parseColor("#1F3B82F6"));
             badgeBg.setCornerRadius(dp(999));
-            badgeBg.setStroke(dp(1), Color.parseColor("#4D60A5FA"));
+            badgeBg.setStroke(dp(1), Color.parseColor("#5560A5FA"));
             badge.setBackground(badgeBg);
 
             View dot = new View(this);
@@ -303,29 +301,29 @@ public final class DeXBridgeService extends Service {
             TextView badgeTxt = new TextView(this);
             badgeTxt.setText(DeXController.tr("Đang kết nối với máy tính", "Connected to Mac / PC"));
             badgeTxt.setTextColor(Color.parseColor("#BAE6FD"));
-            badgeTxt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+            badgeTxt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
             badgeTxt.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
             badge.addView(badgeTxt);
 
             LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            badgeLp.bottomMargin = dp(18);
+            badgeLp.bottomMargin = dp(20);
             centerBox.addView(badge, badgeLp);
 
             TextView title = new TextView(this);
             title.setText(DeXController.tr("Điện thoại đang được sử dụng\ntừ xa qua Samport", "Phone is in use\nremotely via Samport"));
             title.setTextColor(Color.WHITE);
-            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f);
+            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f);
             title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
             title.setGravity(Gravity.CENTER);
             title.setLineSpacing(dp(4), 1.0f);
             LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            titleLp.bottomMargin = dp(10);
+            titleLp.bottomMargin = dp(12);
             centerBox.addView(title, titleLp);
 
             TextView sub = new TextView(this);
-            sub.setText(DeXController.tr("Mọi thao tác đang được điều khiển trên máy tính của bạn", "Controlled directly from your computer"));
+            sub.setText(DeXController.tr("Nhấn nút Nguồn để tắt / bật màn hình", "Press Power button to toggle screen"));
             sub.setTextColor(Color.parseColor("#94A3B8"));
             sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
             sub.setGravity(Gravity.CENTER);
@@ -335,79 +333,61 @@ public final class DeXBridgeService extends Service {
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
             centerLp.leftMargin = dp(32);
             centerLp.rightMargin = dp(32);
-            centerLp.bottomMargin = dp(48);
+            centerLp.bottomMargin = dp(60);
             root.addView(centerBox, centerLp);
 
-            // Single clean "Disconnect" pill button near the bottom (matches Fold8DeXDaemon hit-box ny in [0.76..0.94])
+            // Red "Disconnect" pill centered at ~83% height (exact match for Fold8DeXDaemon tap hit-box ny in [0.77..0.89])
             TextView btnDisconnect = new TextView(this);
             btnDisconnect.setText(DeXController.tr("Ngắt kết nối", "Disconnect"));
             btnDisconnect.setTextColor(Color.WHITE);
-            btnDisconnect.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+            btnDisconnect.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
             btnDisconnect.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
             btnDisconnect.setGravity(Gravity.CENTER);
-            btnDisconnect.setPadding(dp(36), dp(14), dp(36), dp(14));
             GradientDrawable btnBg = new GradientDrawable();
             btnBg.setColor(Color.parseColor("#DC2626"));
             btnBg.setCornerRadius(dp(999));
-            btnBg.setStroke(dp(1), Color.parseColor("#55FCA5A5"));
+            btnBg.setStroke(dp(1), Color.parseColor("#66FCA5A5"));
             btnDisconnect.setBackground(btnBg);
 
-            FrameLayout.LayoutParams btnLp = new FrameLayout.LayoutParams(
-                    dp(220), dp(52), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-            btnLp.bottomMargin = dp(86);
+            int btnW = (int) (w * 0.52f);
+            int btnH = Math.min((int) (h * 0.082f), dp(56));
+            int btnTop = (int) (h * 0.83f - btnH / 2f);
+            FrameLayout.LayoutParams btnLp = new FrameLayout.LayoutParams(btnW, btnH, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+            btnLp.topMargin = btnTop;
             root.addView(btnDisconnect, btnLp);
 
-            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                            | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-                            | WindowManager.LayoutParams.FLAG_FULLSCREEN
-                            | WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS,
-                    PixelFormat.TRANSLUCENT
-            );
-            if (Build.VERSION.SDK_INT >= 30) {
-                lp.setFitInsetsTypes(0);
-                lp.setFitInsetsSides(0);
-            }
-            if (Build.VERSION.SDK_INT >= 28) {
-                lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-            }
-            lp.setTitle("SamportMirrorCurtain");
-            try {
-                Method addExt = WindowManager.LayoutParams.class.getMethod("semAddExtensionFlags", int.class);
-                // 0x80000000 = SEM_EXTENSION_FLAG_INTERNAL_PRESENTATION_ONLY (invisible on Mac WFD mirror!)
-                addExt.invoke(lp, Integer.MIN_VALUE);
-                // 131072 = SEM_EXTENSION_FLAG_FORCE_TRUSTED_OVERLAY
-                addExt.invoke(lp, 131072);
-            } catch (Throwable ignored) {}
+            int mw = View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY);
+            int mh = View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY);
+            root.measure(mw, mh);
+            root.layout(0, 0, w, h);
 
-            wm.addView(root, lp);
-            mirrorOverlayView = root;
+            Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(bmp);
+            root.draw(canvas);
+
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(65536);
+            bmp.compress(Bitmap.CompressFormat.PNG, 90, bos);
+            bmp.recycle();
+            byte[] pngBytes = bos.toByteArray();
+            if (pngBytes.length < 64) return;
+
+            try (Socket sock = new Socket()) {
+                sock.connect(new InetSocketAddress("127.0.0.1", 7240), 1000);
+                sock.setSoTimeout(2000);
+                DataOutputStream dos = new DataOutputStream(sock.getOutputStream());
+                dos.writeBytes("SCRT");
+                dos.writeInt(w);
+                dos.writeInt(h);
+                dos.writeInt(pngBytes.length);
+                dos.write(pngBytes);
+                dos.flush();
+            }
         } catch (Throwable ignored) {}
-    }
-
-    private void hideMirrorStatusOverlay() {
-        try {
-            if (mirrorOverlayView != null) {
-                WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
-                if (wm != null) {
-                    wm.removeViewImmediate(mirrorOverlayView);
-                }
-                mirrorOverlayView = null;
-            }
-        } catch (Throwable ignored) {
-            mirrorOverlayView = null;
-        }
     }
 
     @Override
     public void onDestroy() {
         isRunning = false;
-        mainHandler.post(this::hideMirrorStatusOverlay);
         if (udpSocket != null) {
             try { udpSocket.close(); } catch (Throwable ignored) {}
             udpSocket = null;
