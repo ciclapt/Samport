@@ -1535,9 +1535,12 @@ class SamportMainWindow(QMainWindow):
         return hosts
 
     def send_daemon_cmd_sync(self, cmd: str) -> Optional[str]:
+        is_long_cmd = cmd.startswith("START_WFD_DEX:") or cmd == "STOP_WFD_DEX" or cmd.startswith("SET_FOLD_SCREEN:")
+        recv_timeout = 6.0 if is_long_cmd else 2.0
         for host in self._daemon_target_hosts():
             try:
                 with socket.create_connection((host, 7240), timeout=2.0) as s:
+                    s.settimeout(recv_timeout)
                     s.sendall(f"CMD\n{cmd}\n".encode("utf-8"))
                     data = bytearray()
                     while True:

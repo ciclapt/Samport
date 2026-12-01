@@ -62,6 +62,15 @@ public final class Fold8DeXDaemon {
     private static volatile Method sGetPhysicalDisplayIdsMethod;
     private static volatile Method sGetPhysicalDisplayTokenMethod;
     private static volatile Method sSetDisplayPowerModeMethod;
+    private static volatile Object sSemInputDeviceManager;
+    private static volatile Method sSemSetTspEnabledMethod;
+    private static volatile Method sSemGetDeviceEnabledMethod;
+    private static volatile Object sSemDevDefaultTsp;
+    private static volatile Object sSemDevExtraTsp;
+    private static volatile boolean sPhysicalTouchDisabled = false;
+    private static volatile int sSavedDefaultTspEnabled = -1;
+    private static volatile int sSavedExtraTspEnabled = -1;
+    private static volatile long sWfdSessionGeneration = 0L;
     private static volatile int sSavedBrightness = -1;
     private static volatile int sSavedBrightnessMode = -1;
     private static volatile int sSavedScreenOffTimeout = -1;
@@ -98,6 +107,7 @@ public final class Fold8DeXDaemon {
         System.out.println("[Fold8DeXDaemon] Starting on UDP :" + DAEMON_PORT + " and TCP :" + TCP_PORT);
         initReflectionHandles();
         initDeviceProfile();
+        ensurePhysicalTouchNotStuckOff();
         startTcpServerThread();
         startContinuityMonitorThread();
 
@@ -192,6 +202,18 @@ public final class Fold8DeXDaemon {
                 Class<?> telecomStub = Class.forName("com.android.internal.telecom.ITelecomService$Stub");
                 sTelecomService = telecomStub.getMethod("asInterface", IBinder.class).invoke(null, telecomBinder);
             }
+            try {
+                IBinder semInputBinder = (IBinder) smClass.getMethod("getService", String.class).invoke(null, "SemInputDeviceManagerService");
+                if (semInputBinder != null) {
+                    Class<?> semInputStub = Class.forName("com.samsung.android.hardware.secinputdev.ISemInputDeviceManager$Stub");
+                    sSemInputDeviceManager = semInputStub.getMethod("asInterface", IBinder.class).invoke(null, semInputBinder);
+                    sSemSetTspEnabledMethod = sSemInputDeviceManager.getClass().getMethod("setTspEnabled", int.class, int.class, boolean.class);
+                    Class<?> devCls = Class.forName("com.samsung.android.hardware.secinputdev.utils.SemInputConstants$Device");
+                    sSemDevDefaultTsp = devCls.getField("DEFAULT_TSP").get(null);
+                    sSemDevExtraTsp = devCls.getField("EXTRA_TSP").get(null);
+                    sSemGetDeviceEnabledMethod = sSemInputDeviceManager.getClass().getMethod("getDeviceEnabled", devCls);
+                }
+            } catch (Throwable ignored) {}
         } catch (Throwable t) {
             t.printStackTrace();
         }
@@ -262,57 +284,11 @@ public final class Fold8DeXDaemon {
     }
 
     private static String triggerDisconnectWifiDisplay() {
-        if (sDisplayManagerService != null) {
-            try {
-                Method m = sDisplayManagerService.getClass().getMethod("disconnectWifiDisplay");
-                m.invoke(sDisplayManagerService);
-                return "REFLECT_OK";
-            } catch (Throwable ignored) {}
-        }
         return runShell("service call display " + sTxDisconnectWifiDisplay);
     }
 
     private static String triggerConnectWifiDisplay(String phoneIP, String sinkName, int wfdModeInt) {
-        // 1. Try native Samsung SemWifiDisplayConfig.Builder + IDisplayManager.connectWifiDisplayWithConfig via reflection (One UI 6 / 7 / 8 / 9)
-        if (sDisplayManagerService != null) {
-            try {
-                Class<?> builderCls = Class.forName("android.hardware.display.SemWifiDisplayConfig$Builder");
-                Object builder = builderCls.getDeclaredConstructor().newInstance();
-                Method setAp = null;
-                for (Method m : builderCls.getMethods()) {
-                    if ("setApConnection".equals(m.getName()) && m.getParameterTypes().length == 4) {
-                        setAp = m;
-                        break;
-                    }
-                }
-                if (setAp != null) {
-                    setAp.invoke(builder, phoneIP, "7236", sinkName, "02:11:22:33:44:55");
-                    try { builderCls.getMethod("setMode", int.class).invoke(builder, wfdModeInt); } catch (Throwable ignored) {}
-                    try {
-                        Method addParam = builderCls.getMethod("addParameter", String.class, String.class, String.class);
-                        addParam.invoke(builder, "initparams", "connection-type", "2");
-                        addParam.invoke(builder, "initparams", "mode", String.valueOf(wfdModeInt));
-                        addParam.invoke(builder, "initparams", "frequency", "5180");
-                        addParam.invoke(builder, "initparams", "high_resolution_mode", "true");
-                    } catch (Throwable ignored) {}
-                    Object config = builderCls.getMethod("build").invoke(builder);
-                    for (Method m : sDisplayManagerService.getClass().getMethods()) {
-                        if ("connectWifiDisplayWithConfig".equals(m.getName())) {
-                            Class<?>[] pts = m.getParameterTypes();
-                            Object[] args = new Object[pts.length];
-                            args[0] = config;
-                            for (int i = 1; i < pts.length; i++) {
-                                if (pts[i] == String.class) args[i] = "com.android.shell";
-                                else args[i] = null;
-                            }
-                            m.invoke(sDisplayManagerService, args);
-                            return "REFLECT_OK";
-                        }
-                    }
-                }
-            } catch (Throwable ignored) {}
-        }
-        // 2. Fallback to dynamically resolved Binder transaction code (One UI 6/7/8/9)
+        // Use dynamically resolved IDisplayManager$Stub transaction code (works reliably on One UI 6/7/8/9 over both Wi-Fi LAN and USB-C)
         String binderCmd = "service call display " + sTxConnectWifiDisplayWithConfig
                 + " i32 1 s16 \"02:11:22:33:44:55\" s16 \""
                 + phoneIP + "\" s16 \"7236\" s16 \"" + sinkName + "\" i32 2 i32 0 i32 " + wfdModeInt + " i32 4 "
@@ -566,10 +542,12 @@ public final class Fold8DeXDaemon {
             String res = triggerConnectWifiDisplay(phoneIP, sinkName, wfdModeInt);
             // Turn off wireless debugging notification if it was temporarily turned on for bootstrap
             runShell("settings put global adb_wifi_enabled 0");
-            scheduleWfdAudioUnmute("0".equals(wfdMode));
+            long gen = ++sWfdSessionGeneration;
+            scheduleWfdAudioUnmute("0".equals(wfdMode), gen);
             return "OK:STARTED:" + wfdMode + ":" + res;
         }
         if ("STOP_WFD_DEX".equals(cmd)) {
+            sWfdSessionGeneration++;
             String res = triggerDisconnectWifiDisplay();
             clearHighQualityWfdConfig();
             restorePhoneBrightnessIfNeeded();
@@ -613,6 +591,7 @@ public final class Fold8DeXDaemon {
             return "OK:DIMMED";
         }
         if ("RESTORE_PHONE_SCREEN".equals(cmd)) {
+            sWfdSessionGeneration++;
             restorePhoneBrightnessIfNeeded();
             return "OK:RESTORED";
         }
@@ -885,6 +864,90 @@ public final class Fold8DeXDaemon {
         }
     }
 
+    private static int getSemTspEnabledState(Object devEnum) {
+        try {
+            if (sSemInputDeviceManager != null && sSemGetDeviceEnabledMethod != null && devEnum != null) {
+                Object r = sSemGetDeviceEnabledMethod.invoke(sSemInputDeviceManager, devEnum);
+                if (r instanceof Integer) return (Integer) r;
+            }
+        } catch (Throwable ignored) {}
+        return -1;
+    }
+
+    private static int resolveActivePhysicalTspDevId() {
+        if (sIsFoldableDevice == 0) {
+            return 1; // DEVID_DEFAULT_TSP (single screen Galaxy S/A/Note)
+        }
+        // On foldables, check real physical fold state: FOLD_STATE: 1 => folded (Cover screen = EXTRA_TSP = 2), 0 => unfolded (Inner = DEFAULT_TSP = 1)
+        try {
+            String dump = runShell("dumpsys SemInputDeviceManagerService 2>/dev/null | grep -m1 'FOLD_STATE:'");
+            if (dump != null) {
+                if (dump.contains("FOLD_STATE: 1")) return 2;
+                if (dump.contains("FOLD_STATE: 0")) return 1;
+            }
+        } catch (Throwable ignored) {}
+        if (sSavedExtraTspEnabled == 1) return 2;
+        return 1;
+    }
+
+    /**
+     * Hardware-level physical touchscreen digitizer control via Samsung SemInputDeviceManagerService
+     * (FORCE_OFF = 21 / FORCE_ON = 22). Disables accidental touches on the powered-off OLED panel(s)
+     * during Phone Mirror while keeping Mac WFD UIBC virtual touch (Smart View input device) 100% active.
+     */
+    private static void setPhysicalTouchscreensEnabled(boolean enabled) {
+        if (sSemInputDeviceManager == null || sSemSetTspEnabledMethod == null) return;
+        try {
+            if (!enabled) {
+                if (!sPhysicalTouchDisabled) {
+                    sSavedDefaultTspEnabled = getSemTspEnabledState(sSemDevDefaultTsp);
+                    if (sIsFoldableDevice == 1) {
+                        sSavedExtraTspEnabled = getSemTspEnabledState(sSemDevExtraTsp);
+                    }
+                }
+                sPhysicalTouchDisabled = true;
+                // FORCE_OFF = 21 on Main/Inner TSP (DEVID_DEFAULT_TSP = 1)
+                sSemSetTspEnabledMethod.invoke(sSemInputDeviceManager, 1, 21, false);
+                // On foldables, also FORCE_OFF Cover TSP (DEVID_EXTRA_TSP = 2)
+                if (sIsFoldableDevice == 1) {
+                    sSemSetTspEnabledMethod.invoke(sSemInputDeviceManager, 2, 21, false);
+                }
+            } else {
+                if (sIsFoldableDevice == 0) {
+                    // Flat Samsung Galaxy: always FORCE_ON (22) main TSP (1)
+                    sSemSetTspEnabledMethod.invoke(sSemInputDeviceManager, 1, 22, false);
+                } else {
+                    int activeDev = resolveActivePhysicalTspDevId();
+                    // Re-enable only the currently active physical screen so the folded-shut screen stays off
+                    sSemSetTspEnabledMethod.invoke(sSemInputDeviceManager, activeDev, 22, false);
+                }
+                sPhysicalTouchDisabled = false;
+                sSavedDefaultTspEnabled = -1;
+                sSavedExtraTspEnabled = -1;
+            }
+        } catch (Throwable t) {
+            t.printStackTrace();
+        }
+    }
+
+    /**
+     * Startup safety recovery: if the daemon restarts after a crash while touch was disabled,
+     * verify physical TSP is not left stuck off when the screen is awake.
+     */
+    private static void ensurePhysicalTouchNotStuckOff() {
+        try {
+            if (sSemInputDeviceManager == null || sSemSetTspEnabledMethod == null) return;
+            String wakeDump = runShell("dumpsys power 2>/dev/null | grep -m1 'mWakefulness='");
+            if (wakeDump == null || !wakeDump.contains("Awake")) return;
+            int defState = getSemTspEnabledState(sSemDevDefaultTsp);
+            int extState = (sIsFoldableDevice == 1) ? getSemTspEnabledState(sSemDevExtraTsp) : 0;
+            if (defState == 0 && (sIsFoldableDevice == 0 || extState == 0)) {
+                setPhysicalScreensPowerMode(2);
+                setPhysicalTouchscreensEnabled(true);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private static void saveAndDimPhoneBrightness() {
         try {
             if (sSavedBrightness < 0) {
@@ -898,15 +961,23 @@ public final class Fold8DeXDaemon {
                 try { sSavedScreenOffTimeout = Integer.parseInt(curT); } catch (Throwable ignored) {}
             }
             runShell("settings put system screen_brightness_mode 0; settings put system screen_brightness 0; settings put system screen_off_timeout 1800000; svc power stayon true >/dev/null 2>&1");
-            // Turn physical AMOLED hardware panels 100% OFF (POWER_MODE_OFF = 0) while Display 0 stays awake in SurfaceFlinger
+            // Turn physical AMOLED hardware panels 100% OFF (POWER_MODE_OFF = 0) AND disable physical touchscreen digitizers
+            // while logical Display 0 stays awake in SurfaceFlinger and Mac WFD UIBC virtual touch stays 100% responsive
             setPhysicalScreensPowerMode(0);
+            setPhysicalTouchscreensEnabled(false);
         } catch (Throwable ignored) {}
     }
 
     private static void restorePhoneBrightnessIfNeeded() {
         try {
-            // Turn physical AMOLED hardware panels back ON (POWER_MODE_NORMAL = 2)
+            if (sDeviceStateOverridden) {
+                sDeviceStateOverridden = false;
+                runShell("cmd device_state state reset >/dev/null 2>&1");
+                try { Thread.sleep(120); } catch (InterruptedException ignored) {}
+            }
+            // Turn physical AMOLED hardware panels back ON (POWER_MODE_NORMAL = 2) and re-enable active physical touchscreen
             setPhysicalScreensPowerMode(2);
+            setPhysicalTouchscreensEnabled(true);
             if (sSavedBrightness >= 0) {
                 runShell("settings put system screen_brightness " + sSavedBrightness);
                 sSavedBrightness = -1;
@@ -918,10 +989,6 @@ public final class Fold8DeXDaemon {
             if (sSavedScreenOffTimeout >= 0) {
                 runShell("settings put system screen_off_timeout " + sSavedScreenOffTimeout);
                 sSavedScreenOffTimeout = -1;
-            }
-            if (sDeviceStateOverridden) {
-                sDeviceStateOverridden = false;
-                runShell("cmd device_state state reset >/dev/null 2>&1");
             }
             runShell("svc power stayon false >/dev/null 2>&1");
         } catch (Throwable ignored) {}
@@ -1005,14 +1072,17 @@ public final class Fold8DeXDaemon {
         } catch (Throwable ignored) {}
     }
 
-    private static void scheduleWfdAudioUnmute(final boolean powerOffPhysicalScreen) {
+    private static void scheduleWfdAudioUnmute(final boolean powerOffPhysicalScreen, final long expectedGen) {
         new Thread(() -> {
             int[] delaysMs = new int[]{ 800, 1700, 3000 };
             for (int d : delaysMs) {
                 try { Thread.sleep(d); } catch (InterruptedException ignored) {}
+                if (sWfdSessionGeneration != expectedGen) return;
                 ensureWfdAudioRoutedAndUnmuted();
+                if (sWfdSessionGeneration != expectedGen) return;
                 if (powerOffPhysicalScreen) {
                     setPhysicalScreensPowerMode(0);
+                    setPhysicalTouchscreensEnabled(false);
                 }
             }
         }, "SamportWfdAudioUnmute").start();

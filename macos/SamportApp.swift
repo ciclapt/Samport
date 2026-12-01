@@ -1468,7 +1468,7 @@ final class WFDSinkSession {
                     sendPhoneUDP(notifyPhoneIP, "MAC_DEX_DISCONNECTED")
                 }
                 _ = sendDaemonCommand("STOP_WFD_DEX")
-                if !alreadyTriggeredOnPhone {
+                if !alreadyTriggeredOnPhone && !useWifiLAN {
                     _ = runADBCommand(["shell", "service call display 15; rm -f /sdcard/Documents/wfd/wfdconfig.txt; settings put secure show_ime_with_hard_keyboard 1"])
                 }
                 if !useWifiLAN {
@@ -1491,10 +1491,7 @@ final class WFDSinkSession {
         }
 
         if useWifiLAN {
-            if !alreadyTriggeredOnPhone {
-                _ = runADBCommand(["forward", "--remove-all"])
-                _ = runADBCommand(["reverse", "--remove-all"])
-            }
+            // Pure Wi-Fi LAN session: connects directly to Fold8DeXDaemon (:7240) and WFD RTSP (:7236) without ADB
         } else {
             _ = runADBCommand(["forward", "--remove-all"])
             _ = runADBCommand(["reverse", "--remove-all"])
@@ -3029,20 +3026,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
 
     private func startDeXSession() {
         userInitiatedStop = false
-        let phoneIP = activeWifiIP ?? ""
         if let usbSerial = detectPhysicalUSBCableSerial() {
             activeSerial = usbSerial
             openDeXDisplayWindow(useWifiLAN: false, phoneIP: "127.0.0.1", fps: 60, alreadyTriggeredOnPhone: false)
             updateToggleUI()
             return
         }
-        if let serial = activeSerial, !serial.isEmpty, !phoneIP.isEmpty {
-            openDeXDisplayWindow(useWifiLAN: true, phoneIP: phoneIP, fps: 60, alreadyTriggeredOnPhone: false)
-            updateToggleUI()
-            return
+        // Wireless mode (no USB cable): probe phone on Wi-Fi LAN if IP isn't cached yet,
+        // and connect directly to Fold8DeXDaemon (:7240 -> :7236) whenever reachable, with UDP APK fallback.
+        let cachedIP = activeWifiIP ?? ""
+        statusLabel.stringValue = tr("Đang kết nối không dây...", "Connecting wirelessly...")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            var targetIP = cachedIP
+            var daemonReady = false
+            if let probe = self.probePhoneAPKOverUDP() {
+                targetIP = probe.ip
+                daemonReady = probe.daemonAlive
+            } else if !targetIP.isEmpty {
+                // Even if Android APK wasn't running in background, check if Fold8DeXDaemon is alive directly on TCP :7240
+                let pingFD = connectTCPSocket(host: targetIP, port: 7240, timeoutSec: 1)
+                if pingFD >= 0 {
+                    close(pingFD)
+                    daemonReady = true
+                }
+            }
+            DispatchQueue.main.async {
+                if !targetIP.isEmpty {
+                    self.activeWifiIP = targetIP
+                }
+                if !targetIP.isEmpty && daemonReady {
+                    self.openDeXDisplayWindow(useWifiLAN: true, phoneIP: targetIP, fps: 60, alreadyTriggeredOnPhone: false)
+                    self.updateToggleUI()
+                } else {
+                    self.sendUDPToPhoneAPK(phoneIP: targetIP, message: "MAC_REQUEST_START:\(self.selectedWfdMode)")
+                }
+            }
         }
-        statusLabel.stringValue = tr("Đang kết nối...", "Connecting...")
-        sendUDPToPhoneAPK(phoneIP: phoneIP, message: "MAC_REQUEST_START:\(selectedWfdMode)")
     }
 
     private func stopDeXSession() {
@@ -3264,13 +3284,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
                     DispatchQueue.global(qos: .userInitiated).async {
                         if self.detectPhysicalUSBCableSerial() == nil {
                             // USB-C cable was unplugged mid-session -> automatically hand over to Wireless
-                            let wifiIP = self.activeWifiIP ?? (self.probePhoneAPKOverUDP()?.ip ?? "")
+                            let probe = self.probePhoneAPKOverUDP()
+                            let wifiIP = probe?.ip ?? (self.activeWifiIP ?? "")
+                            var daemonReady = probe?.daemonAlive ?? false
+                            if !daemonReady && !wifiIP.isEmpty {
+                                let pingFD = connectTCPSocket(host: wifiIP, port: 7240, timeoutSec: 1)
+                                if pingFD >= 0 {
+                                    close(pingFD)
+                                    daemonReady = true
+                                }
+                            }
                             DispatchQueue.main.async {
                                 if !wifiIP.isEmpty {
                                     self.activeWifiIP = wifiIP
                                 }
                                 self.statusLabel.stringValue = self.tr("Đang chuyển sang Không dây...", "Switching to Wireless...")
-                                self.sendUDPToPhoneAPK(phoneIP: wifiIP, message: "MAC_REQUEST_START:\(self.selectedWfdMode)")
+                                if !wifiIP.isEmpty && daemonReady {
+                                    self.openDeXDisplayWindow(useWifiLAN: true, phoneIP: wifiIP, fps: 60, alreadyTriggeredOnPhone: false)
+                                    self.updateToggleUI()
+                                } else {
+                                    self.sendUDPToPhoneAPK(phoneIP: wifiIP, message: "MAC_REQUEST_START:\(self.selectedWfdMode)")
+                                }
                             }
                             return
                         }
@@ -3323,11 +3357,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
     }
 
     private func sendDaemonCommandSync(_ cmd: String) -> String? {
+        let isLongCmd = cmd.hasPrefix("START_WFD_DEX:") || cmd == "STOP_WFD_DEX" || cmd.hasPrefix("SET_FOLD_SCREEN:")
+        let recvTimeoutSec: Int = isLongCmd ? 6 : 2
         for host in daemonTargetHosts() {
             let fd = connectTCPSocket(host: host, port: 7240, timeoutSec: 2)
             if fd >= 0 {
                 defer { close(fd) }
-                var tv = timeval(tv_sec: 2, tv_usec: 0)
+                var tv = timeval(tv_sec: recvTimeoutSec, tv_usec: 0)
                 setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
                 let payload = Array(("CMD\n" + cmd + "\n").utf8)
                 if sendAll(fd: fd, bytes: payload) {
