@@ -163,7 +163,7 @@ Offset  Size  Description
 
 ---
 
-## 6. Phone Mirror Mode (`mode = 0`): Frameless Hover UI, Hardware OLED Power-Off & Physical Touchscreen Lock
+## 6. Phone Mirror Mode (`mode = 0`): Frameless Hover UI, Phone-Only Status Curtain & Kernel `EVIOCGRAB`
 
 ### 6.1 Edge-to-Edge Zero-Pillarbox Cropping & Floating Hover Titlebar (macOS)
 - In `mode = 0`, `libremotedisplay_wfd.so` pillarboxes `Display 0` (`w × h`) inside the `1920 × 1080` stream with `pillarBox = (1920 - (w * 1080 / h)) / 2`.
@@ -173,29 +173,18 @@ Offset  Size  Description
   - `PhoneMirrorHoverHeaderView` (`NSVisualEffectView` `.hudWindow`) stays hidden (`alpha = 0`) until the pointer enters the top edge hover zone, then animates cleanly into the `34pt` slot above the bezel using `CASpringAnimation` — displaying the 3 native traffic light buttons (and `Cover | Inner` pill on foldables) with **0% overlap over the Android status bar**.
   - On flat Samsung devices (`sIsFoldableDevice == 0`), the `Cover | Inner` pill is automatically hidden.
 
-### 6.2 Hardware Physical AMOLED Power-Off (`POWER_MODE_OFF = 0`)
-- Standard Android sleep (`KEYCODE_SLEEP`) puts `PowerManagerService` to sleep, stopping `SurfaceFlinger` frames and displaying the Keyguard lock screen.
-- Instead, `Fold8DeXDaemon` acquires physical display tokens via `com.android.server.display.DisplayControl` (`/system/framework/services.jar`, Android 15–17) with an automatic fallback to `android.view.SurfaceControl.getPhysicalDisplayIds()` (Android 14 / One UI 6.1), and calls:
-  ```java
-  SurfaceControl.setDisplayPowerMode(physicalDisplayToken, 0); // POWER_MODE_OFF = 0
-  ```
-- Physical AMOLED panels power down completely (**0 nits, pitch-black**) while logical `Display 0` stays awake in `SurfaceFlinger` (`svc power stayon true`) and `WifiDisplaySource` streams at 60fps.
+### 6.2 Phone-Only Status Curtain (`SEM_EXTENSION_FLAG_INTERNAL_PRESENTATION_ONLY`)
+- Instead of dimming the phone's brightness or powering off OLED panels, `DeXBridgeService` displays a sleek, full-screen `TYPE_APPLICATION_OVERLAY` curtain (`SamportMirrorCurtain`) at **normal phone brightness** showing the Samport logo, *"Phone is in use remotely via Samport"*, and a single **"Disconnect"** button.
+- By calling `WindowManager.LayoutParams.semAddExtensionFlags(0x80000000)` (`SEM_EXTENSION_FLAG_INTERNAL_PRESENTATION_ONLY`), Samsung's `WindowStateAnimator.setInternalPresentationOnly(true)` attaches `METADATA_SEC_INTERNAL_ONLY = 32` (`outputFilter{toInternalDisplay: true}`) in `SurfaceFlinger`:
+  - The status curtain is composited **exclusively onto the physical phone panel** and is **100% invisible on the WFD virtual display mirrored to Mac/PC**.
+  - The overlay uses `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE` so **100% of Mac UIBC mouse/touch/hover/scroll/keyboard events pass straight through** to the underlying apps with zero dead zones.
 
-### 6.3 Hardware Physical Touchscreen Digitizer Lock (`SemInputDeviceManagerService`)
-- Even with OLED panels in `POWER_MODE_OFF (0)`, Android's physical I2C/SPI touchscreens (`sec_touchscreen` / `sec_touchscreen2`) remain active unless explicitly disabled, allowing accidental finger taps on the black phone glass.
-- `Fold8DeXDaemon` binds `SemInputDeviceManagerService` (`com.samsung.android.hardware.secinputdev.ISemInputDeviceManager`) and calls:
-  ```java
-  // Disable physical touch digitizers during Phone Mirror (FORCE_OFF = 21)
-  semInputDeviceManager.setTspEnabled(1 /* DEVID_DEFAULT_TSP */, 21, false);
-  if (sIsFoldableDevice == 1) {
-      semInputDeviceManager.setTspEnabled(2 /* DEVID_EXTRA_TSP */, 21, false);
-  }
-  ```
-- Because this powers down only the physical TSP hardware controllers (not Android `InputFlinger` or `uinput`), **Mac WFD UIBC virtual touch (`Smart View input device`) continues working at 100%** while touching the phone glass registers zero events.
-- **Multi-Layer Touch Safety Recovery**:
-  1. **Fold-Aware Restore**: On `STOP_WFD_DEX`, switching to DeX, or `RESTORE_PHONE_SCREEN`, the daemon resets any virtual `device_state` override, powers panels back to `POWER_MODE_NORMAL (2)`, reads the actual hinge state (`FOLD_STATE` in `SemInputDeviceManagerService`), and calls `setTspEnabled(activeDevId, 22 /* FORCE_ON */, false)` only on the currently open screen.
-  2. **Session Generation Guard (`sWfdSessionGeneration`)**: Every `START_WFD_DEX`, `STOP_WFD_DEX`, and `RESTORE_PHONE_SCREEN` increments an atomic session generation counter so delayed audio/power stabilization ticks (`scheduleWfdAudioUnmute`) immediately abort if a session was stopped quickly.
-  3. **Daemon Startup Failsafe (`ensurePhysicalTouchNotStuckOff`)**: If the daemon ever restarts while the phone is awake and both physical TSPs read `0`, it immediately restores `POWER_MODE_NORMAL (2)` and `FORCE_ON (22)`.
+### 6.3 Kernel-Level Physical Touch Isolation & 1-Tap Disconnect (`EVIOCGRAB`)
+- Because `Fold8DeXDaemon` runs as `uid = 2000 (shell)` with supplementary group `1004 (input)`, it opens physical touchscreen nodes (`/dev/input/eventX` matching `sec_touchscreen` / `sec_touchscreen2`, explicitly excluding `Smart View input device`) and invokes Linux `EVIOCGRAB` (`0x40044590`) via `android.system.Os.ioctlInt(fd, 0x40044590)`:
+  - **Zero accidental physical touches**: Android `InputFlinger` receives zero physical finger events while mirroring, without altering display brightness or touchscreen firmware power state.
+  - **Mac input untouched**: `Smart View input device` (`/dev/input/event16`) is not grabbed, so all remote desktop control remains 100% responsive.
+  - **Rotation-aware "Disconnect" button detection**: A blocking `read()` thread (0.0% idle CPU) parses 24-byte `struct input_event` frames (`ABS_MT_POSITION_X/Y`, `ABS_MT_TRACKING_ID`), maps panel coordinates through `DisplayInfo.rotation` (0°/90°/180°/270°), and immediately stops mirroring + notifies Mac when the user taps the bottom-center **"Disconnect"** pill button.
+  - **Kernel-guaranteed crash safety**: Closing the file descriptor (or even process termination / `SIGKILL`) causes the Linux kernel to release `EVIOCGRAB` automatically — physical touch can never get stuck disabled.
 
 ### 6.4 Full-Scale 0 dB `r_submix` Audio in Phone Mirror
 - In `mode = 0`, Samsung's `DesktopModeHelper` defaults to `l_dex_key;path=none`, scaling `r_submix` by speaker volume.

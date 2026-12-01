@@ -2736,6 +2736,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         _ = runADB(["install", "-r", apk])
         _ = runADB(["shell", "pm", "grant", "com.fold8.dex", "android.permission.WRITE_SECURE_SETTINGS"])
         _ = runADB(["shell", "pm", "grant", "com.fold8.dex", "android.permission.POST_NOTIFICATIONS"])
+        _ = runADB(["shell", "appops", "set", "com.fold8.dex", "SYSTEM_ALERT_WINDOW", "allow"])
         _ = runADB(["shell", "dumpsys", "deviceidle", "whitelist", "+com.fold8.dex"])
         _ = runADB(["shell", "settings", "put", "global", "adb_allowed_connection_time", "0"])
         ensurePhoneDaemonRunning()

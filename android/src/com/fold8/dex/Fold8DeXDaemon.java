@@ -15,6 +15,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.FileReader;
@@ -29,6 +30,8 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -56,6 +59,7 @@ public final class Fold8DeXDaemon {
     private static volatile Field sDisplayInfoFlagsField;
     private static volatile Field sDisplayInfoLogicalWidthField;
     private static volatile Field sDisplayInfoLogicalHeightField;
+    private static volatile Field sDisplayInfoRotationField;
     private static volatile Object sClipboardService;
     private static volatile Object sAudioService;
     private static volatile IBinder sAudioBinderToken = new android.os.Binder();
@@ -71,11 +75,23 @@ public final class Fold8DeXDaemon {
     private static volatile int sSavedDefaultTspEnabled = -1;
     private static volatile int sSavedExtraTspEnabled = -1;
     private static volatile long sWfdSessionGeneration = 0L;
-    private static volatile int sSavedBrightness = -1;
-    private static volatile int sSavedBrightnessMode = -1;
-    private static volatile int sSavedScreenOffTimeout = -1;
+    private static volatile boolean sMirrorCurtainActive = false;
+    private static final Object sTouchGrabLock = new Object();
+    private static final List<FileInputStream> sGrabbedTouchStreams = new ArrayList<>();
+    private static final List<TouchDeviceSpec> sPhysicalTouchDevices = new ArrayList<>();
     private static volatile int sSavedMusicVolume = -1;
     private static volatile boolean sDeviceStateOverridden = false;
+
+    private static final class TouchDeviceSpec {
+        final String path;
+        final int maxX;
+        final int maxY;
+        TouchDeviceSpec(String path, int maxX, int maxY) {
+            this.path = path;
+            this.maxX = maxX > 0 ? maxX : 4095;
+            this.maxY = maxY > 0 ? maxY : 4095;
+        }
+    }
 
     // Samport Continuity Suite volatile telemetry & queues
     private static volatile int sBatteryPct = 100;
@@ -169,6 +185,7 @@ public final class Fold8DeXDaemon {
             sDisplayInfoFlagsField = diClass.getField("flags");
             sDisplayInfoLogicalWidthField = diClass.getField("logicalWidth");
             sDisplayInfoLogicalHeightField = diClass.getField("logicalHeight");
+            try { sDisplayInfoRotationField = diClass.getField("rotation"); } catch (Throwable ignored) {}
         } catch (Throwable t) {
             t.printStackTrace();
         }
@@ -280,7 +297,63 @@ public final class Fold8DeXDaemon {
                     sIsFoldableDevice = 1;
                 }
             }
+            // Allow Samport APK to display the phone-only INTERNAL_PRESENTATION status curtain
+            runShell("appops set com.fold8.dex SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1");
+            discoverPhysicalTouchDevices();
         } catch (Throwable ignored) {}
+    }
+
+    private static void discoverPhysicalTouchDevices() {
+        List<TouchDeviceSpec> found = new ArrayList<>();
+        try {
+            String out = runShell("getevent -p 2>/dev/null");
+            String curPath = null;
+            String curName = "";
+            int curMaxX = 4095;
+            int curMaxY = 4095;
+            Pattern maxPat = Pattern.compile("max\\s+(\\d+)");
+            for (String rawLine : out.split("\n")) {
+                String line = rawLine.trim();
+                if (line.startsWith("add device")) {
+                    if (curPath != null && isPhysicalTouchscreenName(curName)) {
+                        found.add(new TouchDeviceSpec(curPath, curMaxX, curMaxY));
+                    }
+                    int colon = line.indexOf(':');
+                    curPath = (colon >= 0) ? line.substring(colon + 1).trim() : null;
+                    curName = "";
+                    curMaxX = 4095;
+                    curMaxY = 4095;
+                } else if (line.startsWith("name:")) {
+                    curName = line.substring("name:".length()).replace("\"", "").trim();
+                } else if (line.startsWith("0035 ")) {
+                    Matcher m = maxPat.matcher(line);
+                    if (m.find()) {
+                        try { curMaxX = Integer.parseInt(m.group(1)); } catch (Throwable ignored) {}
+                    }
+                } else if (line.startsWith("0036 ")) {
+                    Matcher m = maxPat.matcher(line);
+                    if (m.find()) {
+                        try { curMaxY = Integer.parseInt(m.group(1)); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+            if (curPath != null && isPhysicalTouchscreenName(curName)) {
+                found.add(new TouchDeviceSpec(curPath, curMaxX, curMaxY));
+            }
+        } catch (Throwable ignored) {}
+        synchronized (sTouchGrabLock) {
+            sPhysicalTouchDevices.clear();
+            sPhysicalTouchDevices.addAll(found);
+        }
+    }
+
+    private static boolean isPhysicalTouchscreenName(String name) {
+        if (name == null || name.isEmpty()) return false;
+        String low = name.toLowerCase();
+        if (low.contains("smart view") || low.contains("uibc") || low.contains("virtual") || low.contains("proximity") || low.contains("touchpad")) {
+            return false;
+        }
+        return low.contains("touchscreen") || low.contains("sec_ts") || low.contains("fts_ts");
     }
 
     private static String triggerDisconnectWifiDisplay() {
@@ -982,50 +1055,178 @@ public final class Fold8DeXDaemon {
         } catch (Throwable ignored) {}
     }
 
+    private static void sendLocalApkUdp(String msg) {
+        try (DatagramSocket sock = new DatagramSocket()) {
+            byte[] data = msg.getBytes(StandardCharsets.UTF_8);
+            DatagramPacket pkt = new DatagramPacket(data, data.length, InetAddress.getByName("127.0.0.1"), 7238);
+            sock.send(pkt);
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * iPhone-Mirroring-style Phone Mirror mode (normal phone brightness!):
+     * 1. Displays a phone-only status screen via Samport APK (SEM_EXTENSION_FLAG_INTERNAL_PRESENTATION_ONLY,
+     *    100% invisible on the Mac WFD stream, FLAG_NOT_TOUCHABLE so 100% of Mac UIBC input passes through).
+     * 2. Exclusively grabs physical touchscreen /dev/input/eventX via Linux kernel EVIOCGRAB (0x40044590):
+     *    - Blocks all accidental physical finger taps from reaching apps underneath.
+     *    - Detects physical taps on the bottom-center "Disconnect" pill button to disconnect immediately.
+     *    - Auto-released by the Linux kernel on close or even SIGKILL (touch can NEVER get stuck off!).
+     */
     private static void saveAndDimPhoneBrightness() {
         try {
-            if (sSavedBrightness < 0) {
-                String curB = runShell("settings get system screen_brightness").trim();
-                String curM = runShell("settings get system screen_brightness_mode").trim();
-                try { sSavedBrightness = Integer.parseInt(curB); } catch (Throwable ignored) {}
-                try { sSavedBrightnessMode = Integer.parseInt(curM); } catch (Throwable ignored) {}
-            }
-            if (sSavedScreenOffTimeout < 0) {
-                String curT = runShell("settings get system screen_off_timeout").trim();
-                try { sSavedScreenOffTimeout = Integer.parseInt(curT); } catch (Throwable ignored) {}
-            }
-            runShell("settings put system screen_brightness_mode 0; settings put system screen_brightness 0; settings put system screen_off_timeout 1800000; svc power stayon true >/dev/null 2>&1");
-            // Turn physical AMOLED hardware panels 100% OFF (POWER_MODE_OFF = 0) AND disable physical touchscreen digitizers
-            // while logical Display 0 stays awake in SurfaceFlinger and Mac WFD UIBC virtual touch stays 100% responsive
-            setPhysicalScreensPowerMode(0);
-            setPhysicalTouchscreensEnabled(false);
+            runShell("svc power stayon true >/dev/null 2>&1");
+            // Ensure physical panels & TSP are ON at normal brightness (in case resuming from previous mode)
+            setPhysicalScreensPowerMode(2);
+            setPhysicalTouchscreensEnabled(true);
+            sendLocalApkUdp("SHOW_MIRROR_OVERLAY");
+            startPhysicalTouchGrab();
         } catch (Throwable ignored) {}
     }
 
     private static void restorePhoneBrightnessIfNeeded() {
         try {
+            stopPhysicalTouchGrab();
+            sendLocalApkUdp("HIDE_MIRROR_OVERLAY");
             if (sDeviceStateOverridden) {
                 sDeviceStateOverridden = false;
                 runShell("cmd device_state state reset >/dev/null 2>&1");
                 try { Thread.sleep(120); } catch (InterruptedException ignored) {}
             }
-            // Turn physical AMOLED hardware panels back ON (POWER_MODE_NORMAL = 2) and re-enable active physical touchscreen
             setPhysicalScreensPowerMode(2);
             setPhysicalTouchscreensEnabled(true);
-            if (sSavedBrightness >= 0) {
-                runShell("settings put system screen_brightness " + sSavedBrightness);
-                sSavedBrightness = -1;
-            }
-            if (sSavedBrightnessMode >= 0) {
-                runShell("settings put system screen_brightness_mode " + sSavedBrightnessMode);
-                sSavedBrightnessMode = -1;
-            }
-            if (sSavedScreenOffTimeout >= 0) {
-                runShell("settings put system screen_off_timeout " + sSavedScreenOffTimeout);
-                sSavedScreenOffTimeout = -1;
-            }
             runShell("svc power stayon false >/dev/null 2>&1");
         } catch (Throwable ignored) {}
+    }
+
+    private static void startPhysicalTouchGrab() {
+        synchronized (sTouchGrabLock) {
+            if (sMirrorCurtainActive && !sGrabbedTouchStreams.isEmpty()) {
+                return;
+            }
+            stopPhysicalTouchGrabLocked();
+            if (sPhysicalTouchDevices.isEmpty()) {
+                discoverPhysicalTouchDevices();
+            }
+            sMirrorCurtainActive = true;
+            final int EVIOCGRAB = 0x40044590;
+            Method ioctlInt = null;
+            try {
+                Class<?> osCls = Class.forName("android.system.Os");
+                ioctlInt = osCls.getMethod("ioctlInt", FileDescriptor.class, int.class);
+            } catch (Throwable ignored) {}
+
+            for (final TouchDeviceSpec spec : sPhysicalTouchDevices) {
+                try {
+                    final FileInputStream fis = new FileInputStream(spec.path);
+                    if (ioctlInt != null) {
+                        ioctlInt.invoke(null, fis.getFD(), EVIOCGRAB);
+                    }
+                    sGrabbedTouchStreams.add(fis);
+                    Thread reader = new Thread(() -> readGrabbedTouchLoop(fis, spec), "SamportTouchGrab-" + new File(spec.path).getName());
+                    reader.setDaemon(true);
+                    reader.start();
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static void stopPhysicalTouchGrab() {
+        synchronized (sTouchGrabLock) {
+            stopPhysicalTouchGrabLocked();
+        }
+    }
+
+    private static void stopPhysicalTouchGrabLocked() {
+        sMirrorCurtainActive = false;
+        for (FileInputStream fis : sGrabbedTouchStreams) {
+            try { fis.close(); } catch (Throwable ignored) {}
+        }
+        sGrabbedTouchStreams.clear();
+    }
+
+    private static void readGrabbedTouchLoop(FileInputStream fis, TouchDeviceSpec spec) {
+        // 64-bit Linux input_event = 24 bytes: [tv_sec:8][tv_usec:8][type:2][code:2][value:4] (Little-Endian)
+        byte[] buf = new byte[24 * 16];
+        int curX = -1;
+        int curY = -1;
+        boolean fingerDown = false;
+        try {
+            while (sMirrorCurtainActive) {
+                int n = fis.read(buf);
+                if (n < 24) break;
+                int offset = 0;
+                while (offset + 24 <= n) {
+                    int type = (buf[offset + 16] & 0xFF) | ((buf[offset + 17] & 0xFF) << 8);
+                    int code = (buf[offset + 18] & 0xFF) | ((buf[offset + 19] & 0xFF) << 8);
+                    int val = (buf[offset + 20] & 0xFF)
+                            | ((buf[offset + 21] & 0xFF) << 8)
+                            | ((buf[offset + 22] & 0xFF) << 16)
+                            | ((buf[offset + 23] & 0xFF) << 24);
+                    offset += 24;
+
+                    if (type == 3) { // EV_ABS
+                        if (code == 0x35) { // ABS_MT_POSITION_X
+                            curX = val;
+                        } else if (code == 0x36) { // ABS_MT_POSITION_Y
+                            curY = val;
+                        } else if (code == 0x39) { // ABS_MT_TRACKING_ID
+                            if (val >= 0) {
+                                fingerDown = true;
+                            } else if (fingerDown) {
+                                fingerDown = false;
+                                checkDisconnectButtonTap(curX, curY, spec);
+                            }
+                        }
+                    } else if (type == 1 && code == 0x14a) { // EV_KEY BTN_TOUCH
+                        if (val == 1) {
+                            fingerDown = true;
+                        } else if (val == 0 && fingerDown) {
+                            fingerDown = false;
+                            checkDisconnectButtonTap(curX, curY, spec);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static int getPrimaryDisplayRotation() {
+        try {
+            if (sDisplayManagerGlobal != null && sGetDisplayInfoMethod != null && sDisplayInfoRotationField != null) {
+                Object info = sGetDisplayInfoMethod.invoke(sDisplayManagerGlobal, 0);
+                if (info != null) {
+                    return sDisplayInfoRotationField.getInt(info);
+                }
+            }
+        } catch (Throwable ignored) {}
+        return 0;
+    }
+
+    private static void checkDisconnectButtonTap(int rawX, int rawY, TouchDeviceSpec spec) {
+        if (!sMirrorCurtainActive || rawX < 0 || rawY < 0) return;
+        float nx = (float) rawX / (float) spec.maxX;
+        float ny = (float) rawY / (float) spec.maxY;
+        // Map portrait panel coordinates into current logical Display 0 orientation (0/90/180/270)
+        int rot = getPrimaryDisplayRotation();
+        float dx = nx;
+        float dy = ny;
+        if (rot == 1) {
+            dx = ny;
+            dy = 1.0f - nx;
+        } else if (rot == 2) {
+            dx = 1.0f - nx;
+            dy = 1.0f - ny;
+        } else if (rot == 3) {
+            dx = 1.0f - ny;
+            dy = nx;
+        }
+        // Disconnect pill button is anchored bottom-center (generous hit-box: x in 15%..85%, y in 74%..96%)
+        if (dx >= 0.15f && dx <= 0.85f && dy >= 0.74f && dy <= 0.96f) {
+            new Thread(() -> {
+                handleCommand("STOP_WFD_DEX");
+                sendLocalApkUdp("PHONE_OVERLAY_DISCONNECT");
+            }, "SamportOverlayDisconnect").start();
+        }
     }
 
     private static void writeHighQualityWfdConfig() {
@@ -1115,8 +1316,7 @@ public final class Fold8DeXDaemon {
                 ensureWfdAudioRoutedAndUnmuted();
                 if (sWfdSessionGeneration != expectedGen) return;
                 if (powerOffPhysicalScreen) {
-                    setPhysicalScreensPowerMode(0);
-                    setPhysicalTouchscreensEnabled(false);
+                    sendLocalApkUdp("SHOW_MIRROR_OVERLAY");
                 }
             }
         }, "SamportWfdAudioUnmute").start();
