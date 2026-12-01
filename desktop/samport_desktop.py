@@ -1587,8 +1587,25 @@ class SamportMainWindow(QMainWindow):
             on_audio_pcm_le=lambda pcm: self.signals.audio_pcm.emit(pcm),
             on_session_ended=lambda: self.signals.session_ended.emit(),
         )
-        res_map = {"1080p": (1920, 1080, 60), "1440p": (2560, 1440, 60), "4k": (3840, 2160, 30)}
-        tw, th, tfps = res_map.get(getattr(self, "selected_dex_res", "1080p"), (1920, 1080, 60))
+        res_pref = getattr(self, "selected_dex_res", "auto")
+        if res_pref == "1080p":
+            tw, th, tfps = 1920, 1080, 60
+        elif res_pref == "1440p":
+            tw, th, tfps = 2560, 1440, 60
+        elif res_pref == "4k":
+            tw, th, tfps = 3840, 2160, 30
+        else:
+            # Auto: detect primary monitor physical pixel resolution (4K/5K -> 1440p60, standard -> 1080p60)
+            tw, th, tfps = 1920, 1080, 60
+            try:
+                sc = self.screen() or QApplication.primaryScreen()
+                if sc is not None:
+                    dpr = max(1.0, float(sc.devicePixelRatio()))
+                    sz = sc.size()
+                    if int(round(sz.width() * dpr)) >= 3400 or int(round(sz.height() * dpr)) >= 2000:
+                        tw, th, tfps = 2560, 1440, 60
+            except Exception:
+                pass
         session.target_width = 1920 if is_phone_mode else tw
         session.target_height = 1080 if is_phone_mode else th
         session.fps = 60 if is_phone_mode else tfps
@@ -1934,26 +1951,101 @@ class SamportMainWindow(QMainWindow):
         tray.setToolTip("Samport Continuity Suite")
 
         menu = QMenu(self)
-        self.act_header = QAction(tr("Galaxy • Đang chờ kết nối", "Galaxy • Waiting for phone"), self)
+        self.act_header = QAction(tr("Galaxy • Chưa kết nối", "Galaxy • Disconnected"), self)
         self.act_header.setEnabled(False)
         menu.addAction(self.act_header)
 
-        act_show = QAction(tr("Mở bảng điều khiển Samport", "Open Samport Control Panel"), self)
+        act_show = QAction(tr("Mở Samport", "Open Samport"), self)
         act_show.triggered.connect(lambda: (self.showNormal(), self.raise_(), self.activateWindow()))
         menu.addAction(act_show)
 
         menu.addSeparator()
 
-        act_dex = QAction(tr("Bật / Tắt Samsung DeX", "Toggle Samsung DeX"), self)
+        act_dex = QAction("Samsung DeX", self)
         act_dex.triggered.connect(lambda: (setattr(self, "selected_wfd_mode", 2), self._update_toggle_ui(), self._on_toggle_clicked()))
         menu.addAction(act_dex)
 
-        res_menu = menu.addMenu(tr("Độ phân giải DeX", "DeX Resolution"))
-        self.selected_dex_res = getattr(self, "selected_dex_res", "1080p")
+        act_mirror_out = QAction(tr("Chiếu màn ngoài", "Mirror Cover Screen"), self)
+        act_mirror_out.triggered.connect(lambda: (setattr(self, "selected_wfd_mode", 0), self._switch_fold_screen(False), self._start_session() if self.wfd_session is None else None))
+        menu.addAction(act_mirror_out)
+
+        act_mirror_in = QAction(tr("Chiếu màn trong", "Mirror Inner Screen"), self)
+        act_mirror_in.triggered.connect(lambda: (setattr(self, "selected_wfd_mode", 0), self._switch_fold_screen(True), self._start_session() if self.wfd_session is None else None))
+        menu.addAction(act_mirror_in)
+
+        menu.addSeparator()
+
+        tools_menu = menu.addMenu(tr("Tiện ích", "Continuity"))
+
+        act_scrn = QAction(tr("Chụp màn hình vào Clipboard (Ctrl+Shift+S)", "Capture Screenshot to Clipboard (Ctrl+Shift+S)"), self)
+        act_scrn.triggered.connect(self._capture_screenshot_to_clipboard)
+        tools_menu.addAction(act_scrn)
+
+        act_pull_img = QAction(tr("Lấy ảnh mới nhất vào Clipboard (Ctrl+Shift+C)", "Pull Latest Photo to Clipboard (Ctrl+Shift+C)"), self)
+        act_pull_img.triggered.connect(self._pull_latest_image_to_clipboard)
+        tools_menu.addAction(act_pull_img)
+
+        act_push_img = QAction(tr("Gửi ảnh Clipboard sang điện thoại", "Send Clipboard Image to Phone"), self)
+        act_push_img.triggered.connect(self._send_clipboard_image_menu)
+        tools_menu.addAction(act_push_img)
+
+        tools_menu.addSeparator()
+
+        act_handoff = QAction(tr("Mở Link Clipboard trên điện thoại (Ctrl+Shift+U)", "Open Clipboard URL on Phone (Ctrl+Shift+U)"), self)
+        act_handoff.triggered.connect(self._handoff_url_to_phone)
+        tools_menu.addAction(act_handoff)
+
+        act_pull_url = QAction(tr("Mở trang web từ điện thoại lên PC", "Open Phone Web Page on PC"), self)
+        act_pull_url.triggered.connect(self._pull_browser_url_from_phone)
+        tools_menu.addAction(act_pull_url)
+
+        tools_menu.addSeparator()
+
+        self.act_now_playing = QAction(tr("Điều khiển Nhạc", "Media Controls"), self)
+        self.act_now_playing.setEnabled(False)
+        tools_menu.addAction(self.act_now_playing)
+
+        act_play = QAction(tr("Phát / Tạm dừng", "Play / Pause"), self)
+        act_play.triggered.connect(lambda: threading.Thread(target=lambda: self.send_daemon_cmd_sync("MEDIA_CTRL:PLAY_PAUSE"), daemon=True).start())
+        tools_menu.addAction(act_play)
+
+        act_next = QAction(tr("Bài tiếp theo", "Next Track"), self)
+        act_next.triggered.connect(lambda: threading.Thread(target=lambda: self.send_daemon_cmd_sync("MEDIA_CTRL:NEXT"), daemon=True).start())
+        tools_menu.addAction(act_next)
+
+        act_prev = QAction(tr("Bài trước đó", "Previous Track"), self)
+        act_prev.triggered.connect(lambda: threading.Thread(target=lambda: self.send_daemon_cmd_sync("MEDIA_CTRL:PREV"), daemon=True).start())
+        tools_menu.addAction(act_prev)
+
+        tools_menu.addSeparator()
+
+        self.act_dnd = QAction(tr("Không làm phiền (DND)", "Do Not Disturb"), self)
+        self.act_dnd.setCheckable(True)
+        self.act_dnd.triggered.connect(self._toggle_dnd_menu)
+        tools_menu.addAction(self.act_dnd)
+
+        self.act_hotspot = QAction(tr("Điểm phát sóng 5G", "5G Hotspot"), self)
+        self.act_hotspot.setCheckable(True)
+        self.act_hotspot.triggered.connect(self._toggle_hotspot_menu)
+        tools_menu.addAction(self.act_hotspot)
+
+        act_ring = QAction(tr("Đổ chuông tìm điện thoại", "Ring Phone"), self)
+        act_ring.triggered.connect(self._ring_phone_menu)
+        tools_menu.addAction(act_ring)
+
+        self.act_prox_lock = QAction(tr("Tự động khóa PC khi đi xa", "Auto-Lock PC When Away"), self)
+        self.act_prox_lock.setCheckable(True)
+        self.act_prox_lock.triggered.connect(self._toggle_proximity_lock_menu)
+        tools_menu.addAction(self.act_prox_lock)
+
+        prefs_menu = menu.addMenu(tr("Tùy chọn", "Preferences"))
+        res_menu = prefs_menu.addMenu(tr("Độ phân giải DeX", "DeX Resolution"))
+        self.selected_dex_res = getattr(self, "selected_dex_res", "auto")
         self._res_actions = {}
         for res_key, res_label in [
+            ("auto", tr("Tự động theo màn hình (Auto)", "Automatic for Display")),
             ("1080p", "1080p Full HD (1920x1080 • 60fps)"),
-            ("1440p", tr("1440p QHD (2560x1440 • 60fps — Chuẩn 4K/5K)", "1440p QHD (2560x1440 • 60fps — Best for 4K/5K)")),
+            ("1440p", "1440p QHD (2560x1440 • 60fps)"),
             ("4k", "4K UHD (3840x2160 • 30fps)"),
         ]:
             act_r = QAction(res_label, self)
@@ -1962,77 +2054,6 @@ class SamportMainWindow(QMainWindow):
             act_r.triggered.connect(lambda checked=False, k=res_key: self._set_dex_resolution(k))
             res_menu.addAction(act_r)
             self._res_actions[res_key] = act_r
-
-        act_mirror_out = QAction(tr("Chiếu màn hình (Màn ngoài)", "Phone Mirror (Cover Screen)"), self)
-        act_mirror_out.triggered.connect(lambda: (setattr(self, "selected_wfd_mode", 0), self._switch_fold_screen(False), self._start_session() if self.wfd_session is None else None))
-        menu.addAction(act_mirror_out)
-
-        act_mirror_in = QAction(tr("Chiếu màn hình (Màn trong)", "Phone Mirror (Inner Screen)"), self)
-        act_mirror_in.triggered.connect(lambda: (setattr(self, "selected_wfd_mode", 0), self._switch_fold_screen(True), self._start_session() if self.wfd_session is None else None))
-        menu.addAction(act_mirror_in)
-
-        menu.addSeparator()
-
-        self.act_now_playing = QAction(tr("Điều khiển Nhạc", "Media Controls"), self)
-        self.act_now_playing.setEnabled(False)
-        menu.addAction(self.act_now_playing)
-
-        act_play = QAction(tr("Phát / Tạm dừng (Play / Pause)", "Play / Pause"), self)
-        act_play.triggered.connect(lambda: threading.Thread(target=lambda: self.send_daemon_cmd_sync("MEDIA_CTRL:PLAY_PAUSE"), daemon=True).start())
-        menu.addAction(act_play)
-
-        act_next = QAction(tr("Bài tiếp theo (Next Track)", "Next Track"), self)
-        act_next.triggered.connect(lambda: threading.Thread(target=lambda: self.send_daemon_cmd_sync("MEDIA_CTRL:NEXT"), daemon=True).start())
-        menu.addAction(act_next)
-
-        act_prev = QAction(tr("Bài trước đó (Previous Track)", "Previous Track"), self)
-        act_prev.triggered.connect(lambda: threading.Thread(target=lambda: self.send_daemon_cmd_sync("MEDIA_CTRL:PREV"), daemon=True).start())
-        menu.addAction(act_prev)
-
-        menu.addSeparator()
-
-        act_scrn = QAction(tr("Chụp màn hình vào Clipboard (Ctrl+Shift+S)", "Capture Screenshot to Clipboard (Ctrl+Shift+S)"), self)
-        act_scrn.triggered.connect(self._capture_screenshot_to_clipboard)
-        menu.addAction(act_scrn)
-
-        act_pull_img = QAction(tr("Lấy ảnh vừa chụp từ điện thoại vào Clipboard (Ctrl+Shift+C)", "Pull Latest Phone Photo to Clipboard (Ctrl+Shift+C)"), self)
-        act_pull_img.triggered.connect(self._pull_latest_image_to_clipboard)
-        menu.addAction(act_pull_img)
-
-        act_push_img = QAction(tr("Gửi ảnh trong Clipboard PC sang điện thoại", "Send PC Clipboard Image to Phone"), self)
-        act_push_img.triggered.connect(self._send_clipboard_image_menu)
-        menu.addAction(act_push_img)
-
-        menu.addSeparator()
-
-        act_handoff = QAction(tr("Mở Link trong Clipboard PC trên điện thoại (Ctrl+Shift+U)", "Open PC Clipboard URL on Phone (Ctrl+Shift+U)"), self)
-        act_handoff.triggered.connect(self._handoff_url_to_phone)
-        menu.addAction(act_handoff)
-
-        act_pull_url = QAction(tr("Mở trang web đang xem từ điện thoại lên PC", "Open Active Phone Web Page on PC"), self)
-        act_pull_url.triggered.connect(self._pull_browser_url_from_phone)
-        menu.addAction(act_pull_url)
-
-        menu.addSeparator()
-
-        self.act_hotspot = QAction(tr("Điểm phát sóng 5G (Instant Hotspot)", "5G Instant Wi-Fi Hotspot"), self)
-        self.act_hotspot.setCheckable(True)
-        self.act_hotspot.triggered.connect(self._toggle_hotspot_menu)
-        menu.addAction(self.act_hotspot)
-
-        self.act_dnd = QAction(tr("Không làm phiền (Do Not Disturb)", "Do Not Disturb (Focus Sync)"), self)
-        self.act_dnd.setCheckable(True)
-        self.act_dnd.triggered.connect(self._toggle_dnd_menu)
-        menu.addAction(self.act_dnd)
-
-        act_ring = QAction(tr("Đổ chuông tìm điện thoại (Find My Phone)", "Ring My Galaxy Phone at Max Volume"), self)
-        act_ring.triggered.connect(self._ring_phone_menu)
-        menu.addAction(act_ring)
-
-        self.act_prox_lock = QAction(tr("Tự động khóa PC khi cầm điện thoại đi xa", "Auto-Lock PC When Phone Leaves Proximity"), self)
-        self.act_prox_lock.setCheckable(True)
-        self.act_prox_lock.triggered.connect(self._toggle_proximity_lock_menu)
-        menu.addAction(self.act_prox_lock)
 
         menu.addSeparator()
 

@@ -2367,21 +2367,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     var modeDeXLabel: NSTextField!
     var modePhoneLabel: NSTextField!
 
-    // Fold8 Screen Selector (Màn ngoài / Cover vs Màn trong / Inner) in Launcher & Titlebar
+    // Fold Screen Selector (Màn ngoài / Cover vs Màn trong / Inner) in Launcher & Titlebar
     var foldScreenPillView: NSView!
     var foldCoverBgView: NSView!
     var foldInnerBgView: NSView!
     var foldCoverLabel: NSTextField!
     var foldInnerLabel: NSTextField!
-
-    // DeX Resolution Selector Pill (1080p | 1440p | 4K) in Launcher
-    var resPillView: NSView!
-    var res1080BgView: NSView!
-    var res1440BgView: NSView!
-    var res4KBgView: NSView!
-    var res1080Label: NSTextField!
-    var res1440Label: NSTextField!
-    var res4KLabel: NSTextField!
+    var logoImageView: NSImageView?
+    var titleLabelField: NSTextField!
 
     var titlebarFoldPillView: NSView?
     var titlebarFoldCoverBgView: NSView?
@@ -2417,6 +2410,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     // MARK: - Samport Continuity Suite State (Menu Bar, Notifications/OTP, Media, Calls, Hotspot, Handoff)
     var statusItem: NSStatusItem?
     var menuHeaderItem: NSMenuItem?
+    var menuDeXItem: NSMenuItem?
+    var menuMirrorOuterItem: NSMenuItem?
+    var menuMirrorInnerItem: NSMenuItem?
     var menuNowPlayingItem: NSMenuItem?
     var menuHotspotItem: NSMenuItem?
     var menuDndItem: NSMenuItem?
@@ -2449,15 +2445,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     var dexResolutionPreference: String {
-        get { UserDefaults.standard.string(forKey: "SamportDeXResolution") ?? "1080p" }
+        get { UserDefaults.standard.string(forKey: "SamportDeXResolution") ?? "auto" }
         set { UserDefaults.standard.set(newValue, forKey: "SamportDeXResolution") }
     }
 
+    /// Resolves target DeX resolution:
+    /// - "auto" (default): inspects physical pixel size of the active Mac display (`NSScreen.backingScaleFactor`).
+    ///   On 4K / 5K / 6K & 16" Retina displays (>= 3400px wide or >= 2000px tall), automatically picks 1440p60 QHD
+    ///   (exact 2x integer Retina scaling on 5K Studio Display while keeping silky 60 FPS).
+    ///   On standard laptops / 1080p monitors, automatically picks 1080p60 for lowest latency & heat.
     func dexResolutionSpec() -> (width: Int, height: Int, fps: Int, shortLabel: String) {
         switch dexResolutionPreference {
+        case "1080p": return (1920, 1080, 60, "1080p60")
         case "1440p": return (2560, 1440, 60, "1440p60")
         case "4k":    return (3840, 2160, 30, "4K30")
-        default:      return (1920, 1080, 60, "1080p60")
+        default:
+            let screen = dexWindow?.screen ?? window?.screen ?? NSScreen.main
+            if let sc = screen {
+                let scale = max(1.0, sc.backingScaleFactor)
+                let pxW = Int(round(sc.frame.width * scale))
+                let pxH = Int(round(sc.frame.height * scale))
+                if pxW >= 3400 || pxH >= 2000 {
+                    return (2560, 1440, 60, "1440p60")
+                }
+            }
+            return (1920, 1080, 60, "1080p60")
         }
     }
 
@@ -3079,58 +3091,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func buildWindow() {
-        let rect = NSRect(x: 0, y: 0, width: 320, height: 392)
+        let rect = NSRect(x: 0, y: 0, width: 300, height: 344)
         window = NSWindow(
             contentRect: rect,
-            styleMask: [.titled, .closable, .miniaturizable],
+            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         window.isReleasedWhenClosed = false
         window.title = "Samport"
-        window.backgroundColor = NSColor(calibratedRed: 6.0/255.0, green: 10.0/255.0, blue: 46.0/255.0, alpha: 1.0)
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.isMovableByWindowBackground = true
+        window.backgroundColor = NSColor(calibratedRed: 7.0/255.0, green: 11.0/255.0, blue: 42.0/255.0, alpha: 1.0)
         window.center()
 
         guard let content = window.contentView else { return }
+        let hairline = NSColor(calibratedWhite: 1.0, alpha: 0.09).cgColor
+        let pillBg = NSColor(calibratedRed: 16.0/255.0, green: 23.0/255.0, blue: 58.0/255.0, alpha: 1.0).cgColor
+        let activeBlue = NSColor(calibratedRed: 37.0/255.0, green: 99.0/255.0, blue: 235.0/255.0, alpha: 1.0).cgColor
 
         if let logo = appLogoImage() {
-            let iconView = NSImageView(frame: NSRect(x: (rect.width - 88) / 2, y: 272, width: 88, height: 88))
+            let iconView = NSImageView(frame: NSRect(x: (rect.width - 76) / 2, y: 232, width: 76, height: 76))
             iconView.image = logo
             iconView.imageScaling = .scaleProportionallyUpOrDown
             content.addSubview(iconView)
+            self.logoImageView = iconView
         }
 
         let titleLabel = NSTextField(labelWithString: "Samport")
-        titleLabel.font = NSFont.boldSystemFont(ofSize: 24)
+        titleLabel.font = NSFont.systemFont(ofSize: 22, weight: .bold)
         titleLabel.textColor = .white
         titleLabel.alignment = .center
-        titleLabel.frame = NSRect(x: 20, y: 230, width: rect.width - 40, height: 30)
+        titleLabel.frame = NSRect(x: 20, y: 194, width: rect.width - 40, height: 28)
         content.addSubview(titleLabel)
+        self.titleLabelField = titleLabel
 
         statusLabel = NSTextField(labelWithString: tr("Đang tắt", "Disconnected"))
-        statusLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-        statusLabel.textColor = NSColor(calibratedWhite: 0.65, alpha: 1.0)
+        statusLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        statusLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1.0)
         statusLabel.alignment = .center
-        statusLabel.frame = NSRect(x: 20, y: 202, width: rect.width - 40, height: 20)
+        statusLabel.frame = NSRect(x: 20, y: 168, width: rect.width - 40, height: 18)
         content.addSubview(statusLabel)
 
-        // Compact 2-Way Mode Selector Pill: DeX | Điện thoại (Phone)
-        let pillFrame = NSRect(x: (rect.width - 200) / 2, y: 148, width: 200, height: 38)
+        // Minimalist 2-Way Mode Selector Pill: DeX | Điện thoại (Phone)
+        let pillFrame = NSRect(x: (rect.width - 208) / 2, y: 108, width: 208, height: 38)
         modePillView = NSView(frame: pillFrame)
         modePillView.wantsLayer = true
         modePillView.layer?.cornerRadius = 19
-        modePillView.layer?.backgroundColor = NSColor(calibratedRed: 17.0/255.0, green: 24.0/255.0, blue: 60.0/255.0, alpha: 1.0).cgColor
+        modePillView.layer?.backgroundColor = pillBg
+        modePillView.layer?.borderWidth = 1
+        modePillView.layer?.borderColor = hairline
         content.addSubview(modePillView)
 
-        let dexTabFrame = NSRect(x: 3, y: 3, width: 96, height: 32)
+        let dexTabFrame = NSRect(x: 3, y: 3, width: 100, height: 32)
         modeDeXBgView = NSView(frame: dexTabFrame)
         modeDeXBgView.wantsLayer = true
         modeDeXBgView.layer?.cornerRadius = 16
-        modeDeXBgView.layer?.backgroundColor = NSColor(calibratedRed: 37.0/255.0, green: 99.0/255.0, blue: 235.0/255.0, alpha: 1.0).cgColor
+        modeDeXBgView.layer?.backgroundColor = activeBlue
         modePillView.addSubview(modeDeXBgView)
 
         modeDeXLabel = NSTextField(labelWithString: "DeX")
-        modeDeXLabel.font = NSFont.boldSystemFont(ofSize: 13)
+        modeDeXLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
         modeDeXLabel.textColor = .white
         modeDeXLabel.alignment = .center
         modeDeXLabel.frame = NSRect(x: 0, y: 7, width: dexTabFrame.width, height: 18)
@@ -3144,7 +3166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         btnDeXMode.action = #selector(selectDeXModeClicked)
         modePillView.addSubview(btnDeXMode)
 
-        let phoneTabFrame = NSRect(x: 101, y: 3, width: 96, height: 32)
+        let phoneTabFrame = NSRect(x: 105, y: 3, width: 100, height: 32)
         modePhoneBgView = NSView(frame: phoneTabFrame)
         modePhoneBgView.wantsLayer = true
         modePhoneBgView.layer?.cornerRadius = 16
@@ -3152,8 +3174,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         modePillView.addSubview(modePhoneBgView)
 
         modePhoneLabel = NSTextField(labelWithString: tr("Điện thoại", "Phone"))
-        modePhoneLabel.font = NSFont.boldSystemFont(ofSize: 13)
-        modePhoneLabel.textColor = NSColor(calibratedWhite: 0.65, alpha: 1.0)
+        modePhoneLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        modePhoneLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1.0)
         modePhoneLabel.alignment = .center
         modePhoneLabel.frame = NSRect(x: 0, y: 7, width: phoneTabFrame.width, height: 18)
         modePhoneBgView.addSubview(modePhoneLabel)
@@ -3166,23 +3188,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         btnPhoneMode.action = #selector(selectPhoneModeClicked)
         modePillView.addSubview(btnPhoneMode)
 
-        // Fold8 Screen Selector Pill: Màn ngoài (Cover) | Màn trong (Inner)
-        let foldPillFrame = NSRect(x: (rect.width - 200) / 2, y: 102, width: 200, height: 34)
+        // Foldable Screen Selector Pill (only shown in Phone Mirror mode on Foldable devices)
+        let foldPillFrame = NSRect(x: (rect.width - 208) / 2, y: 98, width: 208, height: 34)
         foldScreenPillView = NSView(frame: foldPillFrame)
         foldScreenPillView.wantsLayer = true
         foldScreenPillView.layer?.cornerRadius = 17
-        foldScreenPillView.layer?.backgroundColor = NSColor(calibratedRed: 17.0/255.0, green: 24.0/255.0, blue: 60.0/255.0, alpha: 1.0).cgColor
+        foldScreenPillView.layer?.backgroundColor = pillBg
+        foldScreenPillView.layer?.borderWidth = 1
+        foldScreenPillView.layer?.borderColor = hairline
         content.addSubview(foldScreenPillView)
 
-        let coverTabFrame = NSRect(x: 3, y: 3, width: 96, height: 28)
+        let coverTabFrame = NSRect(x: 3, y: 3, width: 100, height: 28)
         foldCoverBgView = NSView(frame: coverTabFrame)
         foldCoverBgView.wantsLayer = true
         foldCoverBgView.layer?.cornerRadius = 14
-        foldCoverBgView.layer?.backgroundColor = NSColor(calibratedRed: 37.0/255.0, green: 99.0/255.0, blue: 235.0/255.0, alpha: 1.0).cgColor
+        foldCoverBgView.layer?.backgroundColor = activeBlue
         foldScreenPillView.addSubview(foldCoverBgView)
 
         foldCoverLabel = NSTextField(labelWithString: tr("Màn ngoài", "Cover"))
-        foldCoverLabel.font = NSFont.boldSystemFont(ofSize: 12)
+        foldCoverLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
         foldCoverLabel.textColor = .white
         foldCoverLabel.alignment = .center
         foldCoverLabel.frame = NSRect(x: 0, y: 5, width: coverTabFrame.width, height: 17)
@@ -3196,7 +3220,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         btnFoldCover.action = #selector(selectFoldCoverClicked)
         foldScreenPillView.addSubview(btnFoldCover)
 
-        let innerTabFrame = NSRect(x: 101, y: 3, width: 96, height: 28)
+        let innerTabFrame = NSRect(x: 105, y: 3, width: 100, height: 28)
         foldInnerBgView = NSView(frame: innerTabFrame)
         foldInnerBgView.wantsLayer = true
         foldInnerBgView.layer?.cornerRadius = 14
@@ -3204,8 +3228,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         foldScreenPillView.addSubview(foldInnerBgView)
 
         foldInnerLabel = NSTextField(labelWithString: tr("Màn trong", "Inner"))
-        foldInnerLabel.font = NSFont.boldSystemFont(ofSize: 12)
-        foldInnerLabel.textColor = NSColor(calibratedWhite: 0.65, alpha: 1.0)
+        foldInnerLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        foldInnerLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1.0)
         foldInnerLabel.alignment = .center
         foldInnerLabel.frame = NSRect(x: 0, y: 5, width: innerTabFrame.width, height: 17)
         foldInnerBgView.addSubview(foldInnerLabel)
@@ -3218,59 +3242,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         btnFoldInner.action = #selector(selectFoldInnerClicked)
         foldScreenPillView.addSubview(btnFoldInner)
 
-        // DeX Resolution Selector Pill (1080p | 1440p | 4K) — shown in DeX mode for Retina / 5K monitors
-        let resPillFrame = NSRect(x: (rect.width - 210) / 2, y: 102, width: 210, height: 34)
-        resPillView = NSView(frame: resPillFrame)
-        resPillView.wantsLayer = true
-        resPillView.layer?.cornerRadius = 17
-        resPillView.layer?.backgroundColor = NSColor(calibratedRed: 17.0/255.0, green: 24.0/255.0, blue: 60.0/255.0, alpha: 1.0).cgColor
-        content.addSubview(resPillView)
-
-        let resSpecs: [(String, CGFloat, Selector)] = [
-            ("1080p", 3, #selector(selectRes1080Clicked)),
-            ("1440p", 71, #selector(selectRes1440Clicked)),
-            ("4K", 139, #selector(selectRes4KClicked)),
-        ]
-        var resBgs = [NSView]()
-        var resLbls = [NSTextField]()
-        for (title, xPos, sel) in resSpecs {
-            let f = NSRect(x: xPos, y: 3, width: 68, height: 28)
-            let bg = NSView(frame: f)
-            bg.wantsLayer = true
-            bg.layer?.cornerRadius = 14
-            bg.layer?.backgroundColor = NSColor.clear.cgColor
-            resPillView.addSubview(bg)
-            let lbl = NSTextField(labelWithString: title)
-            lbl.font = NSFont.boldSystemFont(ofSize: 12)
-            lbl.textColor = NSColor(calibratedWhite: 0.65, alpha: 1.0)
-            lbl.alignment = .center
-            lbl.frame = NSRect(x: 0, y: 5, width: f.width, height: 17)
-            bg.addSubview(lbl)
-            let btn = NSButton(frame: f)
-            btn.title = ""
-            btn.isTransparent = true
-            btn.isBordered = false
-            btn.target = self
-            btn.action = sel
-            resPillView.addSubview(btn)
-            resBgs.append(bg)
-            resLbls.append(lbl)
-        }
-        res1080BgView = resBgs[0]; res1440BgView = resBgs[1]; res4KBgView = resBgs[2]
-        res1080Label = resLbls[0]; res1440Label = resLbls[1]; res4KLabel = resLbls[2]
-
-        let btnFrame = NSRect(x: (rect.width - 200) / 2, y: 34, width: 200, height: 50)
+        let btnFrame = NSRect(x: (rect.width - 208) / 2, y: 34, width: 208, height: 46)
         toggleBgView = NSView(frame: btnFrame)
         toggleBgView.wantsLayer = true
-        toggleBgView.layer?.cornerRadius = 25
-        toggleBgView.layer?.backgroundColor = NSColor(calibratedRed: 37.0/255.0, green: 99.0/255.0, blue: 235.0/255.0, alpha: 1.0).cgColor
+        toggleBgView.layer?.cornerRadius = 23
+        toggleBgView.layer?.backgroundColor = activeBlue
         content.addSubview(toggleBgView)
 
-        toggleTitleField = NSTextField(labelWithString: tr("Bật", "Turn On"))
-        toggleTitleField.font = NSFont.boldSystemFont(ofSize: 17)
+        toggleTitleField = NSTextField(labelWithString: tr("Kết nối", "Connect"))
+        toggleTitleField.font = NSFont.systemFont(ofSize: 15.5, weight: .semibold)
         toggleTitleField.textColor = .white
         toggleTitleField.alignment = .center
-        toggleTitleField.frame = NSRect(x: 0, y: 13, width: btnFrame.width, height: 24)
+        toggleTitleField.frame = NSRect(x: 0, y: 12, width: btnFrame.width, height: 22)
         toggleBgView.addSubview(toggleTitleField)
 
         toggleButton = NSButton(frame: btnFrame)
@@ -3284,6 +3267,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         updateToggleUI()
         window.makeKeyAndOrderFront(nil)
+    }
+
+    private func layoutControlWindow(showFoldPill: Bool) {
+        guard let win = window else { return }
+        let targetH: CGFloat = showFoldPill ? 386 : 344
+        if abs(win.contentRect(forFrameRect: win.frame).height - targetH) > 1.0 {
+            var f = win.frame
+            let oldTop = f.maxY
+            let newRect = win.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 300, height: targetH))
+            f.size = newRect.size
+            f.origin.y = oldTop - f.size.height
+            win.setFrame(f, display: true, animate: false)
+        }
+        let w: CGFloat = 300
+        let extra: CGFloat = showFoldPill ? 42 : 0
+        logoImageView?.frame = NSRect(x: (w - 76) / 2, y: 232 + extra, width: 76, height: 76)
+        titleLabelField?.frame = NSRect(x: 20, y: 194 + extra, width: w - 40, height: 28)
+        statusLabel?.frame = NSRect(x: 20, y: 168 + extra, width: w - 40, height: 18)
+        modePillView?.frame = NSRect(x: (w - 208) / 2, y: 108 + extra, width: 208, height: 38)
+        foldScreenPillView?.frame = NSRect(x: (w - 208) / 2, y: 98, width: 208, height: 34)
+        foldScreenPillView?.isHidden = !showFoldPill
+        let btnFrame = NSRect(x: (w - 208) / 2, y: 34, width: 208, height: 46)
+        toggleBgView?.frame = btnFrame
+        toggleButton?.frame = btnFrame
     }
 
     @objc func selectDeXModeClicked() {
@@ -3302,6 +3309,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         switchFoldScreen(inner: true)
     }
 
+    @objc func selectResAutoClicked() { applyDeXResolution("auto") }
     @objc func selectRes1080Clicked() { applyDeXResolution("1080p") }
     @objc func selectRes1440Clicked() { applyDeXResolution("1440p") }
     @objc func selectRes4KClicked()   { applyDeXResolution("4k") }
@@ -3374,24 +3382,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.modeDeXLabel?.textColor = .white
                 self.modePhoneBgView?.layer?.backgroundColor = NSColor.clear.cgColor
                 self.modePhoneLabel?.textColor = mutedText
-                self.foldScreenPillView?.isHidden = true
-                self.resPillView?.isHidden = false
+                self.layoutControlWindow(showFoldPill: false)
             } else {
                 self.modePhoneBgView?.layer?.backgroundColor = activeBlue
                 self.modePhoneLabel?.textColor = .white
                 self.modeDeXBgView?.layer?.backgroundColor = NSColor.clear.cgColor
                 self.modeDeXLabel?.textColor = mutedText
-                self.foldScreenPillView?.isHidden = !self.phoneIsFoldable
-                self.resPillView?.isHidden = true
+                self.layoutControlWindow(showFoldPill: self.phoneIsFoldable)
             }
-
-            let curRes = self.dexResolutionPreference
-            self.res1080BgView?.layer?.backgroundColor = (curRes == "1080p") ? activeBlue : NSColor.clear.cgColor
-            self.res1080Label?.textColor = (curRes == "1080p") ? .white : mutedText
-            self.res1440BgView?.layer?.backgroundColor = (curRes == "1440p") ? activeBlue : NSColor.clear.cgColor
-            self.res1440Label?.textColor = (curRes == "1440p") ? .white : mutedText
-            self.res4KBgView?.layer?.backgroundColor = (curRes == "4k") ? activeBlue : NSColor.clear.cgColor
-            self.res4KLabel?.textColor = (curRes == "4k") ? .white : mutedText
 
             if self.selectedFoldInnerScreen {
                 self.foldInnerBgView?.layer?.backgroundColor = activeBlue
@@ -3426,14 +3424,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                         : self.tr("Đang phát DeX (Có dây USB-C)", "DeX Active (USB-C Wired)")
                 }
                 self.statusLabel.textColor = .systemGreen
-                self.toggleTitleField.stringValue = self.tr("Tắt", "Turn Off")
+                self.toggleTitleField.stringValue = self.tr("Ngắt kết nối", "Disconnect")
                 self.toggleBgView.layer?.backgroundColor = NSColor(calibratedRed: 218.0/255.0, green: 54.0/255.0, blue: 51.0/255.0, alpha: 1.0).cgColor
             } else {
                 self.statusLabel.stringValue = self.tr("Đang tắt", "Disconnected")
                 self.statusLabel.textColor = mutedText
-                self.toggleTitleField.stringValue = self.tr("Bật", "Turn On")
+                self.toggleTitleField.stringValue = self.tr("Kết nối", "Connect")
                 self.toggleBgView.layer?.backgroundColor = activeBlue
             }
+            self.updateMenuBarUI()
         }
     }
 
@@ -4158,37 +4157,163 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         guard let item = statusItem else { return }
         let dev = phoneDeviceName
         let resSpec = dexResolutionSpec()
-        let menu = NSMenu(title: "Samport Continuity")
+        let curRes = dexResolutionPreference
+        let menu = NSMenu(title: "Samport")
         menu.delegate = self
 
-        let header = NSMenuItem(title: tr("\(dev) • Đang chờ kết nối", "\(dev) • Waiting for phone"), action: nil, keyEquivalent: "")
+        let header = NSMenuItem(title: tr("\(dev) • Chưa kết nối", "\(dev) • Disconnected"), action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
         self.menuHeaderItem = header
 
-        let showWinItem = NSMenuItem(title: tr("Mở bảng điều khiển Samport", "Open Samport Control Panel"), action: #selector(menuShowControlPanelClicked), keyEquivalent: "")
+        let showWinItem = NSMenuItem(title: tr("Mở Samport", "Open Samport"), action: #selector(menuShowControlPanelClicked), keyEquivalent: "")
         showWinItem.image = sfSymbol("macwindow")
         showWinItem.target = self
         menu.addItem(showWinItem)
 
         menu.addItem(NSMenuItem.separator())
 
-        let dexItem = NSMenuItem(title: tr("Bật / Tắt Samsung DeX (\(resSpec.shortLabel))", "Toggle Samsung DeX (\(resSpec.shortLabel))"), action: #selector(menuToggleDeXClicked), keyEquivalent: "")
+        let dexItem = NSMenuItem(title: "Samsung DeX", action: #selector(menuToggleDeXClicked), keyEquivalent: "")
         dexItem.image = sfSymbol("display")
+        dexItem.state = (wfdSession?.wfdMode == 2) ? .on : .off
         dexItem.target = self
         menu.addItem(dexItem)
+        self.menuDeXItem = dexItem
 
-        // DeX Resolution Submenu (1080p / 1440p QHD / 4K UHD for 4K & 5K monitors)
-        let resParent = NSMenuItem(title: tr("Độ phân giải DeX (\(resSpec.shortLabel))", "DeX Resolution (\(resSpec.shortLabel))"), action: nil, keyEquivalent: "")
+        if phoneIsFoldable {
+            let mirrorOuterItem = NSMenuItem(title: tr("Chiếu màn ngoài", "Mirror Cover Screen"), action: #selector(menuMirrorOuterClicked), keyEquivalent: "")
+            mirrorOuterItem.image = sfSymbol("iphone")
+            mirrorOuterItem.state = (wfdSession?.wfdMode == 0 && !selectedFoldInnerScreen) ? .on : .off
+            mirrorOuterItem.target = self
+            menu.addItem(mirrorOuterItem)
+            self.menuMirrorOuterItem = mirrorOuterItem
+
+            let mirrorInnerItem = NSMenuItem(title: tr("Chiếu màn trong", "Mirror Inner Screen"), action: #selector(menuMirrorInnerClicked), keyEquivalent: "")
+            mirrorInnerItem.image = sfSymbol("ipad")
+            mirrorInnerItem.state = (wfdSession?.wfdMode == 0 && selectedFoldInnerScreen) ? .on : .off
+            mirrorInnerItem.target = self
+            menu.addItem(mirrorInnerItem)
+            self.menuMirrorInnerItem = mirrorInnerItem
+        } else {
+            let mirrorItem = NSMenuItem(title: tr("Chiếu màn hình điện thoại", "Phone Mirror"), action: #selector(menuMirrorOuterClicked), keyEquivalent: "")
+            mirrorItem.image = sfSymbol("iphone")
+            mirrorItem.state = (wfdSession?.wfdMode == 0) ? .on : .off
+            mirrorItem.target = self
+            menu.addItem(mirrorItem)
+            self.menuMirrorOuterItem = mirrorItem
+            self.menuMirrorInnerItem = nil
+        }
+
+        menu.addItem(NSMenuItem.separator())
+
+        // Minimalist Continuity Submenu (keeps top-level Menu Bar calm & compact while preserving all shortcuts & tools)
+        let toolsParent = NSMenuItem(title: tr("Tiện ích", "Continuity"), action: nil, keyEquivalent: "")
+        toolsParent.image = sfSymbol("square.grid.2x2")
+        let toolsSub = NSMenu(title: "Continuity")
+
+        let screenshotItem = NSMenuItem(title: tr("Chụp màn hình vào Clipboard", "Capture Screenshot to Clipboard"), action: #selector(menuCaptureScreenshotClicked), keyEquivalent: "S")
+        screenshotItem.keyEquivalentModifierMask = [.command, .shift]
+        screenshotItem.image = sfSymbol("camera")
+        screenshotItem.target = self
+        toolsSub.addItem(screenshotItem)
+
+        let pullImgItem = NSMenuItem(title: tr("Lấy ảnh mới nhất vào Clipboard", "Pull Latest Photo to Clipboard"), action: #selector(menuPullLatestImageClicked), keyEquivalent: "C")
+        pullImgItem.keyEquivalentModifierMask = [.command, .shift]
+        pullImgItem.image = sfSymbol("photo")
+        pullImgItem.target = self
+        toolsSub.addItem(pullImgItem)
+
+        let pasteImgItem = NSMenuItem(title: tr("Gửi ảnh Clipboard sang điện thoại", "Send Clipboard Image to Phone"), action: #selector(menuSendClipboardImageClicked), keyEquivalent: "")
+        pasteImgItem.image = sfSymbol("square.and.arrow.up")
+        pasteImgItem.target = self
+        toolsSub.addItem(pasteImgItem)
+
+        toolsSub.addItem(NSMenuItem.separator())
+
+        let handoffToPhoneItem = NSMenuItem(title: tr("Mở Tab trình duyệt trên điện thoại", "Open Browser Tab on Phone"), action: #selector(menuHandoffUrlToPhoneClicked), keyEquivalent: "U")
+        handoffToPhoneItem.keyEquivalentModifierMask = [.command, .shift]
+        handoffToPhoneItem.image = sfSymbol("safari")
+        handoffToPhoneItem.target = self
+        toolsSub.addItem(handoffToPhoneItem)
+
+        let pullUrlItem = NSMenuItem(title: tr("Mở trang web từ điện thoại lên Mac", "Open Phone Web Page on Mac"), action: #selector(menuPullBrowserUrlFromPhoneClicked), keyEquivalent: "")
+        pullUrlItem.image = sfSymbol("arrow.up.forward.app")
+        pullUrlItem.target = self
+        toolsSub.addItem(pullUrlItem)
+
+        toolsSub.addItem(NSMenuItem.separator())
+
+        let nowPlaying = NSMenuItem(title: tr("Điều khiển Nhạc", "Media Controls"), action: nil, keyEquivalent: "")
+        nowPlaying.image = sfSymbol("music.note")
+        nowPlaying.isEnabled = false
+        toolsSub.addItem(nowPlaying)
+        self.menuNowPlayingItem = nowPlaying
+
+        let playPauseItem = NSMenuItem(title: tr("Phát / Tạm dừng", "Play / Pause"), action: #selector(menuMediaPlayPauseClicked), keyEquivalent: "")
+        playPauseItem.image = sfSymbol("playpause.fill")
+        playPauseItem.target = self
+        toolsSub.addItem(playPauseItem)
+
+        let nextTrackItem = NSMenuItem(title: tr("Bài tiếp theo", "Next Track"), action: #selector(menuMediaNextClicked), keyEquivalent: "")
+        nextTrackItem.image = sfSymbol("forward.end.fill")
+        nextTrackItem.target = self
+        toolsSub.addItem(nextTrackItem)
+
+        let prevTrackItem = NSMenuItem(title: tr("Bài trước đó", "Previous Track"), action: #selector(menuMediaPrevClicked), keyEquivalent: "")
+        prevTrackItem.image = sfSymbol("backward.end.fill")
+        prevTrackItem.target = self
+        toolsSub.addItem(prevTrackItem)
+
+        toolsSub.addItem(NSMenuItem.separator())
+
+        let dndItem = NSMenuItem(title: tr("Không làm phiền (DND)", "Do Not Disturb"), action: #selector(menuToggleDndClicked), keyEquivalent: "")
+        dndItem.image = sfSymbol("moon.fill")
+        dndItem.target = self
+        toolsSub.addItem(dndItem)
+        self.menuDndItem = dndItem
+
+        let hotspotItem = NSMenuItem(title: tr("Điểm phát sóng 5G", "5G Hotspot"), action: #selector(menuToggleHotspotClicked), keyEquivalent: "")
+        hotspotItem.image = sfSymbol("personalhotspot")
+        hotspotItem.target = self
+        toolsSub.addItem(hotspotItem)
+        self.menuHotspotItem = hotspotItem
+
+        let ringItem = NSMenuItem(title: tr("Đổ chuông tìm điện thoại", "Ring Phone"), action: #selector(menuRingPhoneClicked), keyEquivalent: "")
+        ringItem.image = sfSymbol("bell")
+        ringItem.target = self
+        toolsSub.addItem(ringItem)
+
+        let proxItem = NSMenuItem(title: tr("Tự động khóa Mac khi đi xa", "Auto-Lock Mac When Away"), action: #selector(menuToggleProximityLockClicked), keyEquivalent: "")
+        proxItem.image = sfSymbol("lock.fill")
+        proxItem.target = self
+        toolsSub.addItem(proxItem)
+        self.menuProximityLockItem = proxItem
+
+        toolsParent.submenu = toolsSub
+        menu.addItem(toolsParent)
+
+        // Preferences Submenu (DeX Resolution defaulting to Auto + Language)
+        let prefsParent = NSMenuItem(title: tr("Tùy chọn", "Preferences"), action: nil, keyEquivalent: "")
+        prefsParent.image = sfSymbol("slider.horizontal.3")
+        let prefsSub = NSMenu(title: "Preferences")
+
+        let resBadge = (curRes == "auto") ? tr("Tự động • \(resSpec.shortLabel)", "Auto • \(resSpec.shortLabel)") : resSpec.shortLabel
+        let resParent = NSMenuItem(title: tr("Độ phân giải DeX (\(resBadge))", "DeX Resolution (\(resBadge))"), action: nil, keyEquivalent: "")
         resParent.image = sfSymbol("aspectratio")
         let resSub = NSMenu(title: "DeX Resolution")
-        let curRes = dexResolutionPreference
+
+        let itemResAuto = NSMenuItem(title: tr("Tự động theo màn hình Mac (\(resSpec.shortLabel))", "Automatic for Display (\(resSpec.shortLabel))"), action: #selector(menuSetResAutoClicked), keyEquivalent: "")
+        itemResAuto.target = self
+        itemResAuto.state = (curRes == "auto") ? .on : .off
+        resSub.addItem(itemResAuto)
+        resSub.addItem(NSMenuItem.separator())
+
         let item1080 = NSMenuItem(title: "1080p Full HD (1920×1080 • 60fps)", action: #selector(menuSetRes1080Clicked), keyEquivalent: "")
         item1080.target = self
         item1080.state = (curRes == "1080p") ? .on : .off
         resSub.addItem(item1080)
 
-        let item1440 = NSMenuItem(title: tr("1440p QHD (2560×1440 • 60fps — Chuẩn màn 5K/Retina)", "1440p QHD (2560×1440 • 60fps — Best for 5K/Retina)"), action: #selector(menuSetRes1440Clicked), keyEquivalent: "")
+        let item1440 = NSMenuItem(title: "1440p QHD (2560×1440 • 60fps)", action: #selector(menuSetRes1440Clicked), keyEquivalent: "")
         item1440.target = self
         item1440.state = (curRes == "1440p") ? .on : .off
         resSub.addItem(item1440)
@@ -4199,113 +4324,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         resSub.addItem(item4K)
 
         resParent.submenu = resSub
-        menu.addItem(resParent)
+        prefsSub.addItem(resParent)
 
-        if phoneIsFoldable {
-            let mirrorOuterItem = NSMenuItem(title: tr("Chiếu màn hình \(dev) (Màn ngoài)", "Phone Mirror (Cover Screen)"), action: #selector(menuMirrorOuterClicked), keyEquivalent: "")
-            mirrorOuterItem.image = sfSymbol("iphone")
-            mirrorOuterItem.target = self
-            menu.addItem(mirrorOuterItem)
-
-            let mirrorInnerItem = NSMenuItem(title: tr("Chiếu màn hình \(dev) (Màn trong)", "Phone Mirror (Inner Screen)"), action: #selector(menuMirrorInnerClicked), keyEquivalent: "")
-            mirrorInnerItem.image = sfSymbol("ipad")
-            mirrorInnerItem.target = self
-            menu.addItem(mirrorInnerItem)
-        } else {
-            let mirrorItem = NSMenuItem(title: tr("Bật / Tắt Chiếu màn hình điện thoại", "Toggle Phone Mirror"), action: #selector(menuMirrorOuterClicked), keyEquivalent: "")
-            mirrorItem.image = sfSymbol("iphone")
-            mirrorItem.target = self
-            menu.addItem(mirrorItem)
-        }
-
-        menu.addItem(NSMenuItem.separator())
-
-        let nowPlaying = NSMenuItem(title: tr("Điều khiển Nhạc trên \(dev)", "Media Controls (\(dev))"), action: nil, keyEquivalent: "")
-        nowPlaying.image = sfSymbol("music.note")
-        nowPlaying.isEnabled = false
-        menu.addItem(nowPlaying)
-        self.menuNowPlayingItem = nowPlaying
-
-        let playPauseItem = NSMenuItem(title: tr("Phát / Tạm dừng", "Play / Pause"), action: #selector(menuMediaPlayPauseClicked), keyEquivalent: "")
-        playPauseItem.image = sfSymbol("playpause.fill")
-        playPauseItem.target = self
-        menu.addItem(playPauseItem)
-
-        let nextTrackItem = NSMenuItem(title: tr("Bài tiếp theo", "Next Track"), action: #selector(menuMediaNextClicked), keyEquivalent: "")
-        nextTrackItem.image = sfSymbol("forward.end.fill")
-        nextTrackItem.target = self
-        menu.addItem(nextTrackItem)
-
-        let prevTrackItem = NSMenuItem(title: tr("Bài trước đó", "Previous Track"), action: #selector(menuMediaPrevClicked), keyEquivalent: "")
-        prevTrackItem.image = sfSymbol("backward.end.fill")
-        prevTrackItem.target = self
-        menu.addItem(prevTrackItem)
-
-        menu.addItem(NSMenuItem.separator())
-
-        let screenshotItem = NSMenuItem(title: tr("Chụp màn hình \(dev) vào Clipboard", "Capture Phone Screenshot to Clipboard"), action: #selector(menuCaptureScreenshotClicked), keyEquivalent: "S")
-        screenshotItem.keyEquivalentModifierMask = [.command, .shift]
-        screenshotItem.image = sfSymbol("camera")
-        screenshotItem.target = self
-        menu.addItem(screenshotItem)
-
-        let pullImgItem = NSMenuItem(title: tr("Lấy ảnh vừa chụp từ điện thoại vào Clipboard", "Pull Latest Phone Photo to Clipboard"), action: #selector(menuPullLatestImageClicked), keyEquivalent: "C")
-        pullImgItem.keyEquivalentModifierMask = [.command, .shift]
-        pullImgItem.image = sfSymbol("photo")
-        pullImgItem.target = self
-        menu.addItem(pullImgItem)
-
-        let pasteImgItem = NSMenuItem(title: tr("Gửi ảnh trong Clipboard Mac sang điện thoại", "Send Mac Clipboard Image to Phone"), action: #selector(menuSendClipboardImageClicked), keyEquivalent: "")
-        pasteImgItem.image = sfSymbol("square.and.arrow.up")
-        pasteImgItem.target = self
-        menu.addItem(pasteImgItem)
-
-        menu.addItem(NSMenuItem.separator())
-
-        let handoffToPhoneItem = NSMenuItem(title: tr("Mở Tab Safari / Chrome hiện tại trên điện thoại", "Open Current Safari / Chrome Tab on Phone"), action: #selector(menuHandoffUrlToPhoneClicked), keyEquivalent: "U")
-        handoffToPhoneItem.keyEquivalentModifierMask = [.command, .shift]
-        handoffToPhoneItem.image = sfSymbol("safari")
-        handoffToPhoneItem.target = self
-        menu.addItem(handoffToPhoneItem)
-
-        let pullUrlItem = NSMenuItem(title: tr("Mở trang web đang xem từ điện thoại lên Mac", "Open Active Phone Web Page on Mac"), action: #selector(menuPullBrowserUrlFromPhoneClicked), keyEquivalent: "")
-        pullUrlItem.image = sfSymbol("arrow.up.forward.app")
-        pullUrlItem.target = self
-        menu.addItem(pullUrlItem)
-
-        menu.addItem(NSMenuItem.separator())
-
-        let hotspotItem = NSMenuItem(title: tr("Điểm phát sóng 5G (Instant Hotspot)", "5G Instant Wi-Fi Hotspot"), action: #selector(menuToggleHotspotClicked), keyEquivalent: "")
-        hotspotItem.image = sfSymbol("personalhotspot")
-        hotspotItem.target = self
-        menu.addItem(hotspotItem)
-        self.menuHotspotItem = hotspotItem
-
-        let dndItem = NSMenuItem(title: tr("Không làm phiền (Do Not Disturb)", "Do Not Disturb (Focus Sync)"), action: #selector(menuToggleDndClicked), keyEquivalent: "")
-        dndItem.image = sfSymbol("moon.fill")
-        dndItem.target = self
-        menu.addItem(dndItem)
-        self.menuDndItem = dndItem
-
-        let ringItem = NSMenuItem(title: tr("Đổ chuông tìm điện thoại (Find My Phone)", "Ring My Galaxy Phone at Max Volume"), action: #selector(menuRingPhoneClicked), keyEquivalent: "")
-        ringItem.image = sfSymbol("bell")
-        ringItem.target = self
-        menu.addItem(ringItem)
-
-        let proxItem = NSMenuItem(title: tr("Tự động khóa Mac khi cầm điện thoại đi xa", "Auto-Lock Mac When Phone Leaves Proximity"), action: #selector(menuToggleProximityLockClicked), keyEquivalent: "")
-        proxItem.image = sfSymbol("lock.fill")
-        proxItem.target = self
-        menu.addItem(proxItem)
-        self.menuProximityLockItem = proxItem
-
-        menu.addItem(NSMenuItem.separator())
-
-        // Language / Ngôn ngữ Submenu
         let langParent = NSMenuItem(title: tr("Ngôn ngữ (Language)", "Language"), action: nil, keyEquivalent: "")
         langParent.image = sfSymbol("globe")
         let langSub = NSMenu(title: "Language")
         let pref = languagePreference
-        let itemAuto = NSMenuItem(title: tr("Tự động theo hệ thống (Auto)", "System Default (Auto)"), action: #selector(menuSetLangAuto), keyEquivalent: "")
+        let itemAuto = NSMenuItem(title: tr("Tự động (Auto)", "System Default"), action: #selector(menuSetLangAuto), keyEquivalent: "")
         itemAuto.target = self
         itemAuto.state = (pref == "auto") ? .on : .off
         langSub.addItem(itemAuto)
@@ -4321,7 +4346,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         langSub.addItem(itemVi)
 
         langParent.submenu = langSub
-        menu.addItem(langParent)
+        prefsSub.addItem(langParent)
+
+        prefsParent.submenu = prefsSub
+        menu.addItem(prefsParent)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -4333,6 +4361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         updateMenuBarUI()
     }
 
+    @objc func menuSetResAutoClicked() { applyDeXResolution("auto") }
     @objc func menuSetRes1080Clicked() { applyDeXResolution("1080p") }
     @objc func menuSetRes1440Clicked() { applyDeXResolution("1440p") }
     @objc func menuSetRes4KClicked() { applyDeXResolution("4k") }
@@ -4374,6 +4403,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.menuNowPlayingItem?.title = self.tr("Điều khiển Nhạc trên \(dev)", "Media Controls (\(dev))")
             }
 
+            self.menuDeXItem?.state = (self.wfdSession?.wfdMode == 2) ? .on : .off
+            if self.phoneIsFoldable {
+                self.menuMirrorOuterItem?.state = (self.wfdSession?.wfdMode == 0 && !self.selectedFoldInnerScreen) ? .on : .off
+                self.menuMirrorInnerItem?.state = (self.wfdSession?.wfdMode == 0 && self.selectedFoldInnerScreen) ? .on : .off
+            } else {
+                self.menuMirrorOuterItem?.state = (self.wfdSession?.wfdMode == 0) ? .on : .off
+            }
             self.menuHotspotItem?.state = self.phoneHotspotActive ? .on : .off
             self.menuDndItem?.state = self.phoneDndActive ? .on : .off
             self.menuProximityLockItem?.state = self.proximityAutoLockEnabled ? .on : .off
