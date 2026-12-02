@@ -310,6 +310,10 @@ final class LPCMAudioPlayer {
 
 final class UIBCClient {
     private var fd: Int32 = -1
+    private var lastHost: String = ""
+    private var lastPort: UInt16 = 0
+    private var lastReconnectAttempt: TimeInterval = 0
+    private var isClosed = true
     private let queue = DispatchQueue(label: "com.fold8.dex.uibc", qos: .userInteractive)
     private let moveLock = NSLock()
     private var pendingMove: (pointerId: UInt8, x: Int, y: Int)?
@@ -319,18 +323,53 @@ final class UIBCClient {
 
     func connect(host: String, port: UInt16) -> Bool {
         closeSocket()
-        let sock = connectTCPSocket(host: host, port: port, timeoutSec: 5)
-        guard sock >= 0 else { return false }
-        var svcType: Int32 = Int32(NET_SERVICE_TYPE_VO)
-        setsockopt(sock, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svcType, socklen_t(MemoryLayout<Int32>.size))
-        var tos: Int32 = 0xB8 // DSCP EF (Wi-Fi WMM AC_VO highest interactive priority)
-        setsockopt(sock, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
-        self.fd = sock
-        sendHIDKeyboardInit()
-        return true
+        self.lastHost = host
+        self.lastPort = port
+        self.isClosed = false
+        for attempt in 0..<3 {
+            let sock = connectTCPSocket(host: host, port: port, timeoutSec: 3)
+            if sock >= 0 {
+                var svcType: Int32 = Int32(NET_SERVICE_TYPE_VO)
+                setsockopt(sock, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svcType, socklen_t(MemoryLayout<Int32>.size))
+                var tos: Int32 = 0xB8 // DSCP EF (Wi-Fi WMM AC_VO highest interactive priority)
+                setsockopt(sock, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
+                self.fd = sock
+                sendHIDKeyboardInit()
+                return true
+            }
+            if attempt < 2 { Thread.sleep(forTimeInterval: 0.2) }
+        }
+        SamportLogger.shared.log("UIBC", "Failed connecting to UIBC \(host):\(port) after 3 attempts")
+        return false
+    }
+
+    private func sendPacketOrReconnect(_ pkt: [UInt8], label: String) {
+        if fd < 0 && !isClosed && !lastHost.isEmpty && lastPort > 0 {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastReconnectAttempt >= 1.0 {
+                lastReconnectAttempt = now
+                let sock = connectTCPSocket(host: lastHost, port: lastPort, timeoutSec: 1)
+                if sock >= 0 {
+                    var svcType: Int32 = Int32(NET_SERVICE_TYPE_VO)
+                    setsockopt(sock, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svcType, socklen_t(MemoryLayout<Int32>.size))
+                    var tos: Int32 = 0xB8
+                    setsockopt(sock, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
+                    self.fd = sock
+                    SamportLogger.shared.log("UIBC", "Reconnected UIBC socket to \(lastHost):\(lastPort)")
+                }
+            }
+        }
+        guard fd >= 0 else { return }
+        if !sendAll(fd: fd, bytes: pkt) {
+            SamportLogger.shared.log("UIBC", "Send failed (\(label)) -> closing dead UIBC socket for reconnect")
+            let dead = fd
+            fd = -1
+            if dead >= 0 { close(dead) }
+        }
     }
 
     func closeSocket() {
+        isClosed = true
         moveLock.lock()
         pendingMove = nil
         moveDrainScheduled = false
@@ -357,8 +396,7 @@ final class UIBCClient {
             0x00  // even-byte alignment padding
         ]
         queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            guard let self = self, self.fd >= 0 else { return }
-            _ = sendAll(fd: self.fd, bytes: pkt)
+            self?.sendPacketOrReconnect(pkt, label: "HID_INIT")
         }
     }
 
@@ -386,8 +424,7 @@ final class UIBCClient {
         }
         let pkt = buildTouchPacket(action: action, pointerId: pointerId, x: x, y: y)
         queue.async { [weak self] in
-            guard let self = self, self.fd >= 0 else { return }
-            _ = sendAll(fd: self.fd, bytes: pkt)
+            self?.sendPacketOrReconnect(pkt, label: "TOUCH_\(action)")
         }
     }
 
@@ -406,9 +443,9 @@ final class UIBCClient {
             self.pendingMove = nil
             self.moveDrainScheduled = false
             self.moveLock.unlock()
-            if let m = item, self.fd >= 0 {
+            if let m = item {
                 let pkt = self.buildTouchPacket(action: 2, pointerId: m.pointerId, x: m.x, y: m.y)
-                _ = sendAll(fd: self.fd, bytes: pkt)
+                self.sendPacketOrReconnect(pkt, label: "TOUCH_MOVE")
             }
         }
     }
@@ -422,8 +459,7 @@ final class UIBCClient {
             UInt8((key2 >> 8) & 0xFF), UInt8(key2 & 0xFF)
         ]
         queue.async { [weak self] in
-            guard let self = self, self.fd >= 0 else { return }
-            _ = sendAll(fd: self.fd, bytes: pkt)
+            self?.sendPacketOrReconnect(pkt, label: "KEY_\(action)")
         }
     }
 
@@ -439,8 +475,7 @@ final class UIBCClient {
             0x00
         ]
         queue.async { [weak self] in
-            guard let self = self, self.fd >= 0 else { return }
-            _ = sendAll(fd: self.fd, bytes: pkt)
+            self?.sendPacketOrReconnect(pkt, label: "SCROLL")
         }
     }
 }
@@ -566,6 +601,18 @@ final class DaemonInputClient {
         stateLock.lock()
         pendingHover = nil
         stateLock.unlock()
+    }
+
+    private var lastActivityPokeSent: TimeInterval = 0
+
+    func sendUserActivityPokeThrottled() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastActivityPokeSent >= 8.0 else { return }
+        lastActivityPokeSent = now
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            self.sendPacketOnQueue(self.buildPacket(type: 4, nx: 0, ny: 0, vx: 0, vy: 0))
+        }
     }
 
     func sendHover(nx: Float, ny: Float) {
@@ -1083,6 +1130,9 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
 
     override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
+        // Only send desktop hover cursor (ACTION_HOVER_MOVE) in DeX desktop mode;
+        // Phone Mirror (Display 0) is touch-first and 60Hz mouse hover causes HOVER_ENTER/EXIT churn against UIBC touch.
+        guard !isPhoneMirrorMode else { return }
         guard let input = daemonInput, !isPrimaryMouseDown, !isScrollDragging, !isPinching else { return }
         guard window?.isKeyWindow == true else { return }
         let now = ProcessInfo.processInfo.systemUptime
@@ -1191,6 +1241,7 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
         isPrimaryMouseDown = true
         lastMouseButtonTime = ProcessInfo.processInfo.systemUptime
         daemonInput?.cancelPendingHover()
+        if isPhoneMirrorMode { daemonInput?.sendUserActivityPokeThrottled() }
         window?.makeFirstResponder(self)
         let c = dexCoordinates(for: event)
         uibc?.sendTouch(action: 0, x: c.x, y: c.y)
@@ -1201,6 +1252,7 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
         let minInterval: TimeInterval = isWifiLAN ? 0.014 : 0.006
         if now - lastDragTime < minInterval { return }
         lastDragTime = now
+        if isPhoneMirrorMode { daemonInput?.sendUserActivityPokeThrottled() }
         let c = dexCoordinates(for: event)
         uibc?.sendTouchMoveCoalesced(x: c.x, y: c.y)
     }
@@ -1440,6 +1492,7 @@ final class DeXInteractiveView: NSView, NSTextInputClient {
     }
 
     override func keyDown(with event: NSEvent) {
+        if isPhoneMirrorMode { daemonInput?.sendUserActivityPokeThrottled() }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
         // Handle macOS Command (⌘) shortcuts -> Universal Clipboard, Continuity & DeX Ctrl shortcuts
@@ -2488,6 +2541,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     var appIconPNGCache = [String: Data]()
     var lastHandoffUrl: String = ""
     var lastHandoffTimestamp: TimeInterval = 0
+    var isConnecting: Bool = false
+    var connectGeneration: Int = 0
+    var connectProgressText: String = ""
+    var lastConnectError: String = ""
+    var lastConnectErrorUntil: TimeInterval = 0
+    private let daemonRecoveryLock = NSLock()
 
     var languagePreference: String {
         get { UserDefaults.standard.string(forKey: "SamportLanguage") ?? "auto" }
@@ -2656,6 +2715,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return result
     }
 
+    func sendUDPRequestToPhoneAPK(phoneIP: String, message: String, timeoutMs: Int = 5500) -> String? {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var tv = timeval(tv_sec: timeoutMs / 1000, tv_usec: Int32((timeoutMs % 1000) * 1000))
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(7238).bigEndian
+        guard inet_pton(AF_INET, phoneIP, &addr.sin_addr) == 1 else { return nil }
+
+        let bytes = Array(message.utf8)
+        bytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    _ = sendto(fd, base, bytes.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+        var buf = [UInt8](repeating: 0, count: 512)
+        var src = sockaddr_in()
+        var srcLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let n = withUnsafeMutablePointer(to: &src) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                recvfrom(fd, &buf, buf.count, 0, sa, &srcLen)
+            }
+        }
+        guard n > 0 else { return nil }
+        return String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     func sendUDPToPhoneAPK(phoneIP: String, message: String) {
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return }
@@ -2811,16 +2904,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 }
             }
             SamportLogger.shared.log("UDP", "Ignored unsolicited remote trigger from phone (passive model): \(msg)")
-        } else if msg.hasPrefix("FOLD8_NEED_BOOTSTRAP:") {
+        } else if msg.hasPrefix("FOLD8_NEED_BOOTSTRAP:") || msg.hasPrefix("FOLD8_NEED_DAEMON_BOOTSTRAP:") {
             guard now - lastTriggerTimestamp > 2.5 else { return }
             lastTriggerTimestamp = now
             let parts = msg.components(separatedBy: ":")
             guard parts.count >= 3 else { return }
             let ip = parts[1]
             let port = Int(parts[2]) ?? 0
-            SamportLogger.shared.log("BOOTSTRAP", "Phone requested post-reboot ADB bootstrap (\(ip):\(port))")
+            // R2 guard: never run an unsolicited background bootstrap while a remote session or Connect attempt is active!
+            var busy = false
+            DispatchQueue.main.sync {
+                busy = (self.wfdSession != nil || self.isConnecting)
+            }
+            if busy {
+                SamportLogger.shared.log("BOOTSTRAP", "Ignored UDP bootstrap (\(ip):\(port)) while session/Connect is active")
+                return
+            }
+            SamportLogger.shared.log("BOOTSTRAP", "Phone requested passive wireless daemon bootstrap (\(ip):\(port))")
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.bootstrapAfterRebootAndStartDeX(phoneIP: ip, tlsPort: port)
+                _ = self?.bootstrapAfterRebootAndStartDeX(phoneIP: ip, tlsPort: port)
             }
         } else if msg.hasPrefix("FOLD8_STOP_DEX:") || msg.hasPrefix("FOLD8_WFD_STOPPED") {
             guard now - lastTriggerTimestamp > 0.6 else { return }
@@ -2852,7 +2954,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
-    private func bootstrapAfterRebootAndStartDeX(phoneIP: String, tlsPort: Int) {
+    @discardableResult
+    private func bootstrapAfterRebootAndStartDeX(phoneIP: String, tlsPort: Int) -> Bool {
+        daemonRecoveryLock.lock()
+        defer { daemonRecoveryLock.unlock() }
+
+        // R2 guard: verify daemon health BEFORE touching ADB or restarting!
+        if let pong = sendDaemonCommandToHost(host: phoneIP, cmd: "PING"), pong.hasPrefix("PONG") {
+            SamportLogger.shared.log("BOOTSTRAP", "Daemon already healthy at \(phoneIP):7240 -> skipping restart")
+            _ = sendUDPRequestToPhoneAPK(phoneIP: phoneIP, message: "MAC_SYNC_CONFIG", timeoutMs: 1500)
+            DispatchQueue.main.async { [weak self] in
+                self?.activeWifiIP = phoneIP
+                self?.phoneDaemonAlive = true
+                self?.updateToggleUI()
+            }
+            return true
+        }
+
         var targetPort = tlsPort
         if targetPort <= 0 {
             targetPort = discoverBonjourAdbTlsPort(forIP: phoneIP)
@@ -2872,7 +2990,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
             if connOut.lowercased().contains("connected to") {
                 activeSerial = target
-                ensurePhoneDaemonRunning()
+                ensurePhoneDaemonRunningLocked(forceReplaceBinary: false)
                 _ = runADB(["shell", "settings", "put", "global", "adb_wifi_enabled", "0"])
                 _ = runADB(["disconnect", target])
                 daemonBootstrapped = true
@@ -2880,20 +2998,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             activeSerial = prevSerial
         }
         if !daemonBootstrapped {
-            // Double-check if daemon is already listening directly on TCP :7240
-            let pingFD = connectTCPSocket(host: phoneIP, port: 7240, timeoutSec: 2)
-            if pingFD >= 0 {
-                close(pingFD)
+            if let pong = sendDaemonCommandToHost(host: phoneIP, cmd: "PING"), pong.hasPrefix("PONG") {
                 daemonBootstrapped = true
             }
+        }
+        if daemonBootstrapped {
+            _ = sendUDPRequestToPhoneAPK(phoneIP: phoneIP, message: "MAC_SYNC_CONFIG", timeoutMs: 1800)
         }
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.activeWifiIP = phoneIP
-            SamportLogger.shared.log("BOOTSTRAP", "Post-reboot daemon bootstrap finished (ok=\(daemonBootstrapped))")
+            self.phoneDaemonAlive = daemonBootstrapped
+            SamportLogger.shared.log("BOOTSTRAP", "Passive daemon bootstrap finished (ok=\(daemonBootstrapped))")
             self.pollContinuityState()
             self.updateToggleUI()
         }
+        return daemonBootstrapped
+    }
+
+    private func recoverPhoneDaemonIfNeeded(useWifi: Bool, usbSerial: String?, wifiIP: String) -> Bool {
+        if !useWifi, let serial = usbSerial, !serial.isEmpty {
+            daemonRecoveryLock.lock()
+            defer { daemonRecoveryLock.unlock() }
+            // Re-check PONG inside lock in case another worker just finished starting it
+            _ = runADB(["forward", "tcp:7240", "tcp:7240"])
+            if let pong = sendDaemonCommandToHost(host: "127.0.0.1", cmd: "PING"), pong.hasPrefix("PONG") {
+                return true
+            }
+            SamportLogger.shared.log("RECOVERY", "Daemon unreachable over USB (\(serial)) -> starting single-instance daemon")
+            activeSerial = serial
+            ensurePhoneDaemonRunningLocked(forceReplaceBinary: false)
+            _ = runADB(["forward", "tcp:7240", "tcp:7240"])
+            usbForwardedSerial = serial
+            if !wifiIP.isEmpty {
+                _ = sendUDPRequestToPhoneAPK(phoneIP: wifiIP, message: "MAC_SYNC_CONFIG", timeoutMs: 1500)
+            }
+            for _ in 0..<8 {
+                if let pong = sendDaemonCommandToHost(host: "127.0.0.1", cmd: "PING"), pong.hasPrefix("PONG") {
+                    SamportLogger.shared.log("RECOVERY", "USB daemon recovery succeeded (PONG received)")
+                    return true
+                }
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+            return false
+        }
+
+        if useWifi && !wifiIP.isEmpty {
+            SamportLogger.shared.log("RECOVERY", "Daemon unreachable over Wi-Fi (\(wifiIP)) -> requesting passive wireless bootstrap")
+            if let bootResp = sendUDPRequestToPhoneAPK(phoneIP: wifiIP, message: "MAC_REQUEST_BOOTSTRAP", timeoutMs: 6000) {
+                SamportLogger.shared.log("RECOVERY", "Phone bootstrap response: \(bootResp)")
+                if bootResp.hasPrefix("OK:DAEMON_ALREADY_ALIVE") {
+                    return true
+                }
+                if bootResp.hasPrefix("OK:BOOTSTRAP:") {
+                    let parts = bootResp.components(separatedBy: ":")
+                    let bIP = (parts.count >= 3 && !parts[2].isEmpty) ? parts[2] : wifiIP
+                    let bPort = (parts.count >= 4) ? (Int(parts[3]) ?? 0) : 0
+                    if bootstrapAfterRebootAndStartDeX(phoneIP: bIP, tlsPort: bPort) {
+                        for _ in 0..<6 {
+                            if let pong = sendDaemonCommandToHost(host: bIP, cmd: "PING"), pong.hasPrefix("PONG") {
+                                return true
+                            }
+                            Thread.sleep(forTimeInterval: 0.25)
+                        }
+                    }
+                }
+            }
+        }
+        return false
     }
 
     private func discoverBonjourAdbTlsPort(forIP phoneIP: String) -> Int {
@@ -2918,17 +3090,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return 0
     }
 
-    func ensurePhoneDaemonRunning() {
+    private func localFileSHA256(_ path: String) -> String {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
+        proc.arguments = ["-a", "256", path]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            return out.components(separatedBy: .whitespaces).first?.lowercased() ?? ""
+        } catch {
+            return ""
+        }
+    }
+
+    /// Ensures Fold8DeXDaemon is running on the current ADB target.
+    /// R2 fix: strictly distinguishes ensure-running vs replace-binary:
+    /// - Checks whether daemon is ALREADY running on the device first.
+    /// - If already running and (!forceReplaceBinary || remote JAR SHA-256 matches local JAR): NEVER runs pkill!
+    private func ensurePhoneDaemonRunningLocked(forceReplaceBinary: Bool) {
         let jar = daemonJarPath()
         guard FileManager.default.fileExists(atPath: jar) else { return }
-        _ = runADB(["push", jar, "/data/local/tmp/fold8-dex-daemon.jar"])
-        _ = runADB(["shell", "pkill -f '^app_process.*Fold8DeXDaemon' >/dev/null 2>&1 || true"])
+
+        let psOut = runADB(["shell", "ps -ef 2>/dev/null | grep '[F]old8DeXDaemon' || true"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let isRunningOnPhone = !psOut.isEmpty
+        let localSha = localFileSHA256(jar)
+        let remoteSha = runADB(["shell", "sha256sum /data/local/tmp/fold8-dex-daemon.jar 2>/dev/null | awk '{print $1}'"]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let jarMatches = !localSha.isEmpty && (localSha == remoteSha)
+
+        if isRunningOnPhone && (!forceReplaceBinary || jarMatches) {
+            SamportLogger.shared.log("DAEMON", "Fold8DeXDaemon already running with matching/valid binary -> skipping pkill/restart")
+            return
+        }
+
+        if !jarMatches {
+            _ = runADB(["push", jar, "/data/local/tmp/fold8-dex-daemon.jar"])
+        }
+        if isRunningOnPhone {
+            SamportLogger.shared.log("DAEMON", "Replacing outdated Fold8DeXDaemon binary (remote=\(remoteSha.prefix(8)), local=\(localSha.prefix(8)))")
+            _ = runADB(["shell", "pkill -f '^app_process.*Fold8DeXDaemon' >/dev/null 2>&1 || true"])
+            Thread.sleep(forTimeInterval: 0.3)
+        }
         let startCmd = "nohup setsid app_process -Djava.class.path=/data/local/tmp/fold8-dex-daemon.jar /data/local/tmp com.fold8.dex.Fold8DeXDaemon >/dev/null 2>&1 < /dev/null &"
         _ = runADB(["shell", startCmd])
-        Thread.sleep(forTimeInterval: 0.35)
+        Thread.sleep(forTimeInterval: 0.45)
+    }
+
+    func ensurePhoneDaemonRunning() {
+        daemonRecoveryLock.lock()
+        defer { daemonRecoveryLock.unlock() }
+        ensurePhoneDaemonRunningLocked(forceReplaceBinary: false)
     }
 
     func provisionPhoneAppAndDaemon(launchOnPhone: Bool) {
+        daemonRecoveryLock.lock()
+        defer { daemonRecoveryLock.unlock() }
+        var sessionActive = false
+        DispatchQueue.main.sync { sessionActive = (self.wfdSession != nil) }
+        if sessionActive {
+            SamportLogger.shared.log("PROVISION", "Skipped background USB provisioning while WFD session is active")
+            return
+        }
         let apk = apkFilePath()
         guard FileManager.default.fileExists(atPath: apk) else { return }
         _ = runADB(["install", "-r", apk])
@@ -2936,7 +3161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         _ = runADB(["shell", "pm", "grant", "com.fold8.dex", "android.permission.POST_NOTIFICATIONS"])
         _ = runADB(["shell", "dumpsys", "deviceidle", "whitelist", "+com.fold8.dex"])
         _ = runADB(["shell", "settings", "put", "global", "adb_allowed_connection_time", "0"])
-        ensurePhoneDaemonRunning()
+        ensurePhoneDaemonRunningLocked(forceReplaceBinary: true)
         if launchOnPhone {
             _ = runADB(["shell", "am", "start", "-n", "com.fold8.dex/.MainActivity"])
         }
@@ -3251,11 +3476,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.titlebarFoldInnerLabel?.textColor = mutedText
             }
 
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            let slateBg = NSColor(calibratedRed: 51.0/255.0, green: 65.0/255.0, blue: 85.0/255.0, alpha: 1.0).cgColor
+            let btnTitle: String
             if self.isWaitingForMirrorAuth {
                 self.statusLabel.stringValue = self.tr("Xác thực vân tay / mật khẩu trên điện thoại...", "Authenticate on your phone...")
                 self.statusLabel.textColor = readyCyan
-                self.toggleTitleField.stringValue = self.tr("Hủy", "Cancel")
+                btnTitle = self.tr("Hủy", "Cancel")
                 self.toggleBgView.layer?.backgroundColor = dangerRed
+            } else if self.isConnecting {
+                self.statusLabel.stringValue = self.connectProgressText.isEmpty
+                    ? self.tr("Đang kết nối...", "Connecting...")
+                    : self.connectProgressText
+                self.statusLabel.textColor = readyCyan
+                btnTitle = self.tr("Hủy", "Cancel")
+                self.toggleBgView.layer?.backgroundColor = slateBg
             } else if let s = self.wfdSession {
                 if s.wfdMode == 0 {
                     self.statusLabel.stringValue = s.useWifiLAN
@@ -3267,25 +3502,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                         : self.tr("Đang phát DeX (USB-C)", "DeX Active (USB-C)")
                 }
                 self.statusLabel.textColor = .systemGreen
-                self.toggleTitleField.stringValue = self.tr("Ngắt kết nối", "Disconnect")
+                btnTitle = self.tr("Ngắt kết nối", "Disconnect")
                 self.toggleBgView.layer?.backgroundColor = dangerRed
-            } else if self.phoneRemoteReady {
+            } else if !self.lastConnectError.isEmpty && nowUptime < self.lastConnectErrorUntil {
+                self.statusLabel.stringValue = self.lastConnectError
+                self.statusLabel.textColor = .systemOrange
+                btnTitle = self.tr("Kết nối", "Connect")
+                self.toggleBgView.layer?.backgroundColor = activeBlue
+            } else if self.phoneRemoteReady && self.phoneDaemonAlive {
                 let modeName = (self.phonePreferredMode == 0) ? "Mirror" : "DeX"
                 self.statusLabel.stringValue = self.tr("Sẵn sàng • \(modeName)", "Ready • \(modeName)")
                 self.statusLabel.textColor = readyCyan
-                self.toggleTitleField.stringValue = self.tr("Kết nối", "Connect")
+                btnTitle = self.tr("Kết nối", "Connect")
                 self.toggleBgView.layer?.backgroundColor = activeBlue
             } else if self.phoneApkReachable || self.activeSerial != nil || self.phoneBatteryPercent >= 0 {
                 self.statusLabel.stringValue = self.tr("Bấm Bắt đầu trên điện thoại", "Tap Start on your phone")
                 self.statusLabel.textColor = mutedText
-                self.toggleTitleField.stringValue = self.tr("Kết nối", "Connect")
+                btnTitle = self.tr("Kết nối", "Connect")
                 self.toggleBgView.layer?.backgroundColor = activeBlue
             } else {
                 self.statusLabel.stringValue = self.tr("Chưa tìm thấy điện thoại", "Phone not found")
                 self.statusLabel.textColor = mutedText
-                self.toggleTitleField.stringValue = self.tr("Kết nối", "Connect")
+                btnTitle = self.tr("Kết nối", "Connect")
                 self.toggleBgView.layer?.backgroundColor = activeBlue
             }
+            self.toggleTitleField.stringValue = btnTitle
+            self.toggleButton.setAccessibilityLabel(btnTitle)
+            self.toggleButton.setAccessibilityTitle(btnTitle)
             self.updateMenuBarUI()
         }
     }
@@ -3357,6 +3600,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc func toggleDeXClicked() {
         if isWaitingForMirrorAuth {
             cancelPendingMirrorAuth()
+        } else if isConnecting {
+            connectGeneration += 1
+            isConnecting = false
+            connectProgressText = ""
+            SamportLogger.shared.log("CONNECT", "User cancelled pending connection attempt")
+            updateToggleUI()
         } else if wfdSession != nil {
             stopDeXSession()
         } else {
@@ -3378,19 +3627,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         updateToggleUI()
     }
 
+    private func setConnectError(_ msg: String) {
+        DispatchQueue.main.async {
+            self.isConnecting = false
+            self.connectProgressText = ""
+            self.lastConnectError = msg
+            self.lastConnectErrorUntil = ProcessInfo.processInfo.systemUptime + 8.0
+            self.updateToggleUI()
+        }
+    }
+
     private func startDeXSession() {
+        if isConnecting { return }
         userInitiatedStop = false
         authCancelFlag = false
-        SamportLogger.shared.log("CONNECT", "User clicked Connect on Mac")
-        statusLabel?.stringValue = tr("Đang kiểm tra trạng thái điện thoại...", "Checking phone status...")
-        statusLabel?.textColor = NSColor(calibratedWhite: 0.72, alpha: 1.0)
+        isConnecting = true
+        lastConnectError = ""
+        lastConnectErrorUntil = 0
+        connectGeneration += 1
+        let myGen = connectGeneration
+        connectProgressText = tr("Đang kiểm tra trạng thái điện thoại...", "Checking phone status...")
+        updateToggleUI()
+        SamportLogger.shared.log("CONNECT", "User clicked Connect on Mac (gen=\(myGen))")
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
+            let isStillValid: () -> Bool = {
+                var ok = false
+                if Thread.isMainThread {
+                    ok = (self.connectGeneration == myGen && self.isConnecting)
+                } else {
+                    DispatchQueue.main.sync {
+                        ok = (self.connectGeneration == myGen && self.isConnecting)
+                    }
+                }
+                return ok
+            }
 
             let usbSerial = self.detectPhysicalUSBCableSerial()
             var useWifi = (usbSerial == nil)
             var targetIP = self.activeWifiIP ?? ""
+            var probeDaemonAlive = true
 
             if let serial = usbSerial {
                 self.activeSerial = serial
@@ -3405,6 +3682,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             } else {
                 if let probe = self.probePhoneAPKOverUDP() {
                     targetIP = probe.ip
+                    probeDaemonAlive = probe.daemonAlive
                     DispatchQueue.main.async {
                         self.activeWifiIP = probe.ip
                         self.phoneApkReachable = true
@@ -3413,35 +3691,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                         self.phonePreferredMode = probe.mode
                     }
                 }
+                guard isStillValid() else { return }
                 guard !targetIP.isEmpty else {
                     SamportLogger.shared.log("CONNECT", "Failed: phone not found on USB or Wi-Fi")
-                    DispatchQueue.main.async {
-                        self.statusLabel?.stringValue = self.tr("Không tìm thấy điện thoại", "Phone not found")
-                        self.statusLabel?.textColor = .systemOrange
-                    }
+                    self.setConnectError(self.tr("Không tìm thấy điện thoại", "Phone not found"))
                     return
                 }
-                SamportLogger.shared.log("CONNECT", "Selected Wi-Fi transport (ip=\(targetIP))")
+                SamportLogger.shared.log("CONNECT", "Selected Wi-Fi transport (ip=\(targetIP), daemonAlive=\(probeDaemonAlive))")
             }
 
+            guard isStillValid() else { return }
             let connectHost = useWifi ? targetIP : "127.0.0.1"
 
-            // Step 1: Query phone's passive Ready state & DeX/Mirror toggle from daemon (retry briefly right after USB bootstrap)
+            // Step 1: Query phone's passive Ready state & DeX/Mirror toggle from daemon
             var cfgResp: String? = nil
-            for attempt in 0..<6 {
-                if let r = self.sendDaemonCommandToHost(host: connectHost, cmd: "GET_REMOTE_CONFIG"),
-                   r.hasPrefix("REMOTE_CONFIG:") {
-                    cfgResp = r
-                    break
+            if !useWifi || probeDaemonAlive {
+                for attempt in 0..<3 {
+                    guard isStillValid() else { return }
+                    if let r = self.sendDaemonCommandToHost(host: connectHost, cmd: "GET_REMOTE_CONFIG"),
+                       r.hasPrefix("REMOTE_CONFIG:") {
+                        cfgResp = r
+                        break
+                    }
+                    if attempt < 2 { Thread.sleep(forTimeInterval: 0.25) }
                 }
-                if attempt < 5 { Thread.sleep(forTimeInterval: 0.3) }
             }
-            guard let validCfgResp = cfgResp else {
-                SamportLogger.shared.log("CONNECT", "Daemon unreachable at \(connectHost):7240")
+
+            // Step 1b: If daemon is unreachable (e.g. post-reboot or daemon exited), automatically recover it!
+            if cfgResp == nil {
+                guard isStillValid() else { return }
                 DispatchQueue.main.async {
-                    self.statusLabel?.stringValue = self.tr("Không kết nối được điện thoại", "Cannot reach phone daemon")
-                    self.statusLabel?.textColor = .systemOrange
+                    guard self.connectGeneration == myGen && self.isConnecting else { return }
+                    self.connectProgressText = self.tr("Đang khởi động lại dịch vụ điện thoại...", "Recovering phone service...")
+                    self.updateToggleUI()
                 }
+                let recovered = self.recoverPhoneDaemonIfNeeded(useWifi: useWifi, usbSerial: usbSerial, wifiIP: targetIP)
+                if recovered {
+                    for attempt in 0..<5 {
+                        guard isStillValid() else { return }
+                        if let r = self.sendDaemonCommandToHost(host: connectHost, cmd: "GET_REMOTE_CONFIG"),
+                           r.hasPrefix("REMOTE_CONFIG:") {
+                            cfgResp = r
+                            break
+                        }
+                        if attempt < 4 { Thread.sleep(forTimeInterval: 0.25) }
+                    }
+                }
+            }
+
+            guard isStillValid() else { return }
+            guard let validCfgResp = cfgResp else {
+                SamportLogger.shared.log("CONNECT", "Daemon unreachable at \(connectHost):7240 even after recovery attempt")
+                DispatchQueue.main.async { self.phoneDaemonAlive = false }
+                let msg = useWifi
+                    ? self.tr("Dịch vụ điện thoại chưa chạy — cắm cáp USB 1 lần để khởi chạy", "Phone service offline — plug in USB once to start")
+                    : self.tr("Không kết nối được dịch vụ điện thoại", "Cannot reach phone service")
+                self.setConnectError(msg)
                 return
             }
 
@@ -3450,6 +3755,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let mode = (cfgParts.count >= 2 && cfgParts[1].trimmingCharacters(in: .whitespacesAndNewlines) == "0") ? 0 : 2
 
             DispatchQueue.main.async {
+                self.phoneDaemonAlive = true
                 self.phoneRemoteReady = ready
                 self.phonePreferredMode = mode
                 self.selectedWfdMode = mode
@@ -3457,9 +3763,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
             guard ready else {
                 SamportLogger.shared.log("CONNECT", "Blocked: phone is NOT Ready (user must tap Start on phone)")
+                self.setConnectError(self.tr("Mở Samport trên điện thoại và bấm Bắt đầu", "Open Samport on phone and tap Start"))
                 DispatchQueue.main.async {
-                    self.statusLabel?.stringValue = self.tr("Hãy mở Samport trên điện thoại và bấm Bắt đầu", "Open Samport on phone and tap Start")
-                    self.statusLabel?.textColor = .systemOrange
                     self.showFloatingToastBanner(
                         title: self.tr("Điện thoại chưa sẵn sàng", "Phone Not Ready"),
                         subtitle: self.tr("Mở Samport trên điện thoại, chọn DeX/Mirror rồi bấm Bắt đầu", "Open Samport on your phone, select DeX/Mirror, then tap Start"),
@@ -3474,8 +3779,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             // In Mirror mode, Android OS itself handles Lockscreen (fingerprint / passcode) natively;
             // once Android OS unlocks, Fold8DeXDaemon automatically shows the remote status curtain!
             let modeLabel = (mode == 0) ? "Mirror" : "DeX"
-            SamportLogger.shared.log("CONNECT", "Phone Ready in \(modeLabel) mode -> launching \(modeLabel) window")
+            SamportLogger.shared.log("CONNECT", "Phone Ready in \(modeLabel) mode -> launching \(modeLabel) window (gen=\(myGen))")
             DispatchQueue.main.async {
+                guard self.connectGeneration == myGen && self.isConnecting else { return }
+                self.isConnecting = false
+                self.connectProgressText = ""
                 self.openDeXDisplayWindow(useWifiLAN: useWifi, phoneIP: connectHost, fps: 60, alreadyTriggeredOnPhone: false, authToken: "")
                 self.updateToggleUI()
             }
@@ -3499,6 +3807,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         SamportLogger.shared.log("SESSION", "User clicked Disconnect on Mac")
         userInitiatedStop = true
         authCancelFlag = true
+        isConnecting = false
+        connectGeneration += 1
+        connectProgressText = ""
         isWaitingForMirrorAuth = false
         pendingMirrorAuthToken = ""
         let s = wfdSession
@@ -3507,6 +3818,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         closeDeXWindowSafely()
         if let ip = activeWifiIP, !ip.isEmpty {
             sendUDPToPhoneAPK(phoneIP: ip, message: "MAC_REQUEST_STOP")
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            _ = self?.sendDaemonCommandSync("STOP_WFD_DEX")
         }
         updateToggleUI()
         showControlWindowAfterRemoteEnded()
@@ -3730,26 +4044,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.closeDeXWindowSafely()
                 self.updateToggleUI()
 
-                if wasWiredUSB && endedSession.wfdMode == 2 && !wasUserStop && !self.isSwitchingTransport {
+                if wasWiredUSB && !wasUserStop && !self.isSwitchingTransport {
                     DispatchQueue.global(qos: .userInitiated).async {
                         if self.detectPhysicalUSBCableSerial() == nil {
-                            // USB-C cable was unplugged mid-DeX -> automatically hand over to Wireless
+                            // USB-C cable was unplugged mid-session -> hand over cleanly to Wi-Fi for both DeX & Mirror
                             let probe = self.probePhoneAPKOverUDP()
                             let wifiIP = probe?.ip ?? (self.activeWifiIP ?? "")
-                            var daemonReady = probe?.daemonAlive ?? false
-                            if !daemonReady && !wifiIP.isEmpty {
-                                let pingFD = connectTCPSocket(host: wifiIP, port: 7240, timeoutSec: 1)
-                                if pingFD >= 0 {
-                                    close(pingFD)
-                                    daemonReady = true
-                                }
+                            var readyOnPhone = false
+                            if !wifiIP.isEmpty,
+                               let cfg = self.sendDaemonCommandToHost(host: wifiIP, cmd: "GET_REMOTE_CONFIG"),
+                               cfg.hasPrefix("REMOTE_CONFIG:") {
+                                let p = cfg.dropFirst("REMOTE_CONFIG:".count).components(separatedBy: ":")
+                                readyOnPhone = (p.count >= 1 && p[0].trimmingCharacters(in: .whitespacesAndNewlines) == "1")
                             }
                             DispatchQueue.main.async {
                                 if !wifiIP.isEmpty {
                                     self.activeWifiIP = wifiIP
                                 }
-                                if !wifiIP.isEmpty && daemonReady && self.phoneRemoteReady {
-                                    SamportLogger.shared.log("TRANSPORT", "USB-C unplugged mid-DeX -> handing over to Wi-Fi (\(wifiIP))")
+                                if !wifiIP.isEmpty && readyOnPhone && self.wfdSession == nil && !self.userInitiatedStop {
+                                    let modeName = (endedSession.wfdMode == 0) ? "Mirror" : "DeX"
+                                    SamportLogger.shared.log("TRANSPORT", "USB-C unplugged mid-\(modeName) -> handing over to Wi-Fi (\(wifiIP))")
+                                    self.selectedWfdMode = endedSession.wfdMode
                                     self.statusLabel.stringValue = self.tr("Đang chuyển sang Không dây...", "Switching to Wireless...")
                                     self.openDeXDisplayWindow(useWifiLAN: true, phoneIP: wifiIP, fps: 60, alreadyTriggeredOnPhone: false)
                                     self.updateToggleUI()
@@ -4217,6 +4532,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         ringItem.target = self
         toolsSub.addItem(ringItem)
 
+        let wakeItem = NSMenuItem(title: tr("Đánh thức màn hình điện thoại", "Wake Phone Screen"), action: #selector(menuWakePhoneClicked), keyEquivalent: "")
+        wakeItem.image = sfSymbol("sun.max")
+        wakeItem.target = self
+        toolsSub.addItem(wakeItem)
+
         let proxItem = NSMenuItem(title: tr("Tự động khóa Mac khi đi xa", "Auto-Lock Mac When Away"), action: #selector(menuToggleProximityLockClicked), keyEquivalent: "")
         proxItem.image = sfSymbol("lock.fill")
         proxItem.target = self
@@ -4525,6 +4845,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     isOTP: false
                 )
             }
+        }
+    }
+
+    @objc func menuWakePhoneClicked() {
+        SamportLogger.shared.log("POWER", "User clicked Wake Phone Screen on Mac")
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            _ = self?.sendDaemonCommandSync("WAKE_PHONE")
         }
     }
 

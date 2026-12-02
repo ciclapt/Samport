@@ -43,6 +43,10 @@ public final class DeXController {
         void onStateChanged(boolean isActive, String statusText);
     }
 
+    public interface DaemonReadyCallback {
+        void onResult(boolean readyVerified, boolean needsUsbSetup, String message);
+    }
+
     public static boolean isVi() {
         try {
             String lang = java.util.Locale.getDefault().getLanguage();
@@ -114,12 +118,117 @@ public final class DeXController {
                 .apply();
     }
 
+    public static boolean syncRemoteConfigToDaemonSync(Context context) {
+        int ready = isRemoteReady(context) ? 1 : 0;
+        int mode = getSelectedWfdMode(context);
+        String resp = sendLocalDaemonCommand("SET_REMOTE_CONFIG:" + ready + ":" + mode, 1200);
+        return resp != null && resp.startsWith("OK:REMOTE_CONFIG:");
+    }
+
     public static void syncRemoteConfigToDaemon(final Context context) {
-        final int ready = isRemoteReady(context) ? 1 : 0;
-        final int mode = getSelectedWfdMode(context);
+        final Context appCtx = context.getApplicationContext();
         new Thread(() -> {
-            sendLocalDaemonCommand("SET_REMOTE_CONFIG:" + ready + ":" + mode, 1200);
+            syncRemoteConfigToDaemonSync(appCtx);
         }, "SamportSyncRemoteConfig").start();
+    }
+
+    /**
+     * Passively opens temporary Wireless ADB TLS port (using permanent WRITE_SECURE_SETTINGS)
+     * so Mac/PC can restart Fold8DeXDaemon after a reboot or daemon exit.
+     * NEVER initiates a remote WFD session on its own.
+     */
+    public static String openWirelessBootstrapIfPermitted(Context context) {
+        if (!hasWriteSecureSettings(context)) {
+            return "ERR:NO_PERM";
+        }
+        String phoneIP = getWifiIpAddress(context);
+        if (phoneIP.isEmpty()) {
+            return "ERR:NO_WIFI";
+        }
+        try {
+            ContentResolver cr = context.getContentResolver();
+            Settings.Global.putLong(cr, "adb_allowed_connection_time", 0L);
+            Settings.Global.putInt(cr, "adb_enabled", 1);
+            Settings.Global.putInt(cr, "adb_wifi_enabled", 0);
+            try { Thread.sleep(250); } catch (InterruptedException ignored) {}
+            Settings.Global.putInt(cr, "adb_wifi_enabled", 1);
+            int tlsPort = discoverLocalAdbTlsPort(context, 3800);
+            return "OK:BOOTSTRAP:" + phoneIP + ":" + tlsPort;
+        } catch (Throwable e) {
+            return "ERR:BOOTSTRAP:" + e.getMessage();
+        }
+    }
+
+    /**
+     * Verifies Fold8DeXDaemon is alive & ACKs SET_REMOTE_CONFIG:1:<mode> before marking the phone Ready.
+     * If the daemon is absent, attempts passive wireless daemon bootstrap (asking Mac/PC to restart daemon ONLY,
+     * never initiating WFD). If still unreachable, leaves Ready=false and reports clear setup guidance.
+     */
+    public static void ensureDaemonAndMarkReadyAsync(final Context context, final DaemonReadyCallback cb) {
+        final Context appCtx = context.getApplicationContext();
+        final Handler mainHandler = new Handler(Looper.getMainLooper());
+        final int mode = getSelectedWfdMode(appCtx);
+        final String modeName = (mode == 0) ? "Mirror" : "DeX";
+        new Thread(() -> {
+            // Fast path: daemon already running
+            String ack = sendLocalDaemonCommand("SET_REMOTE_CONFIG:1:" + mode, 1200);
+            if (ack != null && ack.startsWith("OK:REMOTE_CONFIG:")) {
+                setRemoteReady(appCtx, true);
+                DeXBridgeService.startIfEnabled(appCtx);
+                logPhoneAction("READY", "User tapped Start -> Daemon ACKed Ready (" + modeName + ")");
+                DeXBridgeService.notifyTileUpdate(appCtx);
+                if (cb != null) mainHandler.post(() -> cb.onResult(true, false, ""));
+                return;
+            }
+
+            // Daemon absent: attempt passive wireless bootstrap if WRITE_SECURE_SETTINGS is granted
+            if (!hasWriteSecureSettings(appCtx)) {
+                setRemoteReady(appCtx, false);
+                DeXBridgeService.notifyTileUpdate(appCtx);
+                String msg = tr(
+                        "Cần cắm cáp USB 1 lần vào máy tính để kích hoạt dịch vụ",
+                        "Connect USB once to activate phone service");
+                if (cb != null) mainHandler.post(() -> cb.onResult(false, true, msg));
+                return;
+            }
+
+            String bootRes = openWirelessBootstrapIfPermitted(appCtx);
+            if (bootRes.startsWith("OK:BOOTSTRAP:")) {
+                String[] parts = bootRes.split(":");
+                String phoneIP = (parts.length >= 3) ? parts[2] : getWifiIpAddress(appCtx);
+                String tlsPort = (parts.length >= 4) ? parts[3] : "0";
+                // Passive bootstrap request: Mac/PC restarts Fold8DeXDaemon ONLY (never auto-starts WFD!)
+                sendUdpToMac(appCtx, "FOLD8_NEED_DAEMON_BOOTSTRAP:" + phoneIP + ":" + tlsPort);
+
+                long deadline = System.currentTimeMillis() + 6500L;
+                while (System.currentTimeMillis() < deadline) {
+                    try { Thread.sleep(400); } catch (InterruptedException ignored) {}
+                    String retryAck = sendLocalDaemonCommand("SET_REMOTE_CONFIG:1:" + mode, 900);
+                    if (retryAck != null && retryAck.startsWith("OK:REMOTE_CONFIG:")) {
+                        try {
+                            Settings.Global.putInt(appCtx.getContentResolver(), "adb_wifi_enabled", 0);
+                        } catch (Throwable ignored) {}
+                        setRemoteReady(appCtx, true);
+                        DeXBridgeService.startIfEnabled(appCtx);
+                        logPhoneAction("READY", "Passive wireless bootstrap succeeded -> Daemon ACKed Ready (" + modeName + ")");
+                        DeXBridgeService.notifyTileUpdate(appCtx);
+                        if (cb != null) mainHandler.post(() -> cb.onResult(true, false, ""));
+                        return;
+                    }
+                }
+                try {
+                    Settings.Global.putInt(appCtx.getContentResolver(), "adb_wifi_enabled", 0);
+                } catch (Throwable ignored) {}
+            }
+
+            // Still unreachable -> DO NOT falsely display Ready!
+            setRemoteReady(appCtx, false);
+            DeXBridgeService.notifyTileUpdate(appCtx);
+            String errMsg = tr(
+                    "Dịch vụ nền chưa chạy — cắm cáp USB 1 lần hoặc mở Samport trên máy tính rồi thử lại",
+                    "Phone service offline — connect USB once or open Samport on PC, then retry");
+            if (cb != null) mainHandler.post(() -> cb.onResult(false, true, errMsg));
+        }, "SamportEnsureDaemonReady").start();
     }
 
     public static void logPhoneAction(final String category, final String message) {

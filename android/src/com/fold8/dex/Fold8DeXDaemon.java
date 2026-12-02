@@ -34,6 +34,7 @@ import java.io.FileReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.DatagramPacket;
@@ -41,6 +42,8 @@ import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -87,8 +90,11 @@ public final class Fold8DeXDaemon {
     private static volatile int sSavedDefaultTspEnabled = -1;
     private static volatile int sSavedExtraTspEnabled = -1;
     private static volatile long sWfdSessionGeneration = 0L;
+    private static volatile long sTouchGrabGeneration = 0L;
+    private static volatile int sActiveWfdMode = -1; // -1 = inactive, 0 = Mirror, 2 = DeX
     private static volatile boolean sMirrorCurtainActive = false;
     private static volatile boolean sPhysicalOledToggledOff = false;
+    private static volatile boolean sCurtainBtnPressed = false;
     private static volatile SurfaceControl sCurtainSurfaceControl = null;
     private static volatile int sCurtainWidth = 0;
     private static volatile int sCurtainHeight = 0;
@@ -100,13 +106,31 @@ public final class Fold8DeXDaemon {
     private static final List<String> sPowerKeyDevices = new ArrayList<>();
     private static volatile int sSavedMusicVolume = -1;
     private static volatile boolean sDeviceStateOverridden = false;
+    private static volatile boolean sOriginalSettingsSaved = false;
+    private static volatile int sOrigShowImeWithHardKeyboard = -1;
+    private static volatile int sOrigStayOnWhilePluggedIn = -1;
+    private static volatile RandomAccessFile sInstanceLockRaf = null;
+    private static volatile FileLock sInstanceFileLock = null;
+    private static volatile long sDaemonStartUptimeMs = 0L;
+    private static volatile Object sPowerManagerService = null;
+    private static volatile Method sIsInteractiveMethod = null;
+    private static volatile Method sUserActivityMethod = null;
+    private static volatile int sUserActivityArity = 0;
+    private static volatile Object sStatusBarService = null;
+    private static volatile Method sStatusBarDisableMethod = null;
+    private static final IBinder sStatusBarToken = new android.os.Binder();
+    private static volatile boolean sStatusBarDisabled = false;
+    private static volatile long sLastUserActivityPokeMs = 0L;
+    private static final int MOTION_FLAG_FROM_WFD = 0x08000000;
 
     private static final class TouchDeviceSpec {
         final String path;
+        final String name;
         final int maxX;
         final int maxY;
-        TouchDeviceSpec(String path, int maxX, int maxY) {
+        TouchDeviceSpec(String path, String name, int maxX, int maxY) {
             this.path = path;
+            this.name = (name != null) ? name : "";
             this.maxX = maxX > 0 ? maxX : 4095;
             this.maxY = maxY > 0 ? maxY : 4095;
         }
@@ -150,9 +174,17 @@ public final class Fold8DeXDaemon {
     private static final Pattern URL_EXTRACT_PATTERN = Pattern.compile("(https?://[^\\s\"'<>]+)");
 
     public static void main(String[] args) {
-        System.out.println("[Fold8DeXDaemon] Starting on UDP :" + DAEMON_PORT + " and TCP :" + TCP_PORT);
+        if (!acquireSingleInstanceLock()) {
+            System.out.println("[Fold8DeXDaemon] Another instance is already running; exiting cleanly.");
+            System.exit(0);
+            return;
+        }
+        sDaemonStartUptimeMs = SystemClock.elapsedRealtime();
+        installLifecycleHooks();
+        System.out.println("[Fold8DeXDaemon] Starting on UDP :" + DAEMON_PORT + " and TCP :" + TCP_PORT + " (pid=" + android.os.Process.myPid() + ")");
         loadPersistedRemoteConfig();
-        logAction("DAEMON", "Fold8DeXDaemon started (ready=" + sRemoteReady + ", mode=" + (sPreferredWfdMode == 0 ? "Mirror" : "DeX") + ")");
+        logAction("DAEMON", "Fold8DeXDaemon started (pid=" + android.os.Process.myPid()
+                + ", ready=" + sRemoteReady + ", mode=" + (sPreferredWfdMode == 0 ? "Mirror" : "DeX") + ")");
         initReflectionHandles();
         initDeviceProfile();
         updateFastSysfsTelemetry();
@@ -172,13 +204,57 @@ public final class Fold8DeXDaemon {
                     DatagramPacket resp = new DatagramPacket(out, out.length, pkt.getAddress(), pkt.getPort());
                     socket.send(resp);
                 } catch (Throwable t) {
+                    logAction("DAEMON_ERR", "UDP loop error: " + t);
                     t.printStackTrace();
                 }
             }
         } catch (Throwable e) {
+            logAction("DAEMON_EXIT", "UDP server fatal error (pid=" + android.os.Process.myPid() + "): " + e);
             e.printStackTrace();
             System.exit(1);
         }
+    }
+
+    private static boolean acquireSingleInstanceLock() {
+        try {
+            File lockFile = new File("/data/local/tmp/samport_daemon.lock");
+            RandomAccessFile raf = new RandomAccessFile(lockFile, "rw");
+            FileChannel ch = raf.getChannel();
+            FileLock lock = ch.tryLock();
+            if (lock == null) {
+                try { raf.close(); } catch (Throwable ignored) {}
+                return false;
+            }
+            raf.setLength(0);
+            raf.writeBytes(android.os.Process.myPid() + "\n");
+            sInstanceLockRaf = raf;
+            sInstanceFileLock = lock;
+            return true;
+        } catch (Throwable t) {
+            // If filesystem lock fails unexpectedly, allow startup rather than silently bricking
+            System.err.println("[Fold8DeXDaemon] Lock warning: " + t);
+            return true;
+        }
+    }
+
+    private static void installLifecycleHooks() {
+        Thread.setDefaultUncaughtExceptionHandler((thread, ex) -> {
+            logAction("DAEMON_CRASH", "Uncaught exception on thread " + thread.getName() + ": " + ex);
+            ex.printStackTrace();
+        });
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            long upSec = (SystemClock.elapsedRealtime() - sDaemonStartUptimeMs) / 1000L;
+            logAction("DAEMON_EXIT", "Fold8DeXDaemon shutting down (pid=" + android.os.Process.myPid()
+                    + ", uptime=" + upSec + "s, activeMode=" + sActiveWfdMode + ")");
+            try {
+                if (sActiveWfdMode == 0 || sMirrorCurtainActive) {
+                    deactivateMirrorCurtainAndGrab();
+                }
+            } catch (Throwable ignored) {}
+            try {
+                restoreOriginalUserSettingsIfNeeded();
+            } catch (Throwable ignored) {}
+        }, "SamportShutdownHook"));
     }
 
     private static void initReflectionHandles() {
@@ -268,6 +344,31 @@ public final class Fold8DeXDaemon {
                     Class<?> wmStub = Class.forName("android.view.IWindowManager$Stub");
                     sWindowManagerService = wmStub.getMethod("asInterface", IBinder.class).invoke(null, wmBinder);
                     sIsKeyguardLockedMethod = sWindowManagerService.getClass().getMethod("isKeyguardLocked");
+                }
+            } catch (Throwable ignored) {}
+            try {
+                IBinder pwrBinder = (IBinder) smClass.getMethod("getService", String.class).invoke(null, "power");
+                if (pwrBinder != null) {
+                    Class<?> pwrStub = Class.forName("android.os.IPowerManager$Stub");
+                    sPowerManagerService = pwrStub.getMethod("asInterface", IBinder.class).invoke(null, pwrBinder);
+                    sIsInteractiveMethod = sPowerManagerService.getClass().getMethod("isInteractive");
+                    try {
+                        sUserActivityMethod = sPowerManagerService.getClass().getMethod("userActivity", int.class, long.class, int.class, int.class);
+                        sUserActivityArity = 4;
+                    } catch (NoSuchMethodException e1) {
+                        try {
+                            sUserActivityMethod = sPowerManagerService.getClass().getMethod("userActivity", long.class, int.class, int.class);
+                            sUserActivityArity = 3;
+                        } catch (NoSuchMethodException ignored2) {}
+                    }
+                }
+            } catch (Throwable ignored) {}
+            try {
+                IBinder sbBinder = (IBinder) smClass.getMethod("getService", String.class).invoke(null, "statusbar");
+                if (sbBinder != null) {
+                    Class<?> sbStub = Class.forName("com.android.internal.statusbar.IStatusBarService$Stub");
+                    sStatusBarService = sbStub.getMethod("asInterface", IBinder.class).invoke(null, sbBinder);
+                    sStatusBarDisableMethod = sStatusBarService.getClass().getMethod("disable", int.class, IBinder.class, String.class);
                 }
             } catch (Throwable ignored) {}
             try {
@@ -369,7 +470,7 @@ public final class Fold8DeXDaemon {
                 if (line.startsWith("add device")) {
                     if (curPath != null) {
                         if (isPhysicalTouchscreenName(curName)) {
-                            foundTouch.add(new TouchDeviceSpec(curPath, curMaxX, curMaxY));
+                            foundTouch.add(new TouchDeviceSpec(curPath, curName, curMaxX, curMaxY));
                         } else if (curHasPowerKey && isPhysicalPowerKeyName(curName)) {
                             foundPowerKeys.add(curPath);
                         }
@@ -398,18 +499,28 @@ public final class Fold8DeXDaemon {
             }
             if (curPath != null) {
                 if (isPhysicalTouchscreenName(curName)) {
-                    foundTouch.add(new TouchDeviceSpec(curPath, curMaxX, curMaxY));
+                    foundTouch.add(new TouchDeviceSpec(curPath, curName, curMaxX, curMaxY));
                 } else if (curHasPowerKey && isPhysicalPowerKeyName(curName)) {
                     foundPowerKeys.add(curPath);
                 }
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable t) {
+            logAction("INPUT_ERR", "discoverPhysicalTouchDevices failed: " + t);
+        }
         synchronized (sTouchGrabLock) {
             sPhysicalTouchDevices.clear();
             sPhysicalTouchDevices.addAll(foundTouch);
             sPowerKeyDevices.clear();
             sPowerKeyDevices.addAll(foundPowerKeys);
         }
+        StringBuilder sb = new StringBuilder("Discovered touch=[");
+        for (int i = 0; i < foundTouch.size(); i++) {
+            TouchDeviceSpec s = foundTouch.get(i);
+            if (i > 0) sb.append(", ");
+            sb.append(s.path).append("(").append(s.name).append(" ").append(s.maxX).append("x").append(s.maxY).append(")");
+        }
+        sb.append("], power=").append(foundPowerKeys);
+        logAction("INPUT", sb.toString());
     }
 
     private static boolean isPhysicalPowerKeyName(String name) {
@@ -696,10 +807,19 @@ public final class Fold8DeXDaemon {
             return "OK:REMOTE_CONFIG:" + sRemoteReady + ":" + sPreferredWfdMode;
         }
         if ("GET_REMOTE_CONFIG".equals(cmd)) {
-            return "REMOTE_CONFIG:" + sRemoteReady + ":" + sPreferredWfdMode;
+            int activeFlag = (sActiveWfdMode >= 0) ? 1 : 0;
+            int activeMode = (sActiveWfdMode >= 0) ? sActiveWfdMode : sPreferredWfdMode;
+            int kg = isAndroidKeyguardLocked() ? 1 : 0;
+            return "REMOTE_CONFIG:" + sRemoteReady + ":" + sPreferredWfdMode + ":" + activeFlag + ":" + activeMode + ":" + kg;
         }
         if ("GET_KEYGUARD_LOCKED".equals(cmd)) {
-            return "KEYGUARD:" + (isAndroidKeyguardLocked() ? 1 : 0);
+            return "KEYGUARD:" + (isAndroidKeyguardLocked() ? 1 : 0) + ":" + (isDeviceInteractive() ? 1 : 0);
+        }
+        if ("WAKE_PHONE".equals(cmd)) {
+            logAction("POWER", "Desktop requested WAKE_PHONE -> releasing curtain/grab & waking Android screen");
+            deactivateMirrorCurtainAndGrab();
+            wakeDeviceUp();
+            return "OK:WOKEN";
         }
         if (cmd.startsWith("START_WFD_DEX:")) {
             String arg = cmd.substring("START_WFD_DEX:".length()).trim();
@@ -748,6 +868,8 @@ public final class Fold8DeXDaemon {
             logAction("CONNECT", "Starting " + ("0".equals(wfdMode) ? "Mirror" : "DeX")
                     + " (" + reqWidth + "x" + reqHeight + ", " + (isWifiTransport ? "Wi-Fi " + phoneIP : "USB") + ")");
 
+            // Preserve user's original settings once before Samport modifies them (restored on STOP_WFD_DEX)
+            saveOriginalUserSettingsIfNeeded();
             // Route IME policy so typing on Mac never pops up the soft keyboard on the phone.
             runShell("settings put global touch_keyboard 1; settings put global keyboard_dex 1; settings put secure show_ime_with_hard_keyboard 0");
             saveOriginalMusicVolumeIfNeeded();
@@ -757,10 +879,13 @@ public final class Fold8DeXDaemon {
             try { Thread.sleep(650); } catch (InterruptedException ignored) {}
 
             long gen = ++sWfdSessionGeneration;
-            if ("0".equals(wfdMode)) {
+            int wfdModeInt = "0".equals(wfdMode) ? 0 : 2;
+            sActiveWfdMode = wfdModeInt;
+            if (wfdModeInt == 0) {
                 // Phone Mirror mode:
                 // Let Android OS handle Lockscreen / Fingerprint / Passcode natively (NEVER wm dismiss-keyguard!).
-                // Only show the "Remote Active" status curtain & grab physical touch AFTER Android OS is unlocked!
+                // Continuous lifecycle watcher manages curtain + EVIOCGRAB whenever awake & unlocked,
+                // and immediately releases BOTH whenever Android sleeps/dozes/locks (e.g. idle or Device Admin timeout).
                 if (sIsFoldableDevice == 1) {
                     if ("INNER".equals(foldScreenMode)) {
                         sDeviceStateOverridden = true;
@@ -773,41 +898,35 @@ public final class Fold8DeXDaemon {
                     }
                 }
                 // Wake screen so Android OS Lockscreen (fingerprint / passcode) is immediately visible if locked
-                runShell("input keyevent 224; settings put global stay_on_while_plugged_in 7; svc power stayon true >/dev/null 2>&1");
-                try { Thread.sleep(120); } catch (InterruptedException ignored) {}
-                if (isAndroidKeyguardLocked()) {
-                    // Phone is locked -> keep curtain OFF so user unlocks natively via Android fingerprint/passcode
-                    stopPhysicalTouchGrab();
-                    hideSurfaceControlMirrorCurtain();
-                    logAction("AUTH", "Phone locked by Android OS -> waiting for native OS unlock (fingerprint/passcode) before showing curtain");
-                    scheduleCurtainAfterAndroidUnlock(gen);
+                wakeDeviceUp();
+                runShell("settings put global stay_on_while_plugged_in 7; svc power stayon true >/dev/null 2>&1");
+                try { Thread.sleep(150); } catch (InterruptedException ignored) {}
+                boolean lockedNow = isAndroidKeyguardLocked();
+                boolean awakeNow = isDeviceInteractive();
+                if (lockedNow || !awakeNow) {
+                    deactivateMirrorCurtainAndGrab();
+                    logAction("AUTH", "Phone locked/sleeping by Android OS (locked=" + lockedNow + ", awake=" + awakeNow
+                            + ") -> waiting for native OS wake/unlock before showing curtain");
                 } else {
-                    logAction("AUTH", "Phone already unlocked -> showing remote status curtain immediately");
-                    saveAndDimPhoneBrightness();
+                    logAction("AUTH", "Phone already awake & unlocked -> showing remote status curtain immediately");
+                    activateMirrorCurtainAndGrab(gen);
                 }
+                startMirrorLifecycleWatcher(gen);
             } else {
                 restorePhoneBrightnessIfNeeded();
             }
             runShell("settings put global wifi_display_on 1");
             try { Thread.sleep(200); } catch (InterruptedException ignored) {}
-            String sinkName = "0".equals(wfdMode) ? "Samport Mirror" : "Samport DeX";
-            int wfdModeInt = "0".equals(wfdMode) ? 0 : 2;
+            String sinkName = (wfdModeInt == 0) ? "Samport Mirror" : "Samport DeX";
             String res = triggerConnectWifiDisplay(phoneIP, sinkName, wfdModeInt);
             // Turn off wireless debugging notification if it was temporarily turned on for bootstrap
             runShell("settings put global adb_wifi_enabled 0");
-            scheduleWfdAudioUnmute("0".equals(wfdMode), gen);
-            logAction("SESSION", "WFD started (mode=" + ("0".equals(wfdMode) ? "Mirror" : "DeX") + ", result=" + res + ")");
+            scheduleWfdAudioUnmute(wfdModeInt == 0, gen);
+            logAction("SESSION", "WFD started (gen=" + gen + ", mode=" + (wfdModeInt == 0 ? "Mirror" : "DeX") + ", result=" + res + ")");
             return "OK:STARTED:" + wfdMode + ":" + res;
         }
         if ("STOP_WFD_DEX".equals(cmd)) {
-            sWfdSessionGeneration++;
-            logAction("SESSION", "Stopping WFD session & restoring phone screen/curtain");
-            String res = triggerDisconnectWifiDisplay();
-            clearHighQualityWfdConfig();
-            restorePhoneBrightnessIfNeeded();
-            restoreOriginalMusicVolumeIfNeeded();
-            runShell("settings put secure show_ime_with_hard_keyboard 1; settings put global stay_on_while_plugged_in 0; settings put global adb_wifi_enabled 0");
-            return "OK:STOPPED:" + res;
+            return stopWfdSessionInternal(-1L, "CMD_STOP");
         }
         if ("ENSURE_WFD_AUDIO".equals(cmd)) {
             ensureWfdAudioRoutedAndUnmuted();
@@ -817,21 +936,27 @@ public final class Fold8DeXDaemon {
             String target = cmd.substring("SET_FOLD_SCREEN:".length()).trim().toUpperCase();
             if ("INNER".equals(target) || "3".equals(target)) {
                 sDeviceStateOverridden = true;
-                runShell("cmd device_state state 3 >/dev/null 2>&1; input keyevent 224; wm dismiss-keyguard >/dev/null 2>&1");
+                runShell("cmd device_state state 3 >/dev/null 2>&1; input keyevent 224 >/dev/null 2>&1");
                 try { Thread.sleep(380); } catch (InterruptedException ignored) {}
-                saveAndDimPhoneBrightness();
+                if (sActiveWfdMode == 0 && isDeviceInteractive() && !isAndroidKeyguardLocked()) {
+                    activateMirrorCurtainAndGrab(sWfdSessionGeneration);
+                }
                 runShell("am broadcast -a com.samsung.intent.action.ROTATION_CHANGED >/dev/null 2>&1");
             } else if ("OUTER".equals(target) || "0".equals(target)) {
                 sDeviceStateOverridden = true;
-                runShell("cmd device_state state 0 >/dev/null 2>&1; input keyevent 224; wm dismiss-keyguard >/dev/null 2>&1");
+                runShell("cmd device_state state 0 >/dev/null 2>&1; input keyevent 224 >/dev/null 2>&1");
                 try { Thread.sleep(380); } catch (InterruptedException ignored) {}
-                saveAndDimPhoneBrightness();
+                if (sActiveWfdMode == 0 && isDeviceInteractive() && !isAndroidKeyguardLocked()) {
+                    activateMirrorCurtainAndGrab(sWfdSessionGeneration);
+                }
                 runShell("am broadcast -a com.samsung.intent.action.ROTATION_CHANGED >/dev/null 2>&1");
             } else {
                 sDeviceStateOverridden = false;
-                runShell("cmd device_state state reset >/dev/null 2>&1; input keyevent 224; wm dismiss-keyguard >/dev/null 2>&1");
+                runShell("cmd device_state state reset >/dev/null 2>&1; input keyevent 224 >/dev/null 2>&1");
                 try { Thread.sleep(380); } catch (InterruptedException ignored) {}
-                saveAndDimPhoneBrightness();
+                if (sActiveWfdMode == 0 && isDeviceInteractive() && !isAndroidKeyguardLocked()) {
+                    activateMirrorCurtainAndGrab(sWfdSessionGeneration);
+                }
                 runShell("am broadcast -a com.samsung.intent.action.ROTATION_CHANGED >/dev/null 2>&1");
             }
             ensureWfdAudioRoutedAndUnmuted();
@@ -1240,20 +1365,104 @@ public final class Fold8DeXDaemon {
         } catch (Throwable ignored) {}
     }
 
-    private static void saveAndDimPhoneBrightness() {
+    private static void saveOriginalUserSettingsIfNeeded() {
+        if (sOriginalSettingsSaved) return;
         try {
-            runShell("svc power stayon true >/dev/null 2>&1");
+            String ime = runShell("settings get secure show_ime_with_hard_keyboard").trim();
+            String stay = runShell("settings get global stay_on_while_plugged_in").trim();
+            sOrigShowImeWithHardKeyboard = parseSettingInt(ime, 1);
+            sOrigStayOnWhilePluggedIn = parseSettingInt(stay, 0);
+            sOriginalSettingsSaved = true;
+            logAction("SETTINGS", "Saved user defaults: show_ime_with_hard_keyboard=" + sOrigShowImeWithHardKeyboard
+                    + ", stay_on_while_plugged_in=" + sOrigStayOnWhilePluggedIn);
+        } catch (Throwable t) {
+            logAction("SETTINGS_ERR", "Failed saving user settings: " + t);
+        }
+    }
+
+    private static void restoreOriginalUserSettingsIfNeeded() {
+        if (!sOriginalSettingsSaved) return;
+        try {
+            int ime = (sOrigShowImeWithHardKeyboard >= 0) ? sOrigShowImeWithHardKeyboard : 1;
+            int stay = (sOrigStayOnWhilePluggedIn >= 0) ? sOrigStayOnWhilePluggedIn : 0;
+            runShell("settings put secure show_ime_with_hard_keyboard " + ime
+                    + "; settings put global stay_on_while_plugged_in " + stay
+                    + "; settings put global adb_wifi_enabled 0");
+            logAction("SETTINGS", "Restored user defaults: show_ime_with_hard_keyboard=" + ime
+                    + ", stay_on_while_plugged_in=" + stay);
+        } catch (Throwable ignored) {}
+        sOriginalSettingsSaved = false;
+        sOrigShowImeWithHardKeyboard = -1;
+        sOrigStayOnWhilePluggedIn = -1;
+    }
+
+    private static int parseSettingInt(String s, int fallback) {
+        if (s == null || s.isEmpty() || "null".equalsIgnoreCase(s)) return fallback;
+        try { return Integer.parseInt(s.trim()); } catch (Throwable e) { return fallback; }
+    }
+
+    private static synchronized String stopWfdSessionInternal(long onlyIfGen, String reason) {
+        if (onlyIfGen >= 0L && sWfdSessionGeneration != onlyIfGen) {
+            logAction("SESSION", "Ignored stale stop (" + reason + ", gen=" + onlyIfGen + ", cur=" + sWfdSessionGeneration + ")");
+            return "OK:STALE_IGNORED";
+        }
+        sWfdSessionGeneration++;
+        sActiveWfdMode = -1;
+        logAction("SESSION", "Stopping WFD session (" + reason + ") & restoring phone screen/curtain");
+        String res = triggerDisconnectWifiDisplay();
+        clearHighQualityWfdConfig();
+        restorePhoneBrightnessIfNeeded();
+        restoreOriginalMusicVolumeIfNeeded();
+        restoreOriginalUserSettingsIfNeeded();
+        return "OK:STOPPED:" + res;
+    }
+
+    private static void setStatusBarRestricted(boolean restricted) {
+        // Intentionally clear any prior StatusBarManager.disable flags and NEVER disable Home/Recents/Expand
+        // globally on Display 0, because IStatusBarService.disable() does not distinguish physical touch from
+        // remote UIBC input and would block Home/Recents/Notification Shade from PC in Mirror mode.
+        // Physical phone edge/bar swipes are already isolated cleanly by EVIOCGRAB on physical touchscreens.
+        if (sStatusBarService == null || sStatusBarDisableMethod == null) return;
+        if (!restricted && sStatusBarDisabled) {
+            try {
+                sStatusBarDisableMethod.invoke(sStatusBarService, 0, sStatusBarToken, "com.android.shell");
+                sStatusBarDisabled = false;
+                logAction("STATUSBAR", "Cleared legacy status bar disable flags");
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void activateMirrorCurtainAndGrab(long expectedGen) {
+        try {
+            sPhysicalOledToggledOff = false;
             setPhysicalScreensPowerMode(2);
             setPhysicalTouchscreensEnabled(true);
             showSurfaceControlMirrorCurtain();
-            startPhysicalTouchGrab();
-        } catch (Throwable ignored) {}
+            startPhysicalTouchGrab(expectedGen);
+        } catch (Throwable t) {
+            logAction("CURTAIN_ERR", "activateMirrorCurtainAndGrab failed: " + t);
+        }
+    }
+
+    private static void deactivateMirrorCurtainAndGrab() {
+        try {
+            stopPhysicalTouchGrab();
+            setStatusBarRestricted(false);
+            hideSurfaceControlMirrorCurtain();
+            setPhysicalScreensPowerMode(2);
+            setPhysicalTouchscreensEnabled(true);
+        } catch (Throwable t) {
+            logAction("CURTAIN_ERR", "deactivateMirrorCurtainAndGrab failed: " + t);
+        }
+    }
+
+    private static void saveAndDimPhoneBrightness() {
+        activateMirrorCurtainAndGrab(sWfdSessionGeneration);
     }
 
     private static void restorePhoneBrightnessIfNeeded() {
         try {
-            stopPhysicalTouchGrab();
-            hideSurfaceControlMirrorCurtain();
+            deactivateMirrorCurtainAndGrab();
             if (sDeviceStateOverridden) {
                 sDeviceStateOverridden = false;
                 runShell("cmd device_state state reset >/dev/null 2>&1");
@@ -1308,7 +1517,9 @@ public final class Fold8DeXDaemon {
                 sCurtainHeight = panelH;
 
                 byte[] cachedPng = sCurtainPngCache.get(panelW + "x" + panelH);
-                blitCurtainSurface(sc, panelW, panelH, cachedPng);
+                sCurtainBtnPressed = false;
+                blitCurtainSurface(sc, panelW, panelH, cachedPng, false);
+                logAction("CURTAIN", "SurfaceControl curtain shown (" + panelW + "x" + panelH + ", rot=" + rot + ", cachedPng=" + (cachedPng != null) + ")");
 
                 SurfaceControl.Transaction tx = new SurfaceControl.Transaction();
                 tx.setLayer(sc, 2000000000);
@@ -1350,15 +1561,49 @@ public final class Fold8DeXDaemon {
         }
     }
 
-    private static void blitCurtainPngIfActive(int cw, int ch, byte[] pngBytes) {
+    private static int[] getCurrentPanelDimensions() {
+        int lw = 1248;
+        int lh = 1972;
+        int rot = 0;
+        try {
+            if (sDisplayManagerGlobal != null && sGetDisplayInfoMethod != null
+                    && sDisplayInfoLogicalWidthField != null && sDisplayInfoLogicalHeightField != null) {
+                Object info = sGetDisplayInfoMethod.invoke(sDisplayManagerGlobal, 0);
+                if (info != null) {
+                    int w = sDisplayInfoLogicalWidthField.getInt(info);
+                    int h = sDisplayInfoLogicalHeightField.getInt(info);
+                    if (w > 0 && h > 0) { lw = w; lh = h; }
+                    if (sDisplayInfoRotationField != null) {
+                        rot = sDisplayInfoRotationField.getInt(info);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        int panelW = (rot == 1 || rot == 3) ? lh : lw;
+        int panelH = (rot == 1 || rot == 3) ? lw : lh;
+        return new int[]{ panelW, panelH, rot };
+    }
+
+    private static void setCurtainDisconnectPressed(boolean pressed) {
         synchronized (sCurtainLock) {
-            if (sCurtainSurfaceControl != null && sCurtainWidth == cw && sCurtainHeight == ch) {
-                blitCurtainSurface(sCurtainSurfaceControl, cw, ch, pngBytes);
+            if (sCurtainBtnPressed == pressed) return;
+            sCurtainBtnPressed = pressed;
+            if (sCurtainSurfaceControl != null && sCurtainWidth > 0 && sCurtainHeight > 0) {
+                byte[] cachedPng = sCurtainPngCache.get(sCurtainWidth + "x" + sCurtainHeight);
+                blitCurtainSurface(sCurtainSurfaceControl, sCurtainWidth, sCurtainHeight, cachedPng, pressed);
             }
         }
     }
 
-    private static void blitCurtainSurface(SurfaceControl sc, int w, int h, byte[] pngBytes) {
+    private static void blitCurtainPngIfActive(int cw, int ch, byte[] pngBytes) {
+        synchronized (sCurtainLock) {
+            if (sCurtainSurfaceControl != null && sCurtainWidth == cw && sCurtainHeight == ch) {
+                blitCurtainSurface(sCurtainSurfaceControl, cw, ch, pngBytes, sCurtainBtnPressed);
+            }
+        }
+    }
+
+    private static void blitCurtainSurface(SurfaceControl sc, int w, int h, byte[] pngBytes, boolean btnPressed) {
         Surface surf = new Surface(sc);
         try {
             Canvas c = surf.lockCanvas(null);
@@ -1375,6 +1620,23 @@ public final class Fold8DeXDaemon {
                 if (!drewBitmap) {
                     // Pure vector fallback (ZERO drawText / ZERO Typeface calls -> 100% crash-proof in app_process!)
                     drawVectorFallbackCurtain(c, w, h);
+                }
+                if (btnPressed) {
+                    // Visual pressed feedback over the Disconnect pill (centered at ny = 0.83)
+                    float minDim = Math.min(w, h);
+                    float cx = w * 0.5f;
+                    float btnW = w * 0.52f;
+                    float btnH = Math.min(h * 0.082f, minDim * 0.135f);
+                    float btnCy = h * 0.83f;
+                    RectF btnRect = new RectF(cx - btnW / 2f, btnCy - btnH / 2f, cx + btnW / 2f, btnCy + btnH / 2f);
+                    Paint overlay = new Paint(Paint.ANTI_ALIAS_FLAG);
+                    overlay.setColor(Color.argb(95, 0, 0, 0));
+                    c.drawRoundRect(btnRect, btnH / 2f, btnH / 2f, overlay);
+                    Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+                    ring.setStyle(Paint.Style.STROKE);
+                    ring.setStrokeWidth(Math.max(4f, minDim * 0.006f));
+                    ring.setColor(Color.argb(220, 255, 255, 255));
+                    c.drawRoundRect(btnRect, btnH / 2f, btnH / 2f, ring);
                 }
                 surf.unlockCanvasAndPost(c);
             }
@@ -1432,9 +1694,23 @@ public final class Fold8DeXDaemon {
         c.drawRoundRect(btnRect, btnH / 2f, btnH / 2f, btnBg);
     }
 
-    private static void startPhysicalTouchGrab() {
+    private static final class TouchSlotState {
+        boolean active = false;
+        boolean haveDownCoords = false;
+        boolean pressedDisconnect = false;
+        int downX = -1;
+        int downY = -1;
+        int curX = -1;
+        int curY = -1;
+        long downTimeMs = 0L;
+    }
+
+    private static void startPhysicalTouchGrab(final long expectedGen) {
         synchronized (sTouchGrabLock) {
-            if (sMirrorCurtainActive && !sGrabbedTouchStreams.isEmpty()) {
+            // R1 fix: ONLY short-circuit if the active grab readers already belong to expectedGen!
+            // If a new START_WFD_DEX bumped sWfdSessionGeneration, rebuild readers cleanly with the new gen
+            // so the Disconnect pill NEVER rejects taps with STALE_IGNORED.
+            if (sMirrorCurtainActive && !sGrabbedTouchStreams.isEmpty() && sTouchGrabGeneration == expectedGen) {
                 return;
             }
             stopPhysicalTouchGrabLocked();
@@ -1442,48 +1718,72 @@ public final class Fold8DeXDaemon {
                 discoverPhysicalTouchDevices();
             }
             sMirrorCurtainActive = true;
+            sTouchGrabGeneration = expectedGen;
             sPhysicalOledToggledOff = false;
             final int EVIOCGRAB = 0x40044590;
             Method ioctlInt = null;
             try {
                 Class<?> osCls = Class.forName("android.system.Os");
                 ioctlInt = osCls.getMethod("ioctlInt", FileDescriptor.class, int.class);
-            } catch (Throwable ignored) {}
+            } catch (Throwable t) {
+                logAction("INPUT_ERR", "Os.ioctlInt reflection failed: " + t);
+            }
 
+            int grabbedTouchCount = 0;
             for (final TouchDeviceSpec spec : sPhysicalTouchDevices) {
                 try {
                     final FileInputStream fis = new FileInputStream(spec.path);
+                    int ioctlRes = -1;
                     if (ioctlInt != null) {
-                        ioctlInt.invoke(null, fis.getFD(), EVIOCGRAB);
+                        Object r = ioctlInt.invoke(null, fis.getFD(), EVIOCGRAB);
+                        ioctlRes = (r instanceof Integer) ? (Integer) r : 0;
                     }
                     sGrabbedTouchStreams.add(fis);
-                    Thread reader = new Thread(() -> readGrabbedTouchLoop(fis, spec), "SamportTouchGrab-" + new File(spec.path).getName());
+                    grabbedTouchCount++;
+                    logAction("INPUT_GRAB", "Grabbed touch " + spec.path + " (" + spec.name + ", max="
+                            + spec.maxX + "x" + spec.maxY + ", ioctlRes=" + ioctlRes + ", gen=" + expectedGen + ")");
+                    Thread reader = new Thread(() -> readGrabbedTouchLoop(fis, spec, expectedGen),
+                            "SamportTouchGrab-" + new File(spec.path).getName());
                     reader.setDaemon(true);
                     reader.start();
-                } catch (Throwable ignored) {}
+                } catch (Throwable t) {
+                    logAction("INPUT_ERR", "Failed grabbing touch " + spec.path + ": " + t);
+                }
             }
 
-            // Also grab physical Power key (KEY_POWER = 0x74) so pressing Power while mirroring
-            // toggles ONLY the physical phone OLED panel OFF/ON without locking Display 0 on Mac!
+            // Also grab physical Power key (KEY_POWER = 0x74) while awake & unlocked so pressing Power
+            // toggles ONLY the physical phone OLED panel OFF/ON without locking Display 0 on Mac.
+            // If Android locks/dozes, SamportMirrorLifecycleWatcher immediately releases this grab so Power wakes Android normally!
+            int grabbedPwrCount = 0;
             for (final String pwrPath : sPowerKeyDevices) {
                 try {
                     final FileInputStream fis = new FileInputStream(pwrPath);
+                    int ioctlRes = -1;
                     if (ioctlInt != null) {
-                        ioctlInt.invoke(null, fis.getFD(), EVIOCGRAB);
+                        Object r = ioctlInt.invoke(null, fis.getFD(), EVIOCGRAB);
+                        ioctlRes = (r instanceof Integer) ? (Integer) r : 0;
                     }
                     sGrabbedTouchStreams.add(fis);
-                    Thread pwrReader = new Thread(() -> readGrabbedPowerKeyLoop(fis), "SamportPwrGrab-" + new File(pwrPath).getName());
+                    grabbedPwrCount++;
+                    logAction("INPUT_GRAB", "Grabbed power key " + pwrPath + " (ioctlRes=" + ioctlRes + ")");
+                    Thread pwrReader = new Thread(() -> readGrabbedPowerKeyLoop(fis, pwrPath, expectedGen),
+                            "SamportPwrGrab-" + new File(pwrPath).getName());
                     pwrReader.setDaemon(true);
                     pwrReader.start();
-                } catch (Throwable ignored) {}
+                } catch (Throwable t) {
+                    logAction("INPUT_ERR", "Failed grabbing power key " + pwrPath + ": " + t);
+                }
+            }
+            if (grabbedTouchCount == 0) {
+                logAction("INPUT_WARN", "No physical touchscreen devices were grabbed! (discovered=" + sPhysicalTouchDevices.size() + ")");
             }
         }
     }
 
-    private static void readGrabbedPowerKeyLoop(FileInputStream fis) {
+    private static void readGrabbedPowerKeyLoop(FileInputStream fis, String pwrPath, final long expectedGen) {
         byte[] buf = new byte[24 * 8];
         try {
-            while (sMirrorCurtainActive) {
+            while (sMirrorCurtainActive && sTouchGrabGeneration == expectedGen) {
                 int n = fis.read(buf);
                 if (n < 24) break;
                 int offset = 0;
@@ -1497,13 +1797,30 @@ public final class Fold8DeXDaemon {
                     offset += 24;
                     // EV_KEY (1), KEY_POWER (0x74 = 116), Key Up (val == 0)
                     if (type == 1 && code == 0x74 && val == 0 && sMirrorCurtainActive) {
+                        // Safety check: if Android already went non-interactive or locked,
+                        // NEVER trap the Power key — immediately release grab/curtain and wake Android natively!
+                        boolean awake = isDeviceInteractive();
+                        boolean locked = isAndroidKeyguardLocked();
+                        if (!awake || locked) {
+                            logAction("POWER", "Power key pressed while Android sleeping/locked (awake=" + awake
+                                    + ", locked=" + locked + ") -> releasing curtain/grab & waking Android OS");
+                            new Thread(() -> {
+                                deactivateMirrorCurtainAndGrab();
+                                wakeDeviceUp();
+                            }, "SamportPowerWake").start();
+                            return;
+                        }
                         sPhysicalOledToggledOff = !sPhysicalOledToggledOff;
                         logAction("POWER", "Physical Power key toggled phone OLED -> " + (sPhysicalOledToggledOff ? "OFF" : "ON"));
                         setPhysicalScreensPowerMode(sPhysicalOledToggledOff ? 0 : 2);
                     }
                 }
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable t) {
+            if (sMirrorCurtainActive) {
+                logAction("INPUT_ERR", "Power reader exited unexpectedly (" + pwrPath + "): " + t);
+            }
+        }
     }
 
     private static void stopPhysicalTouchGrab() {
@@ -1514,26 +1831,44 @@ public final class Fold8DeXDaemon {
 
     private static void stopPhysicalTouchGrabLocked() {
         sMirrorCurtainActive = false;
+        sTouchGrabGeneration = 0L;
         sPhysicalOledToggledOff = false;
+        sCurtainBtnPressed = false;
         for (FileInputStream fis : sGrabbedTouchStreams) {
             try { fis.close(); } catch (Throwable ignored) {}
         }
         sGrabbedTouchStreams.clear();
     }
 
-    private static void readGrabbedTouchLoop(FileInputStream fis, TouchDeviceSpec spec) {
+    private static boolean isInsideDisconnectDownBox(float nx, float ny) {
+        // Strictly inside the red "Ngắt kết nối / Disconnect" pill centered at ny = 0.83,
+        // excluding top status bar (ny < 0.08) and bottom navigation edge swipe zone (ny > 0.94).
+        return (nx >= 0.16f && nx <= 0.84f && ny >= 0.74f && ny <= 0.92f);
+    }
+
+    private static boolean isInsideDisconnectUpBox(float nx, float ny) {
+        return (nx >= 0.12f && nx <= 0.88f && ny >= 0.71f && ny <= 0.95f);
+    }
+
+    private static void readGrabbedTouchLoop(FileInputStream fis, TouchDeviceSpec spec, final long expectedGen) {
         // 64-bit Linux input_event = 24 bytes: [tv_sec:8][tv_usec:8][type:2][code:2][value:4] (Little-Endian)
-        byte[] buf = new byte[24 * 16];
-        int downX = -1;
-        int downY = -1;
-        int curX = -1;
-        int curY = -1;
-        boolean fingerDown = false;
-        boolean haveDownCoords = false;
+        byte[] buf = new byte[24 * 32];
+        final int MAX_SLOTS = 10;
+        TouchSlotState[] slots = new TouchSlotState[MAX_SLOTS];
+        for (int i = 0; i < MAX_SLOTS; i++) {
+            slots[i] = new TouchSlotState();
+        }
+        int curSlot = 0;
+        boolean anyPressedOnBtn = false;
         try {
-            while (sMirrorCurtainActive) {
+            while (sMirrorCurtainActive && sTouchGrabGeneration == expectedGen) {
                 int n = fis.read(buf);
-                if (n < 24) break;
+                if (n < 24) {
+                    if (sMirrorCurtainActive) {
+                        logAction("INPUT_WARN", "Touch reader EOF (" + spec.path + ", n=" + n + ")");
+                    }
+                    break;
+                }
                 int offset = 0;
                 while (offset + 24 <= n) {
                     int type = (buf[offset + 16] & 0xFF) | ((buf[offset + 17] & 0xFF) << 8);
@@ -1545,74 +1880,137 @@ public final class Fold8DeXDaemon {
                     offset += 24;
 
                     if (type == 3) { // EV_ABS
-                        if (code == 0x35) { // ABS_MT_POSITION_X
-                            curX = val;
-                        } else if (code == 0x36) { // ABS_MT_POSITION_Y
-                            curY = val;
+                        if (code == 0x2f) { // ABS_MT_SLOT
+                            if (val >= 0 && val < MAX_SLOTS) {
+                                curSlot = val;
+                            }
+                        } else if (code == 0x35 || code == 0x00) { // ABS_MT_POSITION_X or ABS_X
+                            slots[curSlot].curX = val;
+                        } else if (code == 0x36 || code == 0x01) { // ABS_MT_POSITION_Y or ABS_Y
+                            slots[curSlot].curY = val;
                         } else if (code == 0x39) { // ABS_MT_TRACKING_ID
+                            TouchSlotState st = slots[curSlot];
                             if (val >= 0) {
-                                fingerDown = true;
-                                haveDownCoords = false;
-                                downX = -1;
-                                downY = -1;
-                                // Note: keep curX/curY across taps because Linux evdev Protocol B omits unchanged axes!
-                            } else if (fingerDown) {
-                                fingerDown = false;
-                                if (!haveDownCoords && curX >= 0 && curY >= 0) {
-                                    downX = curX;
-                                    downY = curY;
+                                st.active = true;
+                                st.haveDownCoords = false;
+                                st.pressedDisconnect = false;
+                                st.downX = -1;
+                                st.downY = -1;
+                                st.downTimeMs = SystemClock.uptimeMillis();
+                                // Keep st.curX/st.curY across taps because evdev Protocol B omits unchanged axes
+                            } else if (st.active) {
+                                st.active = false;
+                                if (!st.haveDownCoords && st.curX >= 0 && st.curY >= 0) {
+                                    st.downX = st.curX;
+                                    st.downY = st.curY;
+                                    st.haveDownCoords = true;
                                 }
-                                checkDisconnectButtonTap(downX, downY, curX, curY, spec);
-                                haveDownCoords = false;
+                                st.pressedDisconnect = false;
+                                checkDisconnectButtonTap(curSlot, st.downX, st.downY, st.curX, st.curY, spec, expectedGen);
+                                st.haveDownCoords = false;
                             }
                         }
                     } else if (type == 0 && code == 0) { // EV_SYN SYN_REPORT
-                        if (fingerDown && !haveDownCoords && curX >= 0 && curY >= 0) {
-                            downX = curX;
-                            downY = curY;
-                            haveDownCoords = true;
-                        }
-                    } else if (type == 1 && code == 0x14a) { // EV_KEY BTN_TOUCH
-                        if (val == 1 && !fingerDown) {
-                            fingerDown = true;
-                            haveDownCoords = false;
-                            downX = -1;
-                            downY = -1;
-                        } else if (val == 0 && fingerDown) {
-                            fingerDown = false;
-                            if (!haveDownCoords && curX >= 0 && curY >= 0) {
-                                downX = curX;
-                                downY = curY;
+                        boolean nowPressedBtn = false;
+                        for (int i = 0; i < MAX_SLOTS; i++) {
+                            TouchSlotState st = slots[i];
+                            if (st.active) {
+                                if (!st.haveDownCoords && st.curX >= 0 && st.curY >= 0) {
+                                    st.downX = st.curX;
+                                    st.downY = st.curY;
+                                    st.haveDownCoords = true;
+                                    float dNx = (float) st.downX / (float) spec.maxX;
+                                    float dNy = (float) st.downY / (float) spec.maxY;
+                                    st.pressedDisconnect = !sPhysicalOledToggledOff && isInsideDisconnectDownBox(dNx, dNy);
+                                }
+                                if (st.pressedDisconnect && st.curX >= 0 && st.curY >= 0) {
+                                    float uNx = (float) st.curX / (float) spec.maxX;
+                                    float uNy = (float) st.curY / (float) spec.maxY;
+                                    if (isInsideDisconnectUpBox(uNx, uNy)) {
+                                        nowPressedBtn = true;
+                                    }
+                                }
                             }
-                            checkDisconnectButtonTap(downX, downY, curX, curY, spec);
-                            haveDownCoords = false;
+                        }
+                        if (nowPressedBtn != anyPressedOnBtn) {
+                            anyPressedOnBtn = nowPressedBtn;
+                            setCurtainDisconnectPressed(nowPressedBtn);
+                        }
+                    } else if (type == 1 && code == 0x14a) { // EV_KEY BTN_TOUCH (single-touch fallback)
+                        TouchSlotState st = slots[0];
+                        if (val == 1 && !st.active) {
+                            st.active = true;
+                            st.haveDownCoords = false;
+                            st.pressedDisconnect = false;
+                            st.downX = -1;
+                            st.downY = -1;
+                            st.downTimeMs = SystemClock.uptimeMillis();
+                        } else if (val == 0) {
+                            boolean anyReleased = false;
+                            for (int i = 0; i < MAX_SLOTS; i++) {
+                                TouchSlotState s = slots[i];
+                                if (s.active) {
+                                    s.active = false;
+                                    s.pressedDisconnect = false;
+                                    if (!s.haveDownCoords && s.curX >= 0 && s.curY >= 0) {
+                                        s.downX = s.curX;
+                                        s.downY = s.curY;
+                                        s.haveDownCoords = true;
+                                    }
+                                    checkDisconnectButtonTap(i, s.downX, s.downY, s.curX, s.curY, spec, expectedGen);
+                                    s.haveDownCoords = false;
+                                    anyReleased = true;
+                                }
+                            }
+                            if (anyReleased && anyPressedOnBtn) {
+                                anyPressedOnBtn = false;
+                                setCurtainDisconnectPressed(false);
+                            }
                         }
                     }
                 }
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable t) {
+            if (sMirrorCurtainActive) {
+                logAction("INPUT_ERR", "Touch reader exited unexpectedly (" + spec.path + "): " + t);
+            }
+        } finally {
+            setCurtainDisconnectPressed(false);
+        }
     }
 
-    private static void checkDisconnectButtonTap(int downX, int downY, int upX, int upY, TouchDeviceSpec spec) {
-        if (!sMirrorCurtainActive || sPhysicalOledToggledOff) return;
+    private static void checkDisconnectButtonTap(int slot, int downX, int downY, int upX, int upY, TouchDeviceSpec spec, final long expectedGen) {
+        if (!sMirrorCurtainActive) return;
         if (downX < 0 || downY < 0 || upX < 0 || upY < 0) return;
-        // SurfaceControl curtain is always drawn in native portrait panel orientation,
-        // matching raw hardware touchscreen panel coordinates directly (0..maxX, 0..maxY).
+
         float dNx = (float) downX / (float) spec.maxX;
         float dNy = (float) downY / (float) spec.maxY;
         float uNx = (float) upX / (float) spec.maxX;
         float uNy = (float) upY / (float) spec.maxY;
-
-        // Require a deliberate TAP strictly inside the red Disconnect pill button (ny centered at 0.83).
-        // Swipes (such as swiping up from the bottom edge ny > 0.92) are completely ignored!
         float travel = (float) Math.hypot(uNx - dNx, uNy - dNy);
-        boolean downInside = (dNx >= 0.22f && dNx <= 0.78f && dNy >= 0.77f && dNy <= 0.89f);
-        boolean upInside   = (uNx >= 0.20f && uNx <= 0.80f && uNy >= 0.75f && uNy <= 0.91f);
-        if (downInside && upInside && travel < 0.06f) {
-            logAction("CURTAIN", "User tapped Disconnect pill on phone status curtain");
+
+        if (sPhysicalOledToggledOff) {
+            logAction("CURTAIN_TOUCH", "Ignored tap while OLED toggled off (dev=" + spec.name
+                    + ", slot=" + slot + ", pos=" + String.format(java.util.Locale.US, "%.2f,%.2f", uNx, uNy) + ")");
+            return;
+        }
+
+        boolean downInside = isInsideDisconnectDownBox(dNx, dNy);
+        boolean upInside   = isInsideDisconnectUpBox(uNx, uNy);
+        boolean hit = downInside && upInside && travel < 0.14f;
+        logAction("CURTAIN_TOUCH", "dev=" + spec.name + " slot=" + slot
+                + " down=(" + String.format(java.util.Locale.US, "%.2f,%.2f", dNx, dNy) + ")"
+                + " up=(" + String.format(java.util.Locale.US, "%.2f,%.2f", uNx, uNy) + ")"
+                + " travel=" + String.format(java.util.Locale.US, "%.3f", travel)
+                + " hit=" + hit);
+
+        if (hit) {
+            logAction("CURTAIN", "User tapped Disconnect pill on phone status curtain (gen=" + expectedGen + ")");
             new Thread(() -> {
-                handleCommand("STOP_WFD_DEX");
-                sendLocalApkUdp("PHONE_OVERLAY_DISCONNECT");
+                String res = stopWfdSessionInternal(expectedGen, "CURTAIN_DISCONNECT_TAP");
+                if (!"OK:STALE_IGNORED".equals(res)) {
+                    sendLocalApkUdp("PHONE_CURTAIN_STOPPED");
+                }
             }, "SamportOverlayDisconnect").start();
         }
     }
@@ -1851,15 +2249,27 @@ public final class Fold8DeXDaemon {
                     cachedH = dim[2];
                     lastDisplayRefreshMs = now;
                 }
-                float clampedX = Math.max(0.0f, Math.min(1.0f, nx)) * cachedW;
-                float clampedY = Math.max(0.0f, Math.min(1.0f, ny)) * cachedH;
+                // Clamp strictly inside [0 .. W-1] x [0 .. H-1] because Android Region::contains() is right/bottom exclusive;
+                // hitting x == cachedW or y == cachedH falls through to ActivityRecordInputSink (NO_INPUT_CHANNEL).
+                float clampedX = Math.max(0.0f, Math.min((float) Math.max(1, cachedW - 1), nx * cachedW));
+                float clampedY = Math.max(0.0f, Math.min((float) Math.max(1, cachedH - 1), ny * cachedH));
 
                 if (type == 1) {
-                    injectMouseHoverOnDisplay(cachedDisplayId, clampedX, clampedY);
+                    // Only inject desktop hover (ACTION_HOVER_MOVE) on DeX external displays (displayId > 0);
+                    // on Display 0 (Phone Mirror), 60Hz mouse hover collides with touch UIBC (HOVER_ENTER/EXIT churn).
+                    if (cachedDisplayId > 0) {
+                        injectMouseHoverOnDisplay(cachedDisplayId, clampedX, clampedY);
+                    }
                 } else if (type == 2) {
+                    pokeUserActivityThrottled(true);
                     injectMouseScrollOnDisplay(cachedDisplayId, clampedX, clampedY, vx, vy);
                 } else if (type == 3) {
+                    pokeUserActivityThrottled(true);
                     injectRightClickOnDisplay(cachedDisplayId, clampedX, clampedY);
+                } else if (type == 4) {
+                    // Explicit user-activity heartbeat sent by Desktop on real click/drag/key in Mirror mode:
+                    // resets Android's inactivity sleep timer while actively used (respecting Keyguard & Device Admin).
+                    pokeUserActivityThrottled(true);
                 }
             }
         } catch (Throwable ignored) {}
@@ -1883,10 +2293,12 @@ public final class Fold8DeXDaemon {
             coords[0].pressure = 0.0f;
             coords[0].size = 0.0f;
 
-            // InputDevice.SOURCE_MOUSE = 8194 (0x2002)
+            // InputDevice.SOURCE_MOUSE = 8194 (0x2002); tag Display 0 with MOTION_FLAG_FROM_WFD so Samsung
+            // InputDispatcher skips INTERNAL_PRESENTATION_ONLY overlays (like BlackScreenView).
+            int flags = (displayId == 0) ? MOTION_FLAG_FROM_WFD : 0;
             MotionEvent ev = MotionEvent.obtain(
                     now, now, MotionEvent.ACTION_HOVER_MOVE, 1, props, coords,
-                    0, 0, 1.0f, 1.0f, 0, 0, 8194, 0
+                    0, 0, 1.0f, 1.0f, 0, 0, 8194, flags
             );
             if (sKeyEventSetDisplayIdMethod != null) {
                 sKeyEventSetDisplayIdMethod.invoke(ev, displayId);
@@ -1918,10 +2330,10 @@ public final class Fold8DeXDaemon {
             coords[0].setAxisValue(MotionEvent.AXIS_HSCROLL, hscroll);
             coords[0].setAxisValue(MotionEvent.AXIS_VSCROLL, vscroll);
 
-            // InputDevice.SOURCE_MOUSE = 8194 (0x2002)
+            int flags = (displayId == 0) ? MOTION_FLAG_FROM_WFD : 0;
             MotionEvent ev = MotionEvent.obtain(
                     now, now, MotionEvent.ACTION_SCROLL, 1, props, coords,
-                    0, 0, 1.0f, 1.0f, 0, 0, 8194, 0
+                    0, 0, 1.0f, 1.0f, 0, 0, 8194, flags
             );
             if (sKeyEventSetDisplayIdMethod != null) {
                 sKeyEventSetDisplayIdMethod.invoke(ev, displayId);
@@ -1953,6 +2365,7 @@ public final class Fold8DeXDaemon {
 
             // Source 12290 = SOURCE_MOUSE (8194) | SOURCE_TOUCHSCREEN (4098), matching Samsung DeXMode.java
             int source = 12290;
+            int flags = (displayId == 0) ? MOTION_FLAG_FROM_WFD : 0;
             int[][] steps = new int[][] {
                 { MotionEvent.ACTION_DOWN, MotionEvent.BUTTON_SECONDARY },
                 { MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.BUTTON_SECONDARY },
@@ -1962,7 +2375,7 @@ public final class Fold8DeXDaemon {
             for (int i = 0; i < steps.length; i++) {
                 MotionEvent ev = MotionEvent.obtain(
                         downTime, downTime + i, steps[i][0], 1, props, coords,
-                        0, steps[i][1], 1.0f, 1.0f, 0, 0, source, 0
+                        0, steps[i][1], 1.0f, 1.0f, 0, 0, source, flags
                 );
                 if (sKeyEventSetDisplayIdMethod != null) {
                     sKeyEventSetDisplayIdMethod.invoke(ev, displayId);
@@ -2505,6 +2918,48 @@ public final class Fold8DeXDaemon {
         }
     }
 
+    private static boolean isDeviceInteractive() {
+        if (sPowerManagerService != null && sIsInteractiveMethod != null) {
+            try {
+                Object res = sIsInteractiveMethod.invoke(sPowerManagerService);
+                if (res instanceof Boolean) {
+                    return (Boolean) res;
+                }
+            } catch (Throwable ignored) {}
+        }
+        try {
+            String out = runShell("dumpsys power 2>/dev/null | grep -m1 'mWakefulness='");
+            return out != null && out.contains("Awake");
+        } catch (Throwable ignored) {}
+        return true;
+    }
+
+    private static void wakeDeviceUp() {
+        runShell("input keyevent 224 >/dev/null 2>&1");
+    }
+
+    private static void pokeUserActivityThrottled(boolean wakeIfDozingUnlocked) {
+        if (sActiveWfdMode != 0) return;
+        long now = SystemClock.uptimeMillis();
+        if (now - sLastUserActivityPokeMs < 8000L) return;
+        sLastUserActivityPokeMs = now;
+        if (wakeIfDozingUnlocked && !isDeviceInteractive()) {
+            // Wake screen natively (NEVER dismisses Keyguard! If Keyguard is locked, user sees real Android Lockscreen)
+            logAction("POWER", "Desktop input while phone Dozing -> waking display natively (keyguard=" + isAndroidKeyguardLocked() + ")");
+            wakeDeviceUp();
+            return;
+        }
+        if (sPowerManagerService != null && sUserActivityMethod != null) {
+            try {
+                if (sUserActivityArity == 4) {
+                    sUserActivityMethod.invoke(sPowerManagerService, 0, now, 0, 0);
+                } else if (sUserActivityArity == 3) {
+                    sUserActivityMethod.invoke(sPowerManagerService, now, 0, 0);
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
     private static boolean isAndroidKeyguardLocked() {
         if (sWindowManagerService != null && sIsKeyguardLockedMethod != null) {
             try {
@@ -2522,22 +2977,51 @@ public final class Fold8DeXDaemon {
     }
 
     /**
-     * Watches Android OS's real Lockscreen (Keyguard) via zero-fork IWindowManager.isKeyguardLocked().
-     * While Android OS is locked, the user unlocks natively with Fingerprint / Face / PIN / Passcode.
-     * The instant Android OS unlocks, immediately raises SamportMirrorCurtain + physical touch grab.
+     * Continuous Mirror Lifecycle Watcher (runs for the ENTIRE Mirror session expectedGen):
+     * - Watches Android OS's real wakefulness (IPowerManager.isInteractive()) and Lockscreen
+     *   (IWindowManager.isKeyguardLocked()) via zero-fork Binder reflection every 250ms.
+     * - Whenever Android sleeps, enters AOD/Dozing, or locks (timeout, Device Admin policy, etc.):
+     *   IMMEDIATELY releases EVIOCGRAB (touch + Power key), StatusBar disable, and SurfaceControl curtain
+     *   so the user can always wake & unlock natively with Power / Fingerprint / Face / PIN!
+     * - Whenever Android is awake & unlocked again: raises the curtain & input isolation,
+     *   and automatically resizes the curtain if the user folds/unfolds Display 0 mid-session.
      */
-    private static void scheduleCurtainAfterAndroidUnlock(final long expectedGen) {
+    private static void startMirrorLifecycleWatcher(final long expectedGen) {
         Thread t = new Thread(() -> {
-            while (sWfdSessionGeneration == expectedGen) {
+            logAction("MIRROR_STATE", "Started continuous Mirror lifecycle watcher (gen=" + expectedGen + ")");
+            boolean lastDeferred = !sMirrorCurtainActive;
+            while (sWfdSessionGeneration == expectedGen && sActiveWfdMode == 0) {
                 try { Thread.sleep(250); } catch (InterruptedException ignored) {}
-                if (sWfdSessionGeneration != expectedGen) return;
-                if (!isAndroidKeyguardLocked()) {
-                    logAction("AUTH", "Android OS unlocked natively -> activating remote status curtain");
-                    saveAndDimPhoneBrightness();
-                    return;
+                if (sWfdSessionGeneration != expectedGen || sActiveWfdMode != 0) return;
+
+                boolean awake = isDeviceInteractive();
+                boolean locked = isAndroidKeyguardLocked();
+                if (!awake || locked) {
+                    if (sMirrorCurtainActive || sCurtainSurfaceControl != null || !lastDeferred) {
+                        lastDeferred = true;
+                        logAction("MIRROR_STATE", "Android sleeping/locked (awake=" + awake + ", locked=" + locked
+                                + ", gen=" + expectedGen + ") -> releasing curtain & EVIOCGRAB for native wake/unlock");
+                        deactivateMirrorCurtainAndGrab();
+                    }
+                } else {
+                    if (!sMirrorCurtainActive || sCurtainSurfaceControl == null) {
+                        lastDeferred = false;
+                        logAction("MIRROR_STATE", "Android awake & unlocked (gen=" + expectedGen
+                                + ") -> raising remote status curtain & input isolation");
+                        activateMirrorCurtainAndGrab(expectedGen);
+                    } else {
+                        // Detect fold / unfold panel dimension changes while Mirror curtain is active
+                        int[] dims = getCurrentPanelDimensions();
+                        if (dims[0] > 0 && dims[1] > 0 && (dims[0] != sCurtainWidth || dims[1] != sCurtainHeight)) {
+                            logAction("CURTAIN", "Display 0 panel size changed (" + sCurtainWidth + "x" + sCurtainHeight
+                                    + " -> " + dims[0] + "x" + dims[1] + ") -> resizing curtain");
+                            showSurfaceControlMirrorCurtain();
+                        }
+                    }
                 }
             }
-        }, "SamportKeyguardWatcher");
+            logAction("MIRROR_STATE", "Mirror lifecycle watcher stopped (gen=" + expectedGen + ")");
+        }, "SamportMirrorLifecycle-" + expectedGen);
         t.setDaemon(true);
         t.start();
     }

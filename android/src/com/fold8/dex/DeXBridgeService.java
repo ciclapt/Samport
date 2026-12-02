@@ -181,6 +181,24 @@ public final class DeXBridgeService extends Service {
             return;
         }
 
+        if (msg.startsWith("MAC_REQUEST_BOOTSTRAP")) {
+            DeXController.logPhoneAction("BOOTSTRAP", "Computer requested passive wireless daemon bootstrap (" + senderIP + ")");
+            if (DeXController.isLocalDaemonAlive()) {
+                DeXController.syncRemoteConfigToDaemonSync(this);
+                sendReply(sock, pkt, "OK:DAEMON_ALREADY_ALIVE:" + phoneIP);
+                return;
+            }
+            String bootRes = DeXController.openWirelessBootstrapIfPermitted(this);
+            sendReply(sock, pkt, bootRes);
+            return;
+        }
+
+        if (msg.startsWith("MAC_SYNC_CONFIG")) {
+            boolean synced = DeXController.syncRemoteConfigToDaemonSync(this);
+            sendReply(sock, pkt, (synced ? "OK:SYNCED:" : "ERR:SYNC_FAILED:") + (ready ? 1 : 0) + ":" + selectedMode);
+            return;
+        }
+
         if (msg.startsWith("MAC_REQUEST_START")) {
             if (!ready) {
                 DeXController.logPhoneAction("CONNECT", "Rejected UDP start from " + senderIP + ": phone not Ready");
@@ -188,8 +206,8 @@ public final class DeXBridgeService extends Service {
                 return;
             }
             // Computer drives the connection directly via TCP :7240 START_WFD_DEX so Mirror auth is enforced.
-            DeXController.syncRemoteConfigToDaemon(this);
-            sendReply(sock, pkt, "ACK:READY:" + selectedMode);
+            boolean synced = DeXController.syncRemoteConfigToDaemonSync(this);
+            sendReply(sock, pkt, synced ? ("ACK:READY:" + selectedMode) : "ERR:DAEMON_UNREACHABLE");
             return;
         }
 
@@ -213,6 +231,18 @@ public final class DeXBridgeService extends Service {
             final int h = (p.length >= 3) ? parseIntSafe(p[2], 1972) : 1972;
             new Thread(() -> renderAndUploadCurtainPng(w, h), "SamportRenderCurtain").start();
             sendReply(sock, pkt, "OK:RENDERING");
+            return;
+        }
+
+        if (msg.equals("PHONE_CURTAIN_STOPPED")) {
+            // Fold8DeXDaemon already stopped the exact session generation; only update APK UI & notify Mac (no duplicate STOP_WFD_DEX!).
+            DeXController.setDeXMarkedActive(this, false);
+            new Thread(() -> {
+                DeXController.sendUdpToMac(getApplicationContext(), "FOLD8_WFD_STOPPED");
+            }, "SamportCurtainNotifyMac").start();
+            startForegroundWithNotif(buildNotifText());
+            notifyTileUpdate(this);
+            sendReply(sock, pkt, "OK:NOTIFIED");
             return;
         }
 

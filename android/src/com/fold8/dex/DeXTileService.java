@@ -18,10 +18,9 @@ public final class DeXTileService extends TileService {
         int mode = DeXController.getSelectedWfdMode(this);
         String modeLabel = (mode == 0) ? "Mirror" : "DeX";
         if (!currentlyReady) {
-            DeXController.setRemoteReady(this, true);
-            DeXBridgeService.startIfEnabled(this);
-            DeXController.syncRemoteConfigToDaemon(this);
-            DeXController.logPhoneAction("TILE", "QS Tile tapped -> Phone READY (" + modeLabel + ")");
+            DeXController.ensureDaemonAndMarkReadyAsync(this, (ok, needsUsb, msg) -> {
+                updateTileState();
+            });
         } else {
             DeXController.setRemoteReady(this, false);
             DeXController.setDeXMarkedActive(this, false);

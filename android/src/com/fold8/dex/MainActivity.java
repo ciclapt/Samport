@@ -28,11 +28,15 @@ public final class MainActivity extends Activity {
     private TextView tabDeX;
     private TextView tabMirror;
     private Button btnStartStop;
+    private volatile boolean isPreparing = false;
+    private volatile boolean daemonVerifiedAlive = false;
+    private volatile String lastErrorMessage = "";
+    private volatile int activeSessionMode = -1;
 
     private final BroadcastReceiver stateReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            refreshUiState();
+            verifyDaemonAndRefreshAsync();
         }
     };
 
@@ -42,7 +46,7 @@ public final class MainActivity extends Activity {
         DeXController.setRemoteWakeEnabled(this, true);
         buildUi();
         DeXBridgeService.startIfEnabled(this);
-        DeXController.syncRemoteConfigToDaemon(this);
+        verifyDaemonAndRefreshAsync();
         DeXController.logPhoneAction("UI", "MainActivity opened (ready="
                 + DeXController.isRemoteReady(this) + ", mode="
                 + (DeXController.getSelectedWfdMode(this) == 0 ? "Mirror" : "DeX") + ")");
@@ -57,7 +61,7 @@ public final class MainActivity extends Activity {
         } else {
             registerReceiver(stateReceiver, filter);
         }
-        DeXController.syncRemoteConfigToDaemon(this);
+        verifyDaemonAndRefreshAsync();
         refreshUiState();
     }
 
@@ -161,7 +165,33 @@ public final class MainActivity extends Activity {
         setContentView(root);
     }
 
+    private void verifyDaemonAndRefreshAsync() {
+        new Thread(() -> {
+            String resp = DeXController.sendLocalDaemonCommand("GET_REMOTE_CONFIG", 800);
+            if (resp != null && resp.startsWith("REMOTE_CONFIG:")) {
+                daemonVerifiedAlive = true;
+                lastErrorMessage = "";
+                String[] parts = resp.substring("REMOTE_CONFIG:".length()).trim().split(":");
+                if (parts.length >= 4 && "1".equals(parts[2].trim())) {
+                    activeSessionMode = "0".equals(parts[3].trim()) ? 0 : 2;
+                    DeXController.setDeXMarkedActive(getApplicationContext(), true);
+                } else {
+                    activeSessionMode = -1;
+                    DeXController.setDeXMarkedActive(getApplicationContext(), false);
+                }
+                // Keep daemon aligned with saved APK Ready + Mode if daemon just restarted
+                DeXController.syncRemoteConfigToDaemonSync(getApplicationContext());
+            } else {
+                daemonVerifiedAlive = false;
+                activeSessionMode = -1;
+                DeXController.setDeXMarkedActive(getApplicationContext(), false);
+            }
+            refreshUiState();
+        }, "SamportVerifyDaemon").start();
+    }
+
     private void onModeSelected(int mode) {
+        if (isPreparing || DeXController.isDeXMarkedActive(this)) return;
         int current = DeXController.getSelectedWfdMode(this);
         if (current == mode) return;
         DeXController.setSelectedWfdMode(this, mode);
@@ -174,39 +204,56 @@ public final class MainActivity extends Activity {
     }
 
     private void onStartStopClicked() {
-        boolean currentlyReady = DeXController.isRemoteReady(this);
+        if (isPreparing) return;
+        boolean currentlyReady = DeXController.isRemoteReady(this) && daemonVerifiedAlive;
         int mode = DeXController.getSelectedWfdMode(this);
-        String modeName = (mode == 0) ? "Mirror" : "DeX";
 
         if (!currentlyReady) {
-            // Mark phone READY to accept incoming connection from computer (NEVER initiates remote itself)
-            DeXController.setRemoteReady(this, true);
-            DeXBridgeService.startIfEnabled(this);
-            DeXController.syncRemoteConfigToDaemon(this);
-            DeXController.logPhoneAction("READY", "User tapped Start -> Phone READY for remote (" + modeName + ")");
+            isPreparing = true;
+            lastErrorMessage = "";
+            refreshUiState();
+            DeXController.ensureDaemonAndMarkReadyAsync(this, (readyVerified, needsUsbSetup, message) -> {
+                isPreparing = false;
+                daemonVerifiedAlive = readyVerified;
+                lastErrorMessage = readyVerified ? "" : message;
+                refreshUiState();
+            });
         } else {
             // Stop being ready + terminate any active remote session cleanly
             DeXController.setRemoteReady(this, false);
             DeXController.setDeXMarkedActive(this, false);
+            activeSessionMode = -1;
+            lastErrorMessage = "";
             DeXController.logPhoneAction("READY", "User tapped Stop -> Phone NOT READY (stopping any active session)");
             new Thread(() -> {
                 DeXController.sendLocalDaemonCommand("SET_REMOTE_CONFIG:0:" + mode, 1200);
                 DeXController.sendLocalDaemonCommand("STOP_WFD_DEX", 2500);
                 DeXController.sendUdpToMac(getApplicationContext(), "FOLD8_WFD_STOPPED");
             }, "SamportStopReady").start();
+            DeXBridgeService.notifyTileUpdate(this);
+            refreshUiState();
         }
-        DeXBridgeService.notifyTileUpdate(this);
-        refreshUiState();
     }
 
     private void refreshUiState() {
-        final boolean ready = DeXController.isRemoteReady(this);
-        final boolean active = DeXController.isDeXMarkedActive(this);
+        final boolean savedReady = DeXController.isRemoteReady(this);
+        final boolean alive = daemonVerifiedAlive;
+        final boolean effectiveReady = savedReady && alive;
+        final boolean active = DeXController.isDeXMarkedActive(this) && alive;
+        final boolean preparing = isPreparing;
+        final String errMsg = lastErrorMessage;
         final int wfdMode = DeXController.getSelectedWfdMode(this);
-        final String modeLabel = (wfdMode == 0) ? "Mirror" : "DeX";
+        final int liveMode = (active && activeSessionMode >= 0) ? activeSessionMode : wfdMode;
+        final String modeLabel = (liveMode == 0) ? "Mirror" : "DeX";
         runOnUiThread(() -> {
-            btnStartStop.setEnabled(true);
-            if (wfdMode == 2) {
+            btnStartStop.setEnabled(!preparing);
+            boolean modeLocked = preparing || active;
+            tabDeX.setEnabled(!modeLocked);
+            tabMirror.setEnabled(!modeLocked);
+            tabDeX.setAlpha(modeLocked ? 0.55f : 1.0f);
+            tabMirror.setAlpha(modeLocked ? 0.55f : 1.0f);
+
+            if (liveMode == 2) {
                 tabDeX.setTextColor(Color.WHITE);
                 tabDeX.setBackground(roundedBg(Color.parseColor("#2563EB"), 17));
                 tabMirror.setTextColor(Color.parseColor("#8B949E"));
@@ -218,20 +265,37 @@ public final class MainActivity extends Activity {
                 tabDeX.setBackground(null);
             }
 
-            if (active && ready) {
+            if (preparing) {
+                tvStatus.setText(DeXController.tr("Đang chuẩn bị dịch vụ...", "Preparing service..."));
+                tvStatus.setTextColor(Color.parseColor("#F59E0B"));
+                btnStartStop.setText(DeXController.tr("Đang kết nối...", "Starting..."));
+                btnStartStop.setBackground(roundedBg(Color.parseColor("#334155"), 28));
+            } else if (active && effectiveReady) {
                 tvStatus.setText(DeXController.tr(
                         "Đang được điều khiển từ xa (" + modeLabel + ")",
                         "Remote session active (" + modeLabel + ")"));
                 tvStatus.setTextColor(Color.parseColor("#3FB950"));
                 btnStartStop.setText(DeXController.tr("Dừng", "Stop"));
                 btnStartStop.setBackground(roundedBg(Color.parseColor("#DA3633"), 28));
-            } else if (ready) {
+            } else if (effectiveReady) {
                 tvStatus.setText(DeXController.tr(
                         "Sẵn sàng kết nối (" + modeLabel + ")",
                         "Ready for connection (" + modeLabel + ")"));
                 tvStatus.setTextColor(Color.parseColor("#38BDF8"));
                 btnStartStop.setText(DeXController.tr("Dừng", "Stop"));
                 btnStartStop.setBackground(roundedBg(Color.parseColor("#DA3633"), 28));
+            } else if (!errMsg.isEmpty()) {
+                tvStatus.setText(errMsg);
+                tvStatus.setTextColor(Color.parseColor("#F59E0B"));
+                btnStartStop.setText(DeXController.tr("Thử lại", "Retry"));
+                btnStartStop.setBackground(roundedBg(Color.parseColor("#2563EB"), 28));
+            } else if (savedReady && !alive) {
+                tvStatus.setText(DeXController.tr(
+                        "Dịch vụ nền chưa chạy — bấm Bắt đầu để khởi động lại hoặc cắm cáp USB 1 lần",
+                        "Phone service offline — tap Start to recover or connect USB once"));
+                tvStatus.setTextColor(Color.parseColor("#F59E0B"));
+                btnStartStop.setText(DeXController.tr("Bắt đầu", "Start"));
+                btnStartStop.setBackground(roundedBg(Color.parseColor("#2563EB"), 28));
             } else {
                 tvStatus.setText(DeXController.tr("Chưa sẵn sàng", "Not Ready"));
                 tvStatus.setTextColor(Color.parseColor("#8B949E"));

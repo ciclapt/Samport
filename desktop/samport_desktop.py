@@ -1216,7 +1216,7 @@ class DeXInteractiveWidget(QWidget):
 class BridgeSignals(QObject):
     video_frame = Signal(QImage)
     audio_pcm = Signal(bytes)
-    session_ended = Signal()
+    session_ended = Signal(object)
     udp_trigger = Signal(str)
     status_updated = Signal()
     continuity_updated = Signal()
@@ -1224,6 +1224,7 @@ class BridgeSignals(QObject):
     incoming_handoff = Signal(str)
     incoming_call = Signal(str)
     toast_message = Signal(str, str)
+    ui_dispatch = Signal(object)
 
 
 class SamportMainWindow(QMainWindow):
@@ -1240,6 +1241,11 @@ class SamportMainWindow(QMainWindow):
         self.signals.incoming_handoff.connect(self._process_incoming_handoff_url)
         self.signals.incoming_call.connect(self._present_incoming_call_dialog)
         self.signals.toast_message.connect(self._show_tray_toast)
+        self.signals.ui_dispatch.connect(self._run_on_ui)
+        self._is_connecting = False
+        self._connect_gen = 0
+        self._last_udp_discovery_ts = 0.0
+        self._daemon_recovery_lock = threading.Lock()
 
         self.wfd_session: Optional[WFDSinkSession] = None
         self.display_win: Optional[QMainWindow] = None
@@ -1460,64 +1466,153 @@ class SamportMainWindow(QMainWindow):
             if tok:
                 threading.Thread(target=lambda: self.send_daemon_cmd_sync(f"CANCEL_AUTH:{tok}"), daemon=True).start()
             self._update_toggle_ui()
+        if getattr(self, "_is_connecting", False):
+            self._is_connecting = False
+            self._connect_gen += 1
+            samport_log("CONNECT", "User cancelled pending connection on PC")
+            self._update_toggle_ui()
         elif self.wfd_session is not None:
             self._stop_session()
         else:
             self._start_session()
 
+    def _run_on_ui(self, fn) -> None:
+        try:
+            if callable(fn):
+                fn()
+        except Exception as exc:
+            samport_log("UI_ERR", f"UI dispatch error: {exc}")
+
     def _start_session(self) -> None:
+        if self._is_connecting:
+            return
         self.user_initiated_stop = False
         self.auth_cancel_flag = False
-        samport_log("CONNECT", "User clicked Connect on PC")
+        self._is_connecting = True
+        self._connect_gen += 1
+        my_gen = self._connect_gen
+        samport_log("CONNECT", f"User clicked Connect on PC (gen={my_gen})")
         self.status_lbl.setText(tr("Đang kiểm tra trạng thái điện thoại...", "Checking phone status..."))
+        self.btn_toggle.setText(tr("Hủy", "Cancel"))
 
         def worker():
-            usb_serial = detect_physical_usb_serial()
-            use_wifi = not bool(usb_serial)
-            target_ip = self.active_wifi_ip or ""
-            if usb_serial:
-                self.active_serial = usb_serial
-                run_adb(["forward", "tcp:7240", "tcp:7240"], usb_serial)
-            elif not target_ip:
-                samport_log("CONNECT", "Phone not found on USB or Wi-Fi")
-                QTimer.singleShot(0, lambda: self.status_lbl.setText(tr("Không tìm thấy điện thoại", "Phone not found")))
-                return
+            try:
+                usb_serial = detect_physical_usb_serial()
+                use_wifi = not bool(usb_serial)
+                target_ip = self.active_wifi_ip or ""
+                probe_daemon_alive = True
 
-            host = target_ip if use_wifi else "127.0.0.1"
-            cfg = self.send_daemon_cmd_sync("GET_REMOTE_CONFIG") or ""
-            if not cfg.startswith("REMOTE_CONFIG:"):
-                samport_log("CONNECT", f"Phone daemon unreachable ({host}:7240)")
-                QTimer.singleShot(0, lambda: self.status_lbl.setText(tr("Không kết nối được điện thoại", "Cannot reach phone")))
-                return
-            parts = cfg[len("REMOTE_CONFIG:"):].split(":")
-            ready = len(parts) >= 1 and parts[0].strip() == "1"
-            mode = 0 if (len(parts) >= 2 and parts[1].strip() == "0") else 2
-            self.phone_remote_ready = ready
-            self.phone_preferred_mode = mode
-            self.selected_wfd_mode = mode
+                if usb_serial:
+                    self.active_serial = usb_serial
+                    run_adb(["forward", "tcp:7240", "tcp:7240"], usb_serial)
+                else:
+                    probe = self.probe_phone_apk_over_udp()
+                    if probe is not None:
+                        target_ip = probe["ip"]
+                        probe_daemon_alive = probe["daemon_alive"]
+                        if target_ip:
+                            self.active_wifi_ip = target_ip
+                        self.phone_remote_ready = probe["ready"]
+                        self.phone_preferred_mode = probe["mode"]
+                    if not target_ip:
+                        samport_log("CONNECT", "Phone not found on USB or Wi-Fi")
+                        def _not_found():
+                            if self._connect_gen != my_gen:
+                                return
+                            self._is_connecting = False
+                            self._update_toggle_ui()
+                            self.status_lbl.setText(tr("Không tìm thấy điện thoại", "Phone not found"))
+                        self.signals.ui_dispatch.emit(_not_found)
+                        return
 
-            if not ready:
-                samport_log("CONNECT", "Blocked: phone is NOT Ready")
-                QTimer.singleShot(0, lambda: (
-                    self._update_toggle_ui(),
-                    self.status_lbl.setText(tr("Hãy mở Samport trên điện thoại và bấm Bắt đầu", "Open Samport on phone and tap Start")),
-                ))
-                return
+                if self._connect_gen != my_gen or not self._is_connecting:
+                    return
+                host = target_ip if use_wifi else "127.0.0.1"
+                cfg = ""
+                if (not use_wifi) or probe_daemon_alive:
+                    for attempt in range(3):
+                        resp = self.send_daemon_cmd_to_host(host, "GET_REMOTE_CONFIG") or ""
+                        if resp.startswith("REMOTE_CONFIG:"):
+                            cfg = resp
+                            break
+                        if attempt < 2:
+                            time.sleep(0.25)
 
-            # Launch DeX or Mirror directly; Android OS natively handles Lockscreen (fingerprint / passcode)
-            # and Fold8DeXDaemon automatically shows the remote status curtain as soon as Android OS unlocks!
-            mode_label = "Mirror" if mode == 0 else "DeX"
-            samport_log("CONNECT", f"Phone Ready in {mode_label} mode -> opening {mode_label} ({'Wi-Fi' if use_wifi else 'USB'})")
-            QTimer.singleShot(0, lambda: (
-                self._open_display_window(use_wifi_lan=use_wifi, phone_ip=host, already_triggered=False),
-                self._update_toggle_ui(),
-            ))
-            return
+                if not cfg.startswith("REMOTE_CONFIG:"):
+                    if self._connect_gen != my_gen or not self._is_connecting:
+                        return
+                    self.signals.ui_dispatch.emit(
+                        lambda: self.status_lbl.setText(tr("Đang khởi động lại dịch vụ điện thoại...", "Recovering phone service..."))
+                    )
+                    if self._recover_phone_daemon_if_needed(use_wifi, usb_serial, target_ip):
+                        for attempt in range(5):
+                            resp = self.send_daemon_cmd_to_host(host, "GET_REMOTE_CONFIG") or ""
+                            if resp.startswith("REMOTE_CONFIG:"):
+                                cfg = resp
+                                break
+                            if attempt < 4:
+                                time.sleep(0.25)
+
+                if self._connect_gen != my_gen or not self._is_connecting:
+                    return
+                if not cfg.startswith("REMOTE_CONFIG:"):
+                    samport_log("CONNECT", f"Phone daemon unreachable ({host}:7240)")
+                    def _unreach():
+                        if self._connect_gen != my_gen:
+                            return
+                        self._is_connecting = False
+                        self._update_toggle_ui()
+                        self.status_lbl.setText(
+                            tr("Dịch vụ điện thoại chưa chạy — cắm cáp USB 1 lần", "Phone service offline — connect USB once")
+                            if use_wifi
+                            else tr("Không kết nối được điện thoại", "Cannot reach phone")
+                        )
+                    self.signals.ui_dispatch.emit(_unreach)
+                    return
+
+                parts = cfg[len("REMOTE_CONFIG:"):].split(":")
+                ready = len(parts) >= 1 and parts[0].strip() == "1"
+                mode = 0 if (len(parts) >= 2 and parts[1].strip() == "0") else 2
+                self.phone_remote_ready = ready
+                self.phone_preferred_mode = mode
+                self.selected_wfd_mode = mode
+
+                if not ready:
+                    samport_log("CONNECT", "Blocked: phone is NOT Ready")
+                    def _not_ready():
+                        if self._connect_gen != my_gen:
+                            return
+                        self._is_connecting = False
+                        self._update_toggle_ui()
+                        self.status_lbl.setText(tr("Hãy mở Samport trên điện thoại và bấm Bắt đầu", "Open Samport on phone and tap Start"))
+                    self.signals.ui_dispatch.emit(_not_ready)
+                    return
+
+                mode_label = "Mirror" if mode == 0 else "DeX"
+                samport_log("CONNECT", f"Phone Ready in {mode_label} mode -> opening {mode_label} ({'Wi-Fi' if use_wifi else 'USB'})")
+                def _open():
+                    if self._connect_gen != my_gen or not self._is_connecting:
+                        return
+                    self._is_connecting = False
+                    self._open_display_window(use_wifi_lan=use_wifi, phone_ip=host, already_triggered=False)
+                    self._update_toggle_ui()
+                self.signals.ui_dispatch.emit(_open)
+            except Exception as exc:
+                samport_log("CONNECT_ERR", f"Connect worker error: {exc}")
+                def _err():
+                    if self._connect_gen != my_gen:
+                        return
+                    self._is_connecting = False
+                    self._update_toggle_ui()
+                    self.status_lbl.setText(tr("Lỗi kết nối", "Connection error"))
+                self.signals.ui_dispatch.emit(_err)
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _stop_session(self) -> None:
         self.user_initiated_stop = True
+        self._is_connecting = False
+        self._connect_gen += 1
         s = self.wfd_session
         self.wfd_session = None
         if s is not None:
@@ -1525,6 +1620,7 @@ class SamportMainWindow(QMainWindow):
         self._close_display_window()
         if self.active_wifi_ip:
             self.send_udp_to_phone(self.active_wifi_ip, "MAC_REQUEST_STOP")
+        threading.Thread(target=lambda: self.send_daemon_cmd_sync("STOP_WFD_DEX"), daemon=True).start()
         self._update_toggle_ui()
         self.showNormal()
         self.raise_()
@@ -1600,6 +1696,7 @@ class SamportMainWindow(QMainWindow):
             hlayout.addWidget(pill)
             vbox.addWidget(hbar)
 
+        session_holder: list[Optional[WFDSinkSession]] = [None]
         session = WFDSinkSession(
             use_wifi_lan=use_wifi_lan,
             phone_ip=phone_ip,
@@ -1613,8 +1710,9 @@ class SamportMainWindow(QMainWindow):
             send_phone_udp=self.send_udp_to_phone,
             on_video_frame=lambda img: self.signals.video_frame.emit(img),
             on_audio_pcm_le=lambda pcm: self.signals.audio_pcm.emit(pcm),
-            on_session_ended=lambda: self.signals.session_ended.emit(),
+            on_session_ended=lambda: self.signals.session_ended.emit(session_holder[0]),
         )
+        session_holder[0] = session
         res_pref = getattr(self, "selected_dex_res", "auto")
         if res_pref == "1080p":
             tw, th, tfps = 1920, 1080, 60
@@ -1685,21 +1783,175 @@ class SamportMainWindow(QMainWindow):
             except Exception:
                 pass
 
-    def _on_session_ended(self) -> None:
+    def _on_session_ended(self, ended_session=None) -> None:
+        if ended_session is not None and self.wfd_session is not ended_session:
+            return
         if self.is_switching_transport:
             return
         was_wired = self.wfd_session is not None and not self.wfd_session.use_wifi_lan
+        ended_mode = self.wfd_session.wfd_mode if self.wfd_session is not None else self.selected_wfd_mode
         self.wfd_session = None
         self._close_display_window()
         self._update_toggle_ui()
         if was_wired and not self.user_initiated_stop:
-            if detect_physical_usb_serial() is None and self.active_wifi_ip:
-                self.status_lbl.setText(tr("Đang chuyển sang Không dây...", "Switching to Wireless..."))
-                self.send_udp_to_phone(self.active_wifi_ip, f"MAC_REQUEST_START:{self.selected_wfd_mode}")
-                return
+            def _handover_worker():
+                if detect_physical_usb_serial() is not None:
+                    self.signals.ui_dispatch.emit(lambda: (self.showNormal(), self.raise_(), self.activateWindow()))
+                    return
+                probe = self.probe_phone_apk_over_udp()
+                wifi_ip = (probe["ip"] if probe else "") or (self.active_wifi_ip or "")
+                ready_ok = False
+                if wifi_ip:
+                    self.active_wifi_ip = wifi_ip
+                    cfg = self.send_daemon_cmd_to_host(wifi_ip, "GET_REMOTE_CONFIG") or ""
+                    if cfg.startswith("REMOTE_CONFIG:"):
+                        p = cfg[len("REMOTE_CONFIG:"):].split(":")
+                        ready_ok = len(p) >= 1 and p[0].strip() == "1"
+                def _apply_handover():
+                    if wifi_ip and ready_ok and self.wfd_session is None and not self.user_initiated_stop:
+                        self.selected_wfd_mode = ended_mode
+                        self.status_lbl.setText(tr("Đang chuyển sang Không dây...", "Switching to Wireless..."))
+                        self._open_display_window(use_wifi_lan=True, phone_ip=wifi_ip, already_triggered=False)
+                        self._update_toggle_ui()
+                    else:
+                        self.showNormal()
+                        self.raise_()
+                        self.activateWindow()
+                self.signals.ui_dispatch.emit(_apply_handover)
+            threading.Thread(target=_handover_worker, daemon=True).start()
+            return
         self.showNormal()
         self.raise_()
         self.activateWindow()
+
+    def send_daemon_cmd_to_host(self, host: str, cmd: str) -> Optional[str]:
+        if not host:
+            return None
+        is_long_cmd = cmd.startswith("START_WFD_DEX:") or cmd == "STOP_WFD_DEX" or cmd.startswith("SET_FOLD_SCREEN:")
+        recv_timeout = 6.0 if is_long_cmd else 2.0
+        try:
+            with socket.create_connection((host, 7240), timeout=2.0) as s:
+                s.settimeout(recv_timeout)
+                s.sendall(f"CMD\n{cmd}\n".encode("utf-8"))
+                data = bytearray()
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    if b"\n" in chunk:
+                        break
+                text = data.decode("utf-8", errors="replace").strip()
+                if text:
+                    return text
+        except Exception:
+            pass
+        return None
+
+    def probe_phone_apk_over_udp(self) -> Optional[dict]:
+        targets = ["255.255.255.255"]
+        if self.active_wifi_ip and self.active_wifi_ip != "127.0.0.1":
+            targets.insert(0, self.active_wifi_ip)
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                s.settimeout(0.45)
+                for host in targets:
+                    try:
+                        s.sendto(b"MAC_DISCOVER", (host, 7238))
+                    except Exception:
+                        pass
+                data, _ = s.recvfrom(512)
+                reply = data.decode("utf-8", errors="replace").strip()
+                if not reply.startswith("FOLD8_APK_HERE:"):
+                    return None
+                parts = reply.split(":")
+                if len(parts) < 4:
+                    return None
+                return {
+                    "ip": parts[1].strip(),
+                    "has_perm": parts[2].strip() == "1",
+                    "daemon_alive": parts[3].strip() == "1",
+                    "active": len(parts) >= 5 and parts[4].strip() == "1",
+                    "ready": len(parts) >= 6 and parts[5].strip() == "1",
+                    "mode": 0 if (len(parts) >= 7 and parts[6].strip() == "0") else 2,
+                }
+        except Exception:
+            return None
+
+    def send_udp_request_to_phone(self, phone_ip: str, message: str, timeout: float = 5.5) -> Optional[str]:
+        if not phone_ip:
+            return None
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(timeout)
+                s.sendto(message.encode("utf-8"), (phone_ip, 7238))
+                data, _ = s.recvfrom(512)
+                return data.decode("utf-8", errors="replace").strip()
+        except Exception:
+            return None
+
+    def _ensure_daemon_running_locked(self, target_serial: Optional[str], force_replace: bool = False) -> None:
+        jar = find_resource("fold8-dex-daemon.jar")
+        if not jar.exists():
+            return
+        _, ps_out = run_adb(["shell", "ps -ef 2>/dev/null | grep '[F]old8DeXDaemon' || true"], target_serial)
+        is_running = bool(ps_out.strip())
+        if is_running and not force_replace:
+            samport_log("DAEMON", "Fold8DeXDaemon already running on device -> skipping pkill/restart")
+            return
+        run_adb(["push", str(jar), "/data/local/tmp/fold8-dex-daemon.jar"], target_serial)
+        if is_running:
+            run_adb(["shell", "pkill -f '^app_process.*Fold8DeXDaemon' >/dev/null 2>&1 || true"], target_serial)
+            time.sleep(0.3)
+        run_adb([
+            "shell",
+            "nohup setsid app_process -Djava.class.path=/data/local/tmp/fold8-dex-daemon.jar /data/local/tmp com.fold8.dex.Fold8DeXDaemon >/dev/null 2>&1 < /dev/null &",
+        ], target_serial)
+        time.sleep(0.45)
+
+    def _recover_phone_daemon_if_needed(self, use_wifi: bool, usb_serial: Optional[str], wifi_ip: str) -> bool:
+        if (not use_wifi) and usb_serial:
+            with self._daemon_recovery_lock:
+                run_adb(["forward", "tcp:7240", "tcp:7240"], usb_serial)
+                if (self.send_daemon_cmd_to_host("127.0.0.1", "PING") or "").startswith("PONG"):
+                    return True
+                samport_log("RECOVERY", f"Ensuring daemon running over USB ({usb_serial})")
+                self._ensure_daemon_running_locked(usb_serial, force_replace=False)
+                run_adb(["forward", "tcp:7240", "tcp:7240"], usb_serial)
+                if wifi_ip:
+                    self.send_udp_request_to_phone(wifi_ip, "MAC_SYNC_CONFIG", timeout=1.5)
+                for _ in range(8):
+                    if (self.send_daemon_cmd_to_host("127.0.0.1", "PING") or "").startswith("PONG"):
+                        return True
+                    time.sleep(0.25)
+                return False
+
+        if use_wifi and wifi_ip:
+            with self._daemon_recovery_lock:
+                if (self.send_daemon_cmd_to_host(wifi_ip, "PING") or "").startswith("PONG"):
+                    return True
+                samport_log("RECOVERY", f"Requesting passive wireless bootstrap from {wifi_ip}")
+                resp = self.send_udp_request_to_phone(wifi_ip, "MAC_REQUEST_BOOTSTRAP", timeout=6.0) or ""
+                if resp.startswith("OK:DAEMON_ALREADY_ALIVE"):
+                    return True
+                if resp.startswith("OK:BOOTSTRAP:"):
+                    parts = resp.split(":")
+                    b_ip = parts[2] if len(parts) >= 3 and parts[2] else wifi_ip
+                    b_port = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 0
+                    if b_port > 0:
+                        target = f"{b_ip}:{b_port}"
+                        _, out = run_adb(["connect", target], None, timeout=6.0)
+                        if "connected to" in out.lower():
+                            self._ensure_daemon_running_locked(target, force_replace=False)
+                            run_adb(["shell", "settings", "put", "global", "adb_wifi_enabled", "0"], target)
+                            run_adb(["disconnect", target], None, timeout=3.0)
+                            self.send_udp_request_to_phone(b_ip, "MAC_SYNC_CONFIG", timeout=1.8)
+                            for _ in range(6):
+                                if (self.send_daemon_cmd_to_host(b_ip, "PING") or "").startswith("PONG"):
+                                    return True
+                                time.sleep(0.25)
+        return False
 
     # -----------------------------------------------------------------------
     # Daemon TCP :7240 & UDP :7238/:7239 Commands
@@ -1781,6 +2033,29 @@ class SamportMainWindow(QMainWindow):
             if len(parts) >= 2 and parts[1]:
                 self.active_wifi_ip = parts[1]
             samport_log("UDP", f"Ignored unsolicited phone trigger (passive model): {msg}")
+        elif msg.startswith("FOLD8_NEED_BOOTSTRAP:") or msg.startswith("FOLD8_NEED_DAEMON_BOOTSTRAP:"):
+            parts = msg.split(":")
+            if len(parts) >= 3 and parts[1]:
+                if self.wfd_session is not None or self._is_connecting:
+                    samport_log("BOOTSTRAP", f"Ignored UDP bootstrap ({msg}) while session/Connect is active")
+                    return
+                ip = parts[1].strip()
+                port = int(parts[2].strip()) if parts[2].strip().isdigit() else 0
+                self.active_wifi_ip = ip
+                samport_log("BOOTSTRAP", f"Phone requested passive wireless daemon bootstrap ({ip}:{port})")
+                def _boot_worker():
+                    with self._daemon_recovery_lock:
+                        if (self.send_daemon_cmd_to_host(ip, "PING") or "").startswith("PONG"):
+                            return
+                        if port > 0:
+                            target = f"{ip}:{port}"
+                            _, out = run_adb(["connect", target], None, timeout=6.0)
+                            if "connected to" in out.lower():
+                                self._ensure_daemon_running_locked(target, force_replace=False)
+                                run_adb(["shell", "settings", "put", "global", "adb_wifi_enabled", "0"], target)
+                                run_adb(["disconnect", target], None, timeout=3.0)
+                                self.send_udp_request_to_phone(ip, "MAC_SYNC_CONFIG", timeout=1.8)
+                threading.Thread(target=_boot_worker, daemon=True).start()
         elif msg.startswith("FOLD8_STOP_DEX:") or msg.startswith("FOLD8_WFD_STOPPED"):
             samport_log("SESSION", f"Received stop signal from phone: {msg}")
             self._stop_session()
@@ -1801,12 +2076,11 @@ class SamportMainWindow(QMainWindow):
                 if self.wfd_session.use_wifi_lan and usb_serial and not self.is_switching_transport:
                     self.is_switching_transport = True
                     self.active_serial = usb_serial
-                    QTimer.singleShot(
-                        0,
+                    self.signals.ui_dispatch.emit(
                         lambda: (
                             self._open_display_window(use_wifi_lan=False, phone_ip="127.0.0.1", already_triggered=False),
                             setattr(self, "is_switching_transport", False),
-                        ),
+                        )
                     )
                     return
                 if self.wfd_session.wfd_mode == 0:
@@ -1814,6 +2088,16 @@ class SamportMainWindow(QMainWindow):
             elif usb_serial:
                 self.active_serial = usb_serial
                 run_adb(["forward", "tcp:7240", "tcp:7240"], usb_serial)
+
+            now_mono = time.monotonic()
+            if (not self.active_wifi_ip) or (now_mono - self._last_udp_discovery_ts >= 12.0):
+                self._last_udp_discovery_ts = now_mono
+                probe = self.probe_phone_apk_over_udp()
+                if probe is not None and probe["ip"]:
+                    self.active_wifi_ip = probe["ip"]
+                    self.phone_remote_ready = probe["ready"]
+                    self.phone_preferred_mode = probe["mode"]
+                    self.signals.status_updated.emit()
 
             self._poll_continuity_state()
 
@@ -1834,25 +2118,21 @@ class SamportMainWindow(QMainWindow):
                     self.selected_fold_inner = is_inner
                     self.signals.status_updated.emit()
                 if changed:
-                    QTimer.singleShot(0, self._apply_phone_window_geometry)
+                    self.signals.ui_dispatch.emit(self._apply_phone_window_geometry)
         except Exception:
             pass
 
     def _provision_phone(self, serial: str) -> None:
-        apk = find_resource("Samport.apk")
-        jar = find_resource("fold8-dex-daemon.jar")
-        if apk.exists():
-            run_adb(["install", "-r", str(apk)], serial, timeout=25.0)
-            run_adb(["shell", "pm", "grant", "com.fold8.dex", "android.permission.WRITE_SECURE_SETTINGS"], serial)
-            run_adb(["shell", "pm", "grant", "com.fold8.dex", "android.permission.POST_NOTIFICATIONS"], serial)
-            run_adb(["shell", "dumpsys", "deviceidle", "whitelist", "+com.fold8.dex"], serial)
-        if jar.exists():
-            run_adb(["push", str(jar), "/data/local/tmp/fold8-dex-daemon.jar"], serial)
-            run_adb(["shell", "pkill -f '^app_process.*Fold8DeXDaemon' >/dev/null 2>&1 || true"], serial)
-            run_adb([
-                "shell",
-                "nohup setsid app_process -Djava.class.path=/data/local/tmp/fold8-dex-daemon.jar /data/local/tmp com.fold8.dex.Fold8DeXDaemon >/dev/null 2>&1 < /dev/null &",
-            ], serial)
+        with self._daemon_recovery_lock:
+            if self.wfd_session is not None:
+                return
+            apk = find_resource("Samport.apk")
+            if apk.exists():
+                run_adb(["install", "-r", str(apk)], serial, timeout=25.0)
+                run_adb(["shell", "pm", "grant", "com.fold8.dex", "android.permission.WRITE_SECURE_SETTINGS"], serial)
+                run_adb(["shell", "pm", "grant", "com.fold8.dex", "android.permission.POST_NOTIFICATIONS"], serial)
+                run_adb(["shell", "dumpsys", "deviceidle", "whitelist", "+com.fold8.dex"], serial)
+            self._ensure_daemon_running_locked(serial, force_replace=False)
 
     def _send_dex_keyevent(self, keycode: int) -> None:
         threading.Thread(
@@ -1909,7 +2189,7 @@ class SamportMainWindow(QMainWindow):
                     if b64:
                         try:
                             txt = base64.b64decode(b64).decode("utf-8")
-                            QTimer.singleShot(0, lambda: QGuiApplication.clipboard().setText(txt))
+                            self.signals.ui_dispatch.emit(lambda t=txt: QGuiApplication.clipboard().setText(t))
                         except Exception:
                             pass
 
@@ -2288,16 +2568,15 @@ class SamportMainWindow(QMainWindow):
                 return
             img = QImage.fromData(raw)
             if not img.isNull():
-                QTimer.singleShot(
-                    0,
-                    lambda: (
-                        QGuiApplication.clipboard().setImage(img),
+                self.signals.ui_dispatch.emit(
+                    lambda im=img: (
+                        QGuiApplication.clipboard().setImage(im),
                         self.status_lbl.setText(tr("Đã copy ảnh chụp màn hình", "Screenshot copied")),
                         self._show_tray_toast(
                             tr("Đã chụp màn hình vào Clipboard", "Screenshot Copied to Clipboard"),
                             tr("Nhấn Ctrl+V để dán ngay vào ứng dụng trên PC", "Press Ctrl+V to paste into any app"),
                         ),
-                    ),
+                    )
                 )
 
         threading.Thread(target=worker, daemon=True).start()
@@ -2311,16 +2590,15 @@ class SamportMainWindow(QMainWindow):
                 return
             img = QImage.fromData(raw)
             if not img.isNull():
-                QTimer.singleShot(
-                    0,
-                    lambda: (
-                        QGuiApplication.clipboard().setImage(img),
+                self.signals.ui_dispatch.emit(
+                    lambda im=img: (
+                        QGuiApplication.clipboard().setImage(im),
                         self.status_lbl.setText(tr("Đã copy ảnh từ điện thoại vào Clipboard", "Phone photo copied to Clipboard")),
                         self._show_tray_toast(
                             tr("Đã lấy ảnh mới nhất từ điện thoại vào Clipboard", "Latest Phone Photo Copied to Clipboard"),
                             tr("Nhấn Ctrl+V để dán ngay vào ứng dụng trên PC", "Press Ctrl+V to paste into any app"),
                         ),
-                    ),
+                    )
                 )
 
         threading.Thread(target=worker, daemon=True).start()
