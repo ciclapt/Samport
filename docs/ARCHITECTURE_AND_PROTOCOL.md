@@ -1,6 +1,6 @@
 # Samport — Technical Architecture & One UI 6–9 Wireless DeX / Continuity Protocol Specification
 
-This document details the reverse engineering of Samsung's native **Wireless DeX / Wi-Fi Display** stack, **hardware AMOLED + touchscreen digitizer power control**, and **Continuity Suite** across **One UI 6, 7, 8, and 9 (Android 14–17)** — verified live on the **Galaxy Z Fold8 (`SM-F971B`)** and designed to run universally across flat and foldable Samsung Galaxy devices.
+This document details the reverse engineering of Samsung's native **Wireless DeX / Wi-Fi Display** stack, **iPhone-Mirroring-style passive connection & native Android OS Keyguard unlock**, **SurfaceFlinger `TRUSTED_OVERLAY` phone-only curtain & kernel `EVIOCGRAB` isolation**, **Wi-Fi WMM QoS input**, and **zero-fork Binder Continuity Suite** across **One UI 6, 7, 8, and 9 (Android 14–17)** — verified live on the **Galaxy Z Fold8 (`SM-F971B`)** and designed to run universally across flat and foldable Samsung Galaxy devices.
 
 ---
 
@@ -24,8 +24,8 @@ Using `settings put global overlay_display_devices 1920x1080/160` creates a deve
 ## 2. Reverse Engineering Samsung's Native Wireless DeX Stack (One UI 6–9)
 
 Key system components analyzed from the Galaxy Z Fold8 (`SM-F971B`, Android 17 / One UI 9.0):
-- `/system/framework/services.jar` (`DisplayManagerService`, `WifiDisplayAdapter`, `WifiDisplayController`, `DisplayGroupAllocator`, `LogicalDisplayMapper`, `DisplayControl`, `InputMethodManagerService`)
-- `/system/framework/framework.jar` (`IDisplayManager`, `SemWifiDisplayConfig`, `RemoteDisplay`, `ISemInputDeviceManager`)
+- `/system/framework/services.jar` (`DisplayManagerService`, `WifiDisplayAdapter`, `WifiDisplayController`, `DisplayGroupAllocator`, `LogicalDisplayMapper`, `DisplayControl`, `InputMethodManagerService`, `WindowManagerService`)
+- `/system/framework/framework.jar` (`IDisplayManager`, `SemWifiDisplayConfig`, `RemoteDisplay`, `SurfaceControl`, `IBatteryPropertiesRegistrar`, `IWindowManager`)
 - `/system/framework/uibc_java.jar` (`com.samsung.android.wfd.WFDUibcManager`, `DeXMode`, `WFDMode`)
 - `/system/priv-app/TouchWizHome_2017/TouchWizHome_2017.apk` (`[DMS_UI]WifiDisplayConnector`)
 - `/system/lib64/libremotedisplay_wfd.so` (`android::WifiDisplaySource`, `android::TSPacketizer`)
@@ -85,15 +85,24 @@ Clean teardown calls `service call display <sTxDisconnectWifiDisplay>`.
 
 ---
 
-## 3. WFD RTSP Handshake (TCP Port 7236)
+## 3. Passive Phone Host &amp; WFD RTSP Handshake (TCP Port 7236)
 
+### 3.1 Passive Phone Host State Machine (`SET_REMOTE_CONFIG` / `GET_REMOTE_CONFIG`)
+To match Apple iPhone Mirroring's mental model, the phone acts purely as a passive host:
+1. On the phone, `MainActivity` (and `DeXTileService`) shows only the **`DeX | Mirror`** toggle and a single **`Start` / `Stop`** button.
+2. Tapping **`Start`** sends `SET_REMOTE_CONFIG:1:<mode>` (`mode = 2` DeX, `0` Mirror) to `Fold8DeXDaemon` on `127.0.0.1:7240` (persisted in `/data/local/tmp/samport_state.conf`). No remote session is initiated from the phone.
+3. On the desktop, clicking the single **`Connect`** button queries `GET_REMOTE_CONFIG` (with short retry backoff over newly-forwarded USB ports):
+   - If the phone responds `REMOTE_CONFIG:0:<mode>`, the desktop aborts cleanly and prompts the user to tap **Start** on the phone.
+   - If the phone responds `REMOTE_CONFIG:1:<mode>`, the desktop immediately starts `START_WFD_DEX:<ip>:<mode>[:WxH]:<USB|WIFI>` using the phone's selected mode.
+
+### 3.2 RTSP M1–M7 Negotiation (`libremotedisplay_wfd.so`)
 Once the desktop connects as a TCP client to `<connectHost>:7236`, `libremotedisplay_wfd.so` executes the WFD RTSP state machine (`M1` through `M7`):
 
 1. **M1 (`Source -> Sink`)**: `OPTIONS * RTSP/1.0` -> Sink replies `200 OK` with `Public: org.wfa.wfd1.0, GET_PARAMETER, SET_PARAMETER`.
 2. **M2 (`Sink -> Source`)**: `OPTIONS * RTSP/1.0` with `Require: org.wfa.wfd1.0` -> Source replies `200 OK`.
-3. **M3 (`Source -> Sink`)**: `GET_PARAMETER` requesting capabilities. Sink replies:
+3. **M3 (`Source -> Sink`)**: `GET_PARAMETER` requesting capabilities. Sink advertises **H.264 High Profile Level 5.2 (`3f`)** covering 1080p60, 1440p60 QHD, and 4K30:
    ```http
-   wfd_video_formats: 38 00 03 1f 0001ffff 0000ffff 0000ffff 00 0000 0000 00 none none
+   wfd_video_formats: 38 00 03 3f 003fffff ffffffff 0003ffff 00 0000 0000 00 none none
    wfd_audio_codecs: LPCM 00000002 00
    wfd_client_rtp_ports: RTP/AVP/TCP;unicast 19000 0 mode=play
    wfd_content_protection: none
@@ -111,27 +120,50 @@ Once the desktop connects as a TCP client to `<connectHost>:7236`, `libremotedis
 
 ---
 
-## 4. Media Demuxing: RTP-over-TCP (Port 19000) -> MPEG-TS -> Hardware Video & Audio
+## 4. Media Demuxing, Auto Display Resolution &amp; Video/Audio Pipeline
 
-### 4.1 RFC 4571 Framing & RTP Header
+### 4.1 RFC 4571 Framing &amp; RTP Header (TCP Port 19000)
 Over TCP port `19000`, each packet follows **RFC 4571**:
 - **2-byte Big-Endian length** `L`
 - **12-byte RTP header** (Payload Type `33` = `MP2T`)
 - **`L - 12` bytes of MPEG-TS payload** (`N × 188-byte` packets, typically `7 × 188 = 1316` bytes)
 
-### 4.2 Video Track (MPEG-TS PID `0x1011` — 1080p60 H.264 Annex-B)
-- `Fold8DeXDaemon` writes `/sdcard/Documents/wfd/wfdconfig.txt` (`1920×1080 @ 60fps`, `bitrate_min 20 Mbps`, `bitrate_init 28 Mbps`, `bitrate_max 36 Mbps`, `qp_min 10`, `qp_max 20`, `hdcp 0`).
-- **PID `0x1011` (`4113`)** carries PES packets of H.264 Annex-B NAL units. On macOS, SPS (`7`) and PPS (`8`) construct a `CMVideoFormatDescription`, VCL slices (`1`/`5`) are converted to 4-byte AVCC framing, and `CMSampleBuffer` is submitted directly to `AVSampleBufferDisplayLayer` with `kCMSampleAttachmentKey_DisplayImmediately`.
+### 4.2 Auto Display Resolution &amp; Transport-Aware `wfdconfig.txt` Tuning (PID `0x1011`)
+For DeX mode (`mode = 2`), Samport defaults to **`Auto`** resolution (`resolveAutoDexResolution()`):
+- Queries the active computer screen's true physical pixel dimensions (`NSScreen.frame × backingScaleFactor` on macOS; `QScreen.size() × devicePixelRatio()` on Windows/Linux).
+- Displays with **physical width `>= 3400px` or physical height `>= 2000px`** (e.g. 5K Studio Display, 4K monitors, 16" MacBook Pro Retina) automatically negotiate **`2560×1440 @ 60fps` (QHD)** — providing exact 2× integer scaling on 5K monitors with crisp text and full 60 fps fluidity.
+- Standard laptops and 1080p monitors automatically negotiate **`1920×1080 @ 60fps`**.
+- Manual overrides (`1080p60`, `1440p60`, `4K30`) are available in Menu Bar / Tray -> `Preferences -> DeX Resolution`.
 
-### 4.3 Audio Track (MPEG-TS PID `0x1100` — WFD LPCM 48 kHz Stereo)
+Before starting WFD, `Fold8DeXDaemon` writes `/sdcard/Documents/wfd/wfdconfig.txt` (`video_codec R1_H.264`, `audio_codec LPCM`, `hdcp 0`, `r2 0`) with **transport-aware bitrate &amp; QP ceilings** to maximize wired sharpness while preventing Wi-Fi TCP bufferbloat:
+
+| Resolution | Wired USB-C (`bitrate_min / init / max`, `QP`) | Wi-Fi LAN (`bitrate_min / init / max`, `QP`) |
+| :--- | :--- | :--- |
+| **`1920×1080 @ 60fps`** | `23 / 32 / 42 Mbps`, `QP 8–18` | `10 / 16 / 22 Mbps`, `QP 12–23` |
+| **`2560×1440 @ 60fps`** | `28 / 40 / 54 Mbps`, `QP 8–18` | `14 / 20 / 30 Mbps`, `QP 12–24` |
+| **`3840×2160 @ 30fps`** | `34 / 46 / 62 Mbps`, `QP 9–20` | `18 / 26 / 36 Mbps`, `QP 13–25` |
+
+### 4.3 Low-Latency Rendering Pipeline (macOS &amp; Windows/Linux)
+- **PID `0x1011` (`4113`)** carries PES packets of H.264 Annex-B NAL units.
+- On macOS, SPS (`7`) and PPS (`8`) construct a `CMVideoFormatDescription`, VCL slices (`1`/`5`) are converted to 4-byte AVCC framing, and `CMSampleBuffer` is enqueued **directly on the `.userInteractive` demuxer thread** (never marshaled through the macOS Main Thread) into `AVSampleBufferDisplayLayer` with `kCMSampleAttachmentKey_DisplayImmediately`.
+- The display layer automatically flushes on `formatUpdated` or `.failed` status and sets `magnificationFilter = .linear`, `minificationFilter = .trilinear`, `allowsEdgeAntialiasing = false`, and `shouldRasterize = false` for sharp text rendering on Retina/5K displays.
+
+### 4.4 Audio Track (MPEG-TS PID `0x1100` — WFD LPCM 48 kHz Stereo)
 - **PID `0x1100` (`4352`)** carries PES packets (`00 00 01 BD`) containing a **4-byte WFD LPCM sub-header** (`a0 06 00 11`) followed by **`1920` bytes (10 ms) of 48 kHz 16-bit Big-Endian Signed Integer Stereo PCM**.
 - On macOS, `LPCMAudioPlayer` streams these slices directly into `AudioQueueNewOutput` (`kLinearPCMFormatFlagIsBigEndian`). On Windows/Linux, `samport_desktop.py` byte-swaps to Little-Endian PCM and feeds `Qt6 QAudioSink` (`WASAPI` / `PipeWire` / `PulseAudio`).
 
 ---
 
-## 5. UIBC Input Protocol (`libsecuibc.so`) & Virtual USB Keyboard
+## 5. UIBC Input Protocol (`libsecuibc.so`), Wi-Fi WMM QoS &amp; Virtual USB Keyboard
 
-### 5.1 Generic Touch / Mouse Event (`inputCategory = 0`, `typeId = 0 / 1 / 2`)
+### 5.1 Wi-Fi WMM Voice QoS &amp; Input Coalescing
+Over Wi-Fi LAN, high-bitrate H.264 video TCP frames compete with small interactive mouse/touch packets in router and NIC TX queues. Samport eliminates Wi-Fi mouse jitter through four mechanisms:
+1. **WMM Voice / DSCP EF Marking**: Both `UIBCClient` and `DaemonInputClient` (`INPT` persistent TCP socket) set `TCP_NODELAY`, `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VO` (macOS), and `IP_TOS = 0xB8` (DSCP Expedited Forwarding -> Wi-Fi WMM `AC_VO`), matched by `sock.setTrafficClass(0xB8)` inside `Fold8DeXDaemon`.
+2. **Latest-Wins Coalescing**: `mouseDragged` and `scrollWheel` events coalesce pending moves/deltas on a lock-protected slot so stale intermediate coordinates never pile up behind a Wi-Fi stall.
+3. **Click/Drag Hover Suppression**: `ACTION_HOVER_MOVE` packets are suppressed while any mouse button is held down or while the window is not key (`.activeInKeyWindow`), preventing hover events from fighting active clicks/drags.
+4. **Physical Mouse Wheel Detection (including Logi Options+ / Mos / MX Master)**: Smooth-scroll drivers emit `hasPreciseScrollingDeltas = true` with empty `phase` &amp; `momentumPhase`. Samport classifies `!hasPreciseScrollingDeltas || (phase.isEmpty && momentumPhase.isEmpty)` as a physical mouse wheel and routes it via `INPT` type `2` (`ACTION_SCROLL`, `SOURCE_MOUSE`), while true 2-finger trackpad gestures use cursor-anchored UIBC touch drags with Android `OverScroller` inertial fling.
+
+### 5.2 Generic Touch / Mouse Event (`inputCategory = 0`, `typeId = 0 / 1 / 2`)
 14-byte packet:
 ```text
 Offset  Size  Description
@@ -141,31 +173,27 @@ Offset  Size  Description
 5       2     Generic IE Payload Length (Big-Endian UInt16 = 6)
 7       1     Number of Pointers = 1
 8       1     Pointer ID = 0
-9       2     X Coordinate (Big-Endian UInt16, 0..1919)
-11      2     Y Coordinate (Big-Endian UInt16, 0..1079)
+9       2     X Coordinate (Big-Endian UInt16, 0..videoWidth-1)
+11      2     Y Coordinate (Big-Endian UInt16, 0..videoHeight-1)
 13      1     Zero Padding (0x00)
 ```
-> **Auto-Unlock on DeX Start**: When Wireless DeX (`mode = 2`) starts while the phone is locked, sending a single UIBC tap at `(960, 540)` after 1.1s dismisses the standby prompt automatically.
+> **DeX Standby Wake**: When Wireless DeX (`mode = 2`) starts while the phone is locked, sending a single UIBC tap at the center of the DeX frame after 1.1s dismisses the DeX standby prompt automatically.
 
-### 5.2 Generic Key Event (`typeId = 3` KeyDown, `typeId = 4` KeyUp)
+### 5.3 Generic Key Event (`typeId = 3` KeyDown, `typeId = 4` KeyUp)
 10-byte packet (`[0x00, 0x00, 0x00, 10, typeId, 0x00, 5, 0x00, keyHi, keyLo]`).
 
-### 5.3 Virtual USB HID Keyboard (`"DeX keyboard"` via `/dev/uhid`) & Local IME Policy
+### 5.4 Virtual USB HID Keyboard (`"DeX keyboard"` via `/dev/uhid`) &amp; Local IME Policy
 - Immediately after connecting to UIBC, Samport sends an 18-byte `HIDC` (`inputCategory = 1`) USB Boot Keyboard Input Report packet:
   ```text
   [0x00, 0x01, 0x00, 18, 0x01 (USB), 0x00 (Keyboard), 0x00 (InputReport), 0x00, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0x00]
   ```
 - `libsecuibc.so` registers a real kernel `/dev/uhid` device named **`"DeX keyboard"`**. Paired with `touch_keyboard = 1`, `keyboard_dex = 1`, and `show_ime_with_hard_keyboard = 0` (restored to `1` on disconnect), `InputMethodManagerService` keeps IME policy strictly local and never wakes `Display 0` or opens the on-screen soft keyboard.
 
-### 5.4 Cursor-Anchored Smooth Scrolling & Pinch-to-Zoom
-- Because Samsung's `DeXMode.java` ignores `(x, y)` in generic scroll packets (`ieId = 6 / 7`), `DeXInteractiveView` translates trackpad/wheel scroll events into cursor-anchored touch drags (`ACTION_DOWN` -> 12px touch-slop primer -> 120 Hz `ACTION_MOVE` -> `ACTION_UP`) so Android's native `OverScroller` fling triggers cleanly under the cursor.
-- 2-finger trackpad magnification events map directly to `UIBC MultiTouch` (`numPointers = 2`).
-
 ---
 
-## 6. Phone Mirror Mode (`mode = 0`): Frameless Hover UI, Phone-Only Status Curtain & Kernel `EVIOCGRAB`
+## 6. Phone Mirror Mode (`mode = 0`): Native Keyguard Unlock, SurfaceFlinger `TRUSTED_OVERLAY` Curtain &amp; `EVIOCGRAB`
 
-### 6.1 Edge-to-Edge Zero-Pillarbox Cropping & Floating Hover Titlebar (macOS)
+### 6.1 Edge-to-Edge Zero-Pillarbox Cropping &amp; Floating Hover Bar (macOS)
 - In `mode = 0`, `libremotedisplay_wfd.so` pillarboxes `Display 0` (`w × h`) inside the `1920 × 1080` stream with `pillarBox = (1920 - (w * 1080 / h)) / 2`.
 - Samport queries `GET_PHONE_DISPLAY_SIZE`, locks window aspect ratio to `w : h`, expands `AVSampleBufferDisplayLayer` horizontally (`layerW = layerH * 16 / 9`, `masksToBounds = true`) to crop 100% of pillarbox bars, and maps UIBC touch coordinates relative to `displayLayer.frame` for 1:1 accuracy.
 - On macOS, **Phone Mirror** uses a borderless transparent window containing `PhoneMirrorHoverRootView`:
@@ -173,20 +201,31 @@ Offset  Size  Description
   - `PhoneMirrorHoverHeaderView` (`NSVisualEffectView` `.hudWindow`) stays hidden (`alpha = 0`) until the pointer enters the top edge hover zone, then animates cleanly into the `34pt` slot above the bezel using `CASpringAnimation` — displaying the 3 native traffic light buttons (and `Cover | Inner` pill on foldables) with **0% overlap over the Android status bar**.
   - On flat Samsung devices (`sIsFoldableDevice == 0`), the `Cover | Inner` pill is automatically hidden.
 
-### 6.2 Phone-Only Status Curtain (`SEM_EXTENSION_FLAG_INTERNAL_PRESENTATION_ONLY`)
-- Instead of dimming the phone's brightness or powering off OLED panels, `DeXBridgeService` displays a sleek, full-screen `TYPE_APPLICATION_OVERLAY` curtain (`SamportMirrorCurtain`) at **normal phone brightness** showing the Samport logo, *"Phone is in use remotely via Samport"*, and a single **"Disconnect"** button.
-- By calling `WindowManager.LayoutParams.semAddExtensionFlags(0x80000000)` (`SEM_EXTENSION_FLAG_INTERNAL_PRESENTATION_ONLY`), Samsung's `WindowStateAnimator.setInternalPresentationOnly(true)` attaches `METADATA_SEC_INTERNAL_ONLY = 32` (`outputFilter{toInternalDisplay: true}`) in `SurfaceFlinger`:
-  - The status curtain is composited **exclusively onto the physical phone panel** and is **100% invisible on the WFD virtual display mirrored to Mac/PC**.
-  - The overlay uses `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE` so **100% of Mac UIBC mouse/touch/hover/scroll/keyboard events pass straight through** to the underlying apps with zero dead zones.
+### 6.2 Native Android OS Keyguard Unlock Watcher (`IWindowManager.isKeyguardLocked()`)
+When starting **Phone Mirror (`mode = 0`)**:
+1. `Fold8DeXDaemon` wakes the physical display (`input keyevent 224`) — it **never** calls `wm dismiss-keyguard` and **never** spawns a custom authentication activity.
+2. It checks Android OS's real lock state via zero-fork in-process Binder reflection (`IWindowManager.isKeyguardLocked()`):
+   - **If unlocked (`false`)**: Immediately raises `SamportMirrorCurtain` and activates kernel `EVIOCGRAB`.
+   - **If locked (`true`)**: Leaves the curtain and `EVIOCGRAB` **OFF** so Android OS natively prompts the user's real **Fingerprint, Face, or Passcode** on the phone screen (and returns `KEYGUARD:1` in the `OK:STARTED:` response so the desktop can show *"Unlock your phone to continue"*).
+3. A lightweight `SamportKeyguardWatcher` background thread polls `isKeyguardLocked()` every `250 ms` (zero forks, <0.05 ms per call). The exact instant Android OS finishes unlocking (`false`), `Fold8DeXDaemon` logs `KEYGUARD_UNLOCKED` and immediately raises the curtain + `EVIOCGRAB`.
 
-### 6.3 Kernel-Level Physical Touch Isolation & 1-Tap Disconnect (`EVIOCGRAB`)
-- Because `Fold8DeXDaemon` runs as `uid = 2000 (shell)` with supplementary group `1004 (input)`, it opens physical touchscreen nodes (`/dev/input/eventX` matching `sec_touchscreen` / `sec_touchscreen2`, explicitly excluding `Smart View input device`) and invokes Linux `EVIOCGRAB` (`0x40044590`) via `android.system.Os.ioctlInt(fd, 0x40044590)`:
-  - **Zero accidental physical touches**: Android `InputFlinger` receives zero physical finger events while mirroring, without altering display brightness or touchscreen firmware power state.
-  - **Mac input untouched**: `Smart View input device` (`/dev/input/event16`) is not grabbed, so all remote desktop control remains 100% responsive.
-  - **Rotation-aware "Disconnect" button detection**: A blocking `read()` thread (0.0% idle CPU) parses 24-byte `struct input_event` frames (`ABS_MT_POSITION_X/Y`, `ABS_MT_TRACKING_ID`), maps panel coordinates through `DisplayInfo.rotation` (0°/90°/180°/270°), and immediately stops mirroring + notifies Mac when the user taps the bottom-center **"Disconnect"** pill button.
-  - **Kernel-guaranteed crash safety**: Closing the file descriptor (or even process termination / `SIGKILL`) causes the Linux kernel to release `EVIOCGRAB` automatically — physical touch can never get stuck disabled.
+### 6.3 Direct `SurfaceControl` Phone-Only Curtain (`Z = 2,000,000,000`, `TRUSTED_OVERLAY`, `SCRT`)
+Rather than relying on `TYPE_APPLICATION_OVERLAY` (which requires `SYSTEM_ALERT_WINDOW` and can be obscured by system bars), `Fold8DeXDaemon` creates a native **`SurfaceControl` BufferStateLayer** directly in `SurfaceFlinger`:
+- **Z-Layer**: `2,000,000,000` (above apps, status bar, and navigation bar on the physical panel).
+- **Phone-Only Visibility**: Sets `SurfaceControl.Transaction.setMetadata(sc, 32, 1)` (`METADATA_SEC_INTERNAL_ONLY = 32 -> 1`, causing `SurfaceFlinger` `outputFilter{toInternalDisplay: true}` so the curtain is rendered **exclusively on the physical phone panel** and is **100% invisible** in the WFD stream sent to Mac/PC).
+- **Android 12+ Untrusted Touch Fix (`TRUSTED_OVERLAY`)**: Calls `tx.setTrustedOverlay(sc, true)` (with fallback `TrustedOverlay.ENABLED = 2`), setting `inputConfig = NO_INPUT_CHANNEL | TRUSTED_OVERLAY` in `InputDispatcher` so Android never drops remote Mac/PC UIBC touches under the curtain.
+- **APK Offscreen PNG Blit (`SCRT`)**: Because standalone `app_process` lacks an Android `Application` typeface context (triggering `libhwui` `gDefaultTypeface` assertions if calling `Canvas.drawText`), `DeXBridgeService` renders the full-bleed S-ribbon logo, localized status copy, and **"Disconnect"** pill offscreen inside the APK process and uploads the PNG over TCP `127.0.0.1:7240` (`SCRT`) for `Fold8DeXDaemon` to blit onto the `SurfaceControl` buffer (with a pure vector fallback if no `SCRT` bitmap has been uploaded yet).
 
-### 6.4 Full-Scale 0 dB `r_submix` Audio in Phone Mirror
+### 6.4 Kernel-Level Touch &amp; Power-Key Isolation (`EVIOCGRAB`)
+Because `Fold8DeXDaemon` runs as `uid = 2000 (shell)` with supplementary group `1004 (input)`, it invokes Linux `EVIOCGRAB` (`0x40044590`) via `android.system.Os.ioctlInt(fd, 0x40044590)` on two device classes:
+1. **Physical Touchscreens** (`/dev/input/eventX` matching `sec_touchscreen` / `sec_touchscreen2`, explicitly excluding `Smart View input device`):
+   - **Zero accidental physical touches**: Android `InputFlinger` receives zero physical finger events while mirroring, while `Smart View input device` remains ungrabbed for 100% responsive Mac/PC UIBC input.
+   - **evdev Protocol B Tap-Only "Disconnect" Detection**: A blocking `read()` thread (0.0% idle CPU) maintains persistent per-slot `ABS_MT_POSITION_X/Y` across taps (snapshotting on `EV_SYN`), maps coordinates through `DisplayInfo.rotation` (0°/90°/180°/270°), rejects swipes/bottom edge gestures, and disconnects immediately **only** on an intentional tap inside the **"Disconnect"** pill hitbox.
+2. **Physical Power Key (`pmic_pwrkey` / `gpio_keys`)**:
+   - Captures `EV_KEY` `KEY_POWER` (`0x74`) so pressing the phone's physical Power button toggles **only** the physical OLED display power state (`DisplayControl.setDisplayPowerMode` OFF/ON) without triggering Android's global sleep/lockscreen or interrupting the live Mac/PC remote session.
+3. **Kernel-Guaranteed Crash Safety**: Closing the file descriptors (or even `SIGKILL`) causes the Linux kernel to release all `EVIOCGRAB` locks automatically.
+
+### 6.5 Full-Scale 0 dB `r_submix` Audio in Phone Mirror
 - In `mode = 0`, Samsung's `DesktopModeHelper` defaults to `l_dex_key;path=none`, scaling `r_submix` by speaker volume.
 - `Fold8DeXDaemon` calls `AudioSystem.setParameters("screen_state=on")`, `SemAudioSystem.setPolicyParameters("l_dex_key;path=dex")`, `IAudioService.forceRemoteSubmixFullVolume(true, token)`, and sets `STREAM_MUSIC` on `AUDIO_DEVICE_OUT_REMOTE_SUBMIX` (`25`) to `15/15`, restoring the user's original speaker volume on `STOP_WFD_DEX`.
 
@@ -194,23 +233,25 @@ Offset  Size  Description
 
 ## 7. Automatic Wireless (Wi-Fi LAN) ↔ Wired (USB-C) Transport
 
-- **Pure Wi-Fi LAN Mode (Zero ADB)**: When no USB cable is plugged in, `SamportApp.swift` discovers the phone over UDP `:7238` (`MAC_DISCOVER` -> `FOLD8_APK_HERE:<ip>:<hasPerm>:<daemonAlive>:<active>`) or pings cached `<phoneIP>:7240` directly, then opens `WFDSinkSession(useWifiLAN: true)` directly against `<phoneIP>:7240` (`START_WFD_DEX`, with a 6-second receive timeout) and connects RTSP to `<phoneIP>:7236`. If the daemon isn't running yet (e.g. post-reboot), it falls back to `MAC_REQUEST_START` on UDP `:7238` so `Samport.apk` bootstraps it automatically.
+- **Pure Wi-Fi LAN Mode (Zero ADB)**: When no USB cable is plugged in, the desktop discovers the phone over UDP `:7238` (`MAC_DISCOVER` -> `FOLD8_APK_HERE:<ip>:<hasPerm>:<daemonAlive>:<active>`) or pings cached `<phoneIP>:7240` directly, checks `GET_REMOTE_CONFIG`, sends `START_WFD_DEX`, and connects RTSP to `<phoneIP>:7236`. If the daemon isn't running yet (e.g. post-reboot), it falls back to `MAC_REQUEST_START` on UDP `:7238` so `Samport.apk` bootstraps it automatically.
 - **Wired USB-C Tunnel**: When a physical USB-C data cable is detected, RTSP (`7236`), RTP-over-TCP (`19000`), UIBC, and Daemon TCP (`7240`) tunnel over `127.0.0.1` via USB-C.
 - **Live Hot-Plug &amp; Hot-Unplug Handover**: Plugging or unplugging USB-C mid-session migrates the live session seamlessly between USB-C and Wi-Fi LAN while preserving window geometry.
 
 ---
 
-## 8. TCP `:7240` Protocol, Continuity Suite & Zero-Fork Thermal Architecture
+## 8. TCP `:7240` Protocol, Action Audit Logging &amp; Zero-Fork Thermal Architecture
 
 `Fold8DeXDaemon` runs persistently in RAM under `uid = 2000` (`com.android.shell`), listening on **UDP `0.0.0.0:7239`** and **TCP `0.0.0.0:7240`**.
 
-### 8.1 TCP `:7240` Binary & Text Sub-Protocols
+### 8.1 TCP `:7240` Binary &amp; Text Sub-Protocols
 Every TCP connection to `:7240` begins with a 4-byte ASCII magic header:
 
 | Magic | Direction | Purpose |
 | :--- | :--- | :--- |
-| `CMD\n` | Bidirectional | Line-delimited control protocol (`PING`, `START_WFD_DEX`, `STOP_WFD_DEX`, `SET_FOLD_SCREEN`, `GET_PHONE_DISPLAY_SIZE`, `GET_DEVICE_INFO`, `GET_CONTINUITY_STATE`, `SET_CLIP`, `GET_CLIP`, `PASTE_CLIP`, `COPY_CLIP`, `CUT_CLIP`, `SELECT_ALL`, `UNDO`, `REDO`, `COMMIT_TEXT`, `KEYEVENT`, `RIGHT_CLICK`, `MOUSE_HOVER`, `MOUSE_SCROLL`, `PUSH_NOTIF`, `PUSH_HANDOFF_URL`, `TOGGLE_HOTSPOT`, `SET_DND`, `RING_PHONE`, `MEDIA_CTRL`, `CALL_ACTION`, `OPEN_URL`, `GET_BROWSER_URL`, `OPEN_APP`). |
-| `INPT` | Desktop -> Phone | Persistent `TCP_NODELAY` 17-byte binary mouse stream (`[type:1B, nx:4B, ny:4B, vx:4B, vy:4B]`): `1 = ACTION_HOVER_MOVE` (60 Hz pointer hover), `2 = ACTION_SCROLL` (consistent physical mouse wheel scrolling via `AXIS_VSCROLL`/`AXIS_HSCROLL`, `SOURCE_MOUSE`), `3 = BUTTON_SECONDARY` right-click. |
+| `CMD\n` | Bidirectional | Line-delimited control protocol (`PING`, `SET_REMOTE_CONFIG`, `GET_REMOTE_CONFIG`, `GET_KEYGUARD_LOCKED`, `LOG_ACTION`, `START_WFD_DEX`, `STOP_WFD_DEX`, `SET_FOLD_SCREEN`, `GET_PHONE_DISPLAY_SIZE`, `GET_DEVICE_INFO`, `GET_CONTINUITY_STATE`, `SET_CLIP`, `GET_CLIP`, `PASTE_CLIP`, `COPY_CLIP`, `CUT_CLIP`, `SELECT_ALL`, `UNDO`, `REDO`, `COMMIT_TEXT`, `KEYEVENT`, `RIGHT_CLICK`, `MOUSE_HOVER`, `MOUSE_SCROLL`, `PUSH_NOTIF`, `PUSH_HANDOFF_URL`, `TOGGLE_HOTSPOT`, `SET_DND`, `RING_PHONE`, `MEDIA_CTRL`, `CALL_ACTION`, `OPEN_URL`, `GET_BROWSER_URL`, `OPEN_APP`). |
+| `INPT` | Desktop -> Phone | Persistent `TCP_NODELAY` + `IP_TOS 0xB8` (WMM AC_VO) 17-byte binary mouse stream (`[type:1B, nx:4B, ny:4B, vx:4B, vy:4B]`): `1 = ACTION_HOVER_MOVE` (60 Hz pointer hover), `2 = ACTION_SCROLL` (physical mouse wheel via `AXIS_VSCROLL`/`AXIS_HSCROLL`, `SOURCE_MOUSE`), `3 = BUTTON_SECONDARY` right-click. |
+| `SCRT` | APK -> Daemon | `DeXBridgeService` uploads pre-rendered full-bleed curtain PNG (`w(4B)` + `h(4B)` + `pngLen(4B)` + `pngBytes`) for `Fold8DeXDaemon` to blit onto the `SurfaceControl` Z=2B layer. |
+| `GLOG` | Phone -> Desktop | Exports the phone's rotating action audit log (`/sdcard/Documents/Samport/samport_phone.log` / `/data/local/tmp/samport_actions.log`) as `OKLG` + `len(4B)` + UTF-8 bytes so the desktop user can inspect or attach phone logs in 1 click. |
 | `FILE` | Desktop -> Phone | Drag-and-Drop file streaming (`nameLen(4B)` + `nameUtf8` + `fileSize(8B)` + raw bytes -> `/sdcard/Download/<name>` + MediaScanner broadcast). |
 | `SCRN` | Phone -> Desktop | 1-Click lossless PNG screenshot (`screencap -p -d <displayId>`) returned as `OKIM` + `len(4B)` + raw PNG bytes. |
 | `GIMG` | Phone -> Desktop | Pulls latest phone screenshot/camera photo directly to Desktop Clipboard (`OKIM` + `len(4B)` + image bytes). |
@@ -221,12 +262,17 @@ Every TCP connection to `:7240` begins with a 4-byte ASCII magic header:
 ### 8.2 Native Notification Sync Pipeline
 1. `SamportNotificationService` (`NotificationListenerService`, auto-granted via `cmd notification allow_listener`) receives `onNotificationPosted`.
 2. It uploads the source app's rendered launcher icon PNG once via `SICO`, formats the payload (`appName:title:body::pkg`), and pushes it immediately over UDP `:7237` (and queues via `PUSH_NOTIF:`).
-3. On macOS, `SamportApp.swift` fetches the real app icon via `GICO`, attaches it as a `UNNotificationAttachment`, and delivers a single unified native **`UNUserNotificationCenter`** notification (iPhone-Mirroring title/subtitle/body hierarchy; clicking the notification sends `OPEN_APP:<base64Pkg>` to launch that app on the phone).
+3. On macOS, `SamportApp.swift` fetches the real app icon via `GICO`, attaches it as a `UNNotificationAttachment`, and delivers a single unified native **`UNUserNotificationCenter`** notification (clicking the notification sends `OPEN_APP:<base64Pkg>` to launch that app on the phone).
 
-### 8.3 Zero-Fork Thermal & Battery Engineering (`0.0%` Idle CPU)
-Earlier prototypes polled Android state by spawning `dumpsys` child shells every few seconds, which could warm the phone during idle periods. `Fold8DeXDaemon` eliminates shell-fork overhead:
-- **Battery % &amp; Charging**: Read directly from `/sys/class/power_supply/battery/capacity` and `/sys/class/power_supply/battery/status` via Java `FileReader` (0 forks, <0.1 ms).
-- **DND, Call Ringing &amp; Media Active State**: Read in-process via cached Binder reflection handles (`INotificationManager.getZenMode()`, `ITelecomService.isRinging()`, `IAudioService.isMusicActive()`).
+### 8.3 Unified Rotating Action Audit Logs
+- **macOS (`SamportLogger`)**: Serialized `.utility` queue writing `[YYYY-MM-DD HH:mm:ss.SSS] [CATEGORY] message` to `~/Library/Logs/Samport/samport.log` (auto-rotates to `samport.log.1` at 5 MB).
+- **Windows / Linux (`samport_desktop.py`)**: Writes identical structured logs to `%LOCALAPPDATA%\Samport\logs\samport.log` (Windows) or `~/.samport/logs/samport.log` (Linux), rotating at 5 MB.
+- **Android (`Fold8DeXDaemon.logAction` + `LOG_ACTION:`)**: Appends both APK UI actions and daemon WFD/Keyguard/Curtain/EVIOCGRAB events to `/sdcard/Documents/Samport/samport_phone.log` and `/data/local/tmp/samport_actions.log` (rotates at 2 MB), pullable from Desktop via `GLOG`.
+
+### 8.4 Zero-Fork Thermal &amp; Battery Engineering (`0.0%` Idle CPU)
+Earlier prototypes polled Android state by spawning `dumpsys` child shells every few seconds, which could warm the phone during idle periods and fail under SELinux restrictions on sysfs battery nodes. `Fold8DeXDaemon` eliminates shell-fork overhead:
+- **Accurate Battery % &amp; Charging**: Primary read uses in-process Binder **`IBatteryPropertiesRegistrar.getProperty(BATTERY_PROPERTY_CAPACITY = 4, BATTERY_PROPERTY_STATUS = 6)`** (0 forks, <0.1 ms, immune to sysfs SELinux denials that previously caused stale `100%` readings), with `/sys/class/power_supply/battery/` and 15-second cached `dumpsys battery` fallbacks (`sBatteryPct` initialized to `-1` until verified).
+- **Keyguard, DND, Call Ringing &amp; Media Active State**: Read in-process via cached Binder reflection handles (`IWindowManager.isKeyguardLocked()`, `INotificationManager.getZenMode()`, `ITelecomService.isRinging()`, `IAudioService.isMusicActive()`).
 - **On-Demand Media Metadata**: `dumpsys media_session` is queried **only** while audio is actively playing (`isMusicActive() == true`) and throttled to once every 10 seconds (or immediately after a `MEDIA_CTRL` button press).
 - **12-Second Idle Sleep**: When no desktop client has polled `GET_CONTINUITY_STATE` within the last 15 seconds, the monitor thread backs off to a 12-second sleep (`0.0%` idle CPU on both `com.fold8.dex` and `Fold8DeXDaemon`).
 - **Zero macOS ADB Polling Storm**: `SamportApp.swift` checks USB cable presence via lightweight `adb devices` only when idle and avoids repeated Python controller subprocess polls.
@@ -238,11 +284,12 @@ Earlier prototypes polled Android state by spawning `dumpsys` child shells every
 Because 100% of the Galaxy side (`Samport.apk` + `fold8-dex-daemon.jar`) communicates over standard TCP/UDP sockets (`RTSP :7236`, `RTP-over-TCP :19000`, `UIBC`, `UDP :7237/:7238/:7239`, `TCP :7240`), the Android stack is completely OS-agnostic:
 
 1. **macOS Native Client (`macos/SamportApp.swift`)**:
-   - **UI &amp; Input**: `AppKit` (`NSWindow`, `PhoneMirrorHoverRootView`, `PhoneMirrorHoverHeaderView`, `NSTextInputClient`, `NSStatusItem`, `UNUserNotificationCenter`, live `EN`/`VI` localization).
-   - **Video**: Apple `VideoToolbox` / `CMVideoFormatDescription` / `AVSampleBufferDisplayLayer`.
+   - **Architecture**: Universal Binary (`arm64` Apple Silicon + `x86_64` Intel).
+   - **UI &amp; Input**: `AppKit` (frameless transparent-titlebar Dashboard, `PhoneMirrorHoverRootView`, `PhoneMirrorHoverHeaderView`, `NSTextInputClient`, SF-Symbol `NSStatusItem` Menu Bar with compact `Utilities` &amp; `Preferences` submenus, `UNUserNotificationCenter`, live `EN`/`VI` localization, zero emojis).
+   - **Video**: Apple `VideoToolbox` / `CMVideoFormatDescription` / off-Main-Thread `AVSampleBufferDisplayLayer` (`.linear` magnification filter).
    - **Audio**: Apple `AudioToolbox` (`AudioQueueNewOutput`, 48 kHz 16-bit Big-Endian Stereo LPCM).
 2. **Windows &amp; Linux Native Client (`desktop/samport_desktop.py`)**:
-   - **UI &amp; Input**: `PySide6` (`Qt6` `QMainWindow`, `QSystemTrayIcon`, `QInputMethodEvent` for Vietnamese/Unicode IME, `QGuiApplication.clipboard()`, Explorer/File Manager drag-and-drop).
+   - **UI &amp; Input**: `PySide6` (`Qt6` single-button `Connect` Dashboard, `QSystemTrayIcon`, `QInputMethodEvent` for Vietnamese/Unicode IME, `QGuiApplication.clipboard()`, Explorer/File Manager drag-and-drop, Auto/Manual DeX resolution selector, unified action logs, zero emojis).
    - **Video**: `PyAV` (`FFmpeg` `av.CodecContext.create("h264", "r")` with `SLICE` multi-threading) with zero-pillarbox rendering in `QPainter`.
    - **Audio**: `PySide6.QtMultimedia.QAudioSink` (`WASAPI` on Windows, `PipeWire`/`PulseAudio` on Linux) with real-time Big-Endian -> Little-Endian LPCM conversion.
    - **CI &amp; Packaging**: `desktop/build_windows.bat`, `desktop/build_linux.sh`, and `.github/workflows/build_cross_platform.yml` build standalone executables bundled with `Samport.apk` and `fold8-dex-daemon.jar`.
