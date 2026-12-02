@@ -17,15 +17,17 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-public final class MainActivity extends Activity implements DeXController.StatusCallback {
+/**
+ * Minimalist iPhone-Mirroring-style Phone Ready UI:
+ * - Only displays the DeX / Mirror mode toggle and a single Start / Stop button to make the phone ready
+ *   to accept incoming remote connections from Mac / PC (never proactively initiates a remote session).
+ */
+public final class MainActivity extends Activity {
 
     private TextView tvStatus;
     private TextView tabDeX;
-    private TextView tabPhone;
-    private LinearLayout foldScreenPill;
-    private TextView tabCoverScreen;
-    private TextView tabInnerScreen;
-    private Button btnToggleDeX;
+    private TextView tabMirror;
+    private Button btnStartStop;
 
     private final BroadcastReceiver stateReceiver = new BroadcastReceiver() {
         @Override
@@ -40,6 +42,10 @@ public final class MainActivity extends Activity implements DeXController.Status
         DeXController.setRemoteWakeEnabled(this, true);
         buildUi();
         DeXBridgeService.startIfEnabled(this);
+        DeXController.syncRemoteConfigToDaemon(this);
+        DeXController.logPhoneAction("UI", "MainActivity opened (ready="
+                + DeXController.isRemoteReady(this) + ", mode="
+                + (DeXController.getSelectedWfdMode(this) == 0 ? "Mirror" : "DeX") + ")");
     }
 
     @Override
@@ -51,6 +57,7 @@ public final class MainActivity extends Activity implements DeXController.Status
         } else {
             registerReceiver(stateReceiver, filter);
         }
+        DeXController.syncRemoteConfigToDaemon(this);
         refreshUiState();
     }
 
@@ -88,33 +95,34 @@ public final class MainActivity extends Activity implements DeXController.Status
             logoView.setImageResource(logoResId);
         }
         logoView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(104), dp(104));
+        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(96), dp(96));
         logoLp.bottomMargin = dp(16);
         root.addView(logoView, logoLp);
 
         TextView title = new TextView(this);
         title.setText("Samport");
         title.setTextColor(Color.WHITE);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 28);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
         root.addView(title);
 
         tvStatus = new TextView(this);
-        tvStatus.setText(DeXController.tr("Đang tắt", "Disconnected"));
+        tvStatus.setText(DeXController.tr("Chưa sẵn sàng", "Not Ready"));
         tvStatus.setTextColor(Color.parseColor("#8B949E"));
         tvStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         tvStatus.setGravity(Gravity.CENTER);
-        tvStatus.setPadding(0, dp(8), 0, dp(20));
+        tvStatus.setPadding(0, dp(8), 0, dp(24));
         root.addView(tvStatus);
 
+        // Single Mode Toggle: DeX | Mirror
         LinearLayout modePill = new LinearLayout(this);
         modePill.setOrientation(LinearLayout.HORIZONTAL);
         modePill.setGravity(Gravity.CENTER);
         modePill.setPadding(dp(4), dp(4), dp(4), dp(4));
-        modePill.setBackground(roundedBg(Color.parseColor("#11183C"), 20));
-        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(dp(240), dp(42));
-        pillLp.bottomMargin = dp(20);
+        modePill.setBackground(roundedBg(Color.parseColor("#11183C"), 21));
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(dp(240), dp(44));
+        pillLp.bottomMargin = dp(22);
 
         tabDeX = new TextView(this);
         tabDeX.setText("DeX");
@@ -123,57 +131,32 @@ public final class MainActivity extends Activity implements DeXController.Status
         tabDeX.setGravity(Gravity.CENTER);
         tabDeX.setOnClickListener(v -> onModeSelected(2));
 
-        tabPhone = new TextView(this);
-        tabPhone.setText(DeXController.tr("Điện thoại", "Phone"));
-        tabPhone.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        tabPhone.setTypeface(Typeface.DEFAULT_BOLD);
-        tabPhone.setGravity(Gravity.CENTER);
-        tabPhone.setOnClickListener(v -> onModeSelected(0));
+        tabMirror = new TextView(this);
+        tabMirror.setText("Mirror");
+        tabMirror.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        tabMirror.setTypeface(Typeface.DEFAULT_BOLD);
+        tabMirror.setGravity(Gravity.CENTER);
+        tabMirror.setOnClickListener(v -> onModeSelected(0));
 
         LinearLayout.LayoutParams tabLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.0f);
         modePill.addView(tabDeX, tabLp);
-        modePill.addView(tabPhone, tabLp);
+        modePill.addView(tabMirror, tabLp);
         root.addView(modePill, pillLp);
 
-        foldScreenPill = new LinearLayout(this);
-        foldScreenPill.setOrientation(LinearLayout.HORIZONTAL);
-        foldScreenPill.setGravity(Gravity.CENTER);
-        foldScreenPill.setPadding(dp(4), dp(4), dp(4), dp(4));
-        foldScreenPill.setBackground(roundedBg(Color.parseColor("#11183C"), 18));
-        LinearLayout.LayoutParams foldPillLp = new LinearLayout.LayoutParams(dp(240), dp(38));
-        foldPillLp.bottomMargin = dp(20);
-
-        tabCoverScreen = new TextView(this);
-        tabCoverScreen.setText(DeXController.tr("Màn ngoài", "Cover Screen"));
-        tabCoverScreen.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        tabCoverScreen.setTypeface(Typeface.DEFAULT_BOLD);
-        tabCoverScreen.setGravity(Gravity.CENTER);
-        tabCoverScreen.setOnClickListener(v -> onFoldScreenSelected(false));
-
-        tabInnerScreen = new TextView(this);
-        tabInnerScreen.setText(DeXController.tr("Màn trong", "Inner Screen"));
-        tabInnerScreen.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        tabInnerScreen.setTypeface(Typeface.DEFAULT_BOLD);
-        tabInnerScreen.setGravity(Gravity.CENTER);
-        tabInnerScreen.setOnClickListener(v -> onFoldScreenSelected(true));
-
-        foldScreenPill.addView(tabCoverScreen, tabLp);
-        foldScreenPill.addView(tabInnerScreen, tabLp);
-        root.addView(foldScreenPill, foldPillLp);
-
-        btnToggleDeX = new Button(this);
-        btnToggleDeX.setAllCaps(false);
-        btnToggleDeX.setTextColor(Color.WHITE);
-        btnToggleDeX.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
-        btnToggleDeX.setTypeface(Typeface.DEFAULT_BOLD);
-        btnToggleDeX.setPadding(dp(28), dp(18), dp(28), dp(18));
-        btnToggleDeX.setOnClickListener(v -> onToggleClicked());
+        // Single Ready Toggle Button: Start / Stop (Passive — waits for Computer to connect)
+        btnStartStop = new Button(this);
+        btnStartStop.setAllCaps(false);
+        btnStartStop.setTextColor(Color.WHITE);
+        btnStartStop.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        btnStartStop.setTypeface(Typeface.DEFAULT_BOLD);
+        btnStartStop.setPadding(dp(28), dp(16), dp(28), dp(16));
+        btnStartStop.setOnClickListener(v -> onStartStopClicked());
 
         LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
                 dp(240),
                 LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        root.addView(btnToggleDeX, btnLp);
+        root.addView(btnStartStop, btnLp);
 
         setContentView(root);
     }
@@ -182,102 +165,79 @@ public final class MainActivity extends Activity implements DeXController.Status
         int current = DeXController.getSelectedWfdMode(this);
         if (current == mode) return;
         DeXController.setSelectedWfdMode(this, mode);
+        String modeName = (mode == 0) ? "Mirror" : "DeX";
+        DeXController.logPhoneAction("MODE", "Phone mode toggled to " + modeName
+                + " (ready=" + DeXController.isRemoteReady(this) + ")");
+        DeXController.syncRemoteConfigToDaemon(this);
+        DeXBridgeService.notifyTileUpdate(this);
         refreshUiState();
-        if (DeXController.isDeXMarkedActive(this)) {
-            tvStatus.setText(DeXController.tr("Đang chuyển chế độ...", "Switching mode..."));
-            DeXController.startDeXAsync(this, this);
-        }
     }
 
-    private void onFoldScreenSelected(boolean inner) {
-        boolean current = DeXController.isFoldInnerScreenSelected(this);
-        if (current == inner) return;
-        DeXController.setFoldInnerScreenSelected(this, inner);
-        refreshUiState();
-        if (DeXController.isDeXMarkedActive(this) && DeXController.getSelectedWfdMode(this) == 0) {
-            new Thread(() -> {
-                DeXController.sendLocalDaemonCommand(inner ? "SET_FOLD_SCREEN:INNER" : "SET_FOLD_SCREEN:OUTER", 2000);
-            }).start();
-        }
-    }
+    private void onStartStopClicked() {
+        boolean currentlyReady = DeXController.isRemoteReady(this);
+        int mode = DeXController.getSelectedWfdMode(this);
+        String modeName = (mode == 0) ? "Mirror" : "DeX";
 
-    private void onToggleClicked() {
-        boolean active = DeXController.isDeXMarkedActive(this);
-        btnToggleDeX.setEnabled(false);
-        if (!active) {
-            tvStatus.setText(DeXController.tr("Đang kết nối...", "Connecting..."));
-            DeXController.startDeXAsync(this, this);
+        if (!currentlyReady) {
+            // Mark phone READY to accept incoming connection from computer (NEVER initiates remote itself)
+            DeXController.setRemoteReady(this, true);
+            DeXBridgeService.startIfEnabled(this);
+            DeXController.syncRemoteConfigToDaemon(this);
+            DeXController.logPhoneAction("READY", "User tapped Start -> Phone READY for remote (" + modeName + ")");
         } else {
-            tvStatus.setText(DeXController.tr("Đang ngắt kết nối...", "Disconnecting..."));
-            DeXController.stopDeXAsync(this, this);
+            // Stop being ready + terminate any active remote session cleanly
+            DeXController.setRemoteReady(this, false);
+            DeXController.setDeXMarkedActive(this, false);
+            DeXController.logPhoneAction("READY", "User tapped Stop -> Phone NOT READY (stopping any active session)");
+            new Thread(() -> {
+                DeXController.sendLocalDaemonCommand("SET_REMOTE_CONFIG:0:" + mode, 1200);
+                DeXController.sendLocalDaemonCommand("STOP_WFD_DEX", 2500);
+                DeXController.sendUdpToMac(getApplicationContext(), "FOLD8_WFD_STOPPED");
+            }, "SamportStopReady").start();
         }
-    }
-
-    private boolean isFoldableDevice() {
-        try {
-            if (getPackageManager().hasSystemFeature("android.hardware.sensor.hinge_angle")) {
-                return true;
-            }
-            String model = Build.MODEL != null ? Build.MODEL.toUpperCase() : "";
-            if (model.startsWith("SM-F9")) {
-                return true;
-            }
-        } catch (Throwable ignored) {}
-        return false;
+        DeXBridgeService.notifyTileUpdate(this);
+        refreshUiState();
     }
 
     private void refreshUiState() {
+        final boolean ready = DeXController.isRemoteReady(this);
         final boolean active = DeXController.isDeXMarkedActive(this);
         final int wfdMode = DeXController.getSelectedWfdMode(this);
-        final boolean foldInner = DeXController.isFoldInnerScreenSelected(this);
-        final boolean foldable = isFoldableDevice();
+        final String modeLabel = (wfdMode == 0) ? "Mirror" : "DeX";
         runOnUiThread(() -> {
-            btnToggleDeX.setEnabled(true);
+            btnStartStop.setEnabled(true);
             if (wfdMode == 2) {
                 tabDeX.setTextColor(Color.WHITE);
-                tabDeX.setBackground(roundedBg(Color.parseColor("#2563EB"), 16));
-                tabPhone.setTextColor(Color.parseColor("#8B949E"));
-                tabPhone.setBackground(null);
-                foldScreenPill.setVisibility(android.view.View.GONE);
+                tabDeX.setBackground(roundedBg(Color.parseColor("#2563EB"), 17));
+                tabMirror.setTextColor(Color.parseColor("#8B949E"));
+                tabMirror.setBackground(null);
             } else {
-                tabPhone.setTextColor(Color.WHITE);
-                tabPhone.setBackground(roundedBg(Color.parseColor("#2563EB"), 16));
+                tabMirror.setTextColor(Color.WHITE);
+                tabMirror.setBackground(roundedBg(Color.parseColor("#2563EB"), 17));
                 tabDeX.setTextColor(Color.parseColor("#8B949E"));
                 tabDeX.setBackground(null);
-                foldScreenPill.setVisibility(foldable ? android.view.View.VISIBLE : android.view.View.GONE);
-                if (foldInner) {
-                    tabInnerScreen.setTextColor(Color.WHITE);
-                    tabInnerScreen.setBackground(roundedBg(Color.parseColor("#2563EB"), 14));
-                    tabCoverScreen.setTextColor(Color.parseColor("#8B949E"));
-                    tabCoverScreen.setBackground(null);
-                } else {
-                    tabCoverScreen.setTextColor(Color.WHITE);
-                    tabCoverScreen.setBackground(roundedBg(Color.parseColor("#2563EB"), 14));
-                    tabInnerScreen.setTextColor(Color.parseColor("#8B949E"));
-                    tabInnerScreen.setBackground(null);
-                }
             }
-            if (active) {
-                tvStatus.setText(wfdMode == 0
-                        ? DeXController.tr("Đang chiếu màn hình điện thoại", "Phone Mirror Active")
-                        : DeXController.tr("Đang phát Samsung DeX", "Samsung DeX Active"));
+
+            if (active && ready) {
+                tvStatus.setText(DeXController.tr(
+                        "Đang được điều khiển từ xa (" + modeLabel + ")",
+                        "Remote session active (" + modeLabel + ")"));
                 tvStatus.setTextColor(Color.parseColor("#3FB950"));
-                btnToggleDeX.setText(DeXController.tr("Tắt", "Turn Off"));
-                btnToggleDeX.setBackground(roundedBg(Color.parseColor("#DA3633"), 28));
+                btnStartStop.setText(DeXController.tr("Dừng", "Stop"));
+                btnStartStop.setBackground(roundedBg(Color.parseColor("#DA3633"), 28));
+            } else if (ready) {
+                tvStatus.setText(DeXController.tr(
+                        "Sẵn sàng kết nối (" + modeLabel + ")",
+                        "Ready for connection (" + modeLabel + ")"));
+                tvStatus.setTextColor(Color.parseColor("#38BDF8"));
+                btnStartStop.setText(DeXController.tr("Dừng", "Stop"));
+                btnStartStop.setBackground(roundedBg(Color.parseColor("#DA3633"), 28));
             } else {
-                tvStatus.setText(DeXController.tr("Đang tắt", "Disconnected"));
+                tvStatus.setText(DeXController.tr("Chưa sẵn sàng", "Not Ready"));
                 tvStatus.setTextColor(Color.parseColor("#8B949E"));
-                btnToggleDeX.setText(DeXController.tr("Bật", "Turn On"));
-                btnToggleDeX.setBackground(roundedBg(Color.parseColor("#2563EB"), 28));
+                btnStartStop.setText(DeXController.tr("Bắt đầu", "Start"));
+                btnStartStop.setBackground(roundedBg(Color.parseColor("#2563EB"), 28));
             }
         });
-    }
-
-    @Override
-    public void onLog(String message) {}
-
-    @Override
-    public void onStateChanged(boolean isActive, String statusText) {
-        refreshUiState();
     }
 }

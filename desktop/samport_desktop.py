@@ -78,6 +78,36 @@ try:
 except ImportError:
     av = None
 
+_LOG_LOCK = threading.Lock()
+
+
+def get_log_file_path() -> Path:
+    if sys.platform.startswith("win"):
+        base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Samport" / "logs"
+    else:
+        base = Path.home() / ".samport" / "logs"
+    base.mkdir(parents=True, exist_ok=True)
+    return base / "samport.log"
+
+
+def samport_log(category: str, message: str) -> None:
+    try:
+        from datetime import datetime
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        clean = str(message).replace("\n", " ").replace("\r", " ")
+        line = f"{ts} [{category.upper()}] {clean}\n"
+        with _LOG_LOCK:
+            log_path = get_log_file_path()
+            if log_path.exists() and log_path.stat().st_size > 5 * 1024 * 1024:
+                rot = log_path.with_suffix(".log.1")
+                if rot.exists():
+                    rot.unlink(missing_ok=True)
+                log_path.rename(rot)
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(line)
+    except Exception:
+        pass
+
 
 # ---------------------------------------------------------------------------
 # Localization Helper (Auto Vietnamese / English)
@@ -592,36 +622,20 @@ class WFDSinkSession:
                 if not self.use_wifi_lan and self.serial:
                     run_adb(["shell", wfd_cfg_cmd], self.serial)
                 transport_tok = "WIFI" if self.use_wifi_lan else "USB"
-                fold_suffix = (":INNER" if self.fold_inner_screen else ":OUTER") if self.wfd_mode == 0 else ""
                 res_w = getattr(self, "target_width", 1920)
                 res_h = getattr(self, "target_height", 1080)
                 res_suffix = f":{res_w}x{res_h}:{transport_tok}" if self.wfd_mode == 2 else f":{transport_tok}"
-                resp = self.send_daemon_cmd(f"START_WFD_DEX:{listen_ip}:{self.wfd_mode}{fold_suffix}{res_suffix}")
+                auth_tok = getattr(self, "auth_token", "")
+                auth_suffix = f":AUTH={auth_tok}" if auth_tok else ""
+                cmd_str = f"START_WFD_DEX:{listen_ip}:{self.wfd_mode}{res_suffix}{auth_suffix}"
+                samport_log("WFD", f"Sending {cmd_str}")
+                resp = self.send_daemon_cmd(cmd_str)
                 if resp and resp.startswith("OK:STARTED:"):
+                    samport_log("WFD", f"Daemon started WFD: {resp}")
                     time.sleep(0.65)
                 else:
-                    run_adb(["shell", "settings put global touch_keyboard 1; settings put global keyboard_dex 1; settings put secure show_ime_with_hard_keyboard 0"], self.serial)
-                    run_adb(["shell", wfd_cfg_cmd], self.serial)
-                    run_adb(["shell", "service call display 15"], self.serial)
-                    time.sleep(0.65)
-                    if self.wfd_mode == 0:
-                        st_cmd = "cmd device_state state 3;" if self.fold_inner_screen else "cmd device_state state 0;"
-                        run_adb(["shell", f"{st_cmd} input keyevent 224; wm dismiss-keyguard >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7; svc power stayon true >/dev/null 2>&1; cmd media_session volume --stream 3 --set 15 >/dev/null 2>&1"], self.serial)
-                    run_adb(["shell", "settings put global wifi_display_on 1"], self.serial)
-                    time.sleep(0.25)
-                    sink_name = "PC Mirror" if self.wfd_mode == 0 else "PC DeX"
-                    binder_cmd = (
-                        f'service call display 33 i32 1 s16 "02:11:22:33:44:55" '
-                        f's16 "{listen_ip}" s16 "7236" s16 "{sink_name}" '
-                        f'i32 2 i32 0 i32 {self.wfd_mode} i32 4 '
-                        f'i32 1 s16 "connection-type" s16 "2" '
-                        f'i32 1 s16 "mode" s16 "{self.wfd_mode}" '
-                        f'i32 1 s16 "frequency" s16 "5180" '
-                        f'i32 1 s16 "high_resolution_mode" s16 "true" '
-                        f'i32 0 i32 0 null'
-                    )
-                    run_adb(["shell", binder_cmd], self.serial)
-                    time.sleep(0.75)
+                    samport_log("WFD", f"Daemon rejected/failed START_WFD_DEX: {resp}")
+                    return
 
             rtsp = socket.create_connection((connect_host, 7236), timeout=8.0)
             self._rtsp_sock = rtsp
@@ -1318,64 +1332,26 @@ class SamportMainWindow(QMainWindow):
         title_lbl.setStyleSheet("color: #FFFFFF;")
         layout.addWidget(title_lbl)
 
-        self.status_lbl = QLabel(tr("Đang tắt", "Disconnected"))
+        self.status_lbl = QLabel(tr("Bấm Bắt đầu trên điện thoại", "Tap Start on your phone"))
         self.status_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.status_lbl.setFont(QFont("Segoe UI", 10, QFont.Weight.Medium))
-        self.status_lbl.setStyleSheet("color: #A0A8B8; margin-bottom: 6px;")
+        self.status_lbl.setStyleSheet("color: #A0A8B8; margin-bottom: 10px;")
         layout.addWidget(self.status_lbl)
 
-        # 2-Way Mode Selector Pill: DeX | Điện thoại (Phone)
-        mode_pill = QWidget()
-        mode_pill.setFixedSize(200, 38)
-        mode_pill.setStyleSheet("background-color: #11183C; border-radius: 19px;")
-        mode_row = QHBoxLayout(mode_pill)
-        mode_row.setContentsMargins(3, 3, 3, 3)
-        mode_row.setSpacing(2)
-
-        self.btn_mode_dex = QPushButton("DeX")
-        self.btn_mode_dex.setFixedSize(96, 32)
-        self.btn_mode_dex.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_mode_dex.clicked.connect(lambda: self._switch_wfd_mode(2))
-
-        self.btn_mode_phone = QPushButton(tr("Điện thoại", "Phone"))
-        self.btn_mode_phone.setFixedSize(96, 32)
-        self.btn_mode_phone.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_mode_phone.clicked.connect(lambda: self._switch_wfd_mode(0))
-
-        mode_row.addWidget(self.btn_mode_dex)
-        mode_row.addWidget(self.btn_mode_phone)
-        layout.addWidget(mode_pill, 0, Qt.AlignmentFlag.AlignCenter)
-
-        # Fold8 Screen Selector Pill: Màn ngoài (Cover) | Màn trong (Inner)
-        self.fold_pill = QWidget()
-        self.fold_pill.setFixedSize(200, 34)
-        self.fold_pill.setStyleSheet("background-color: #11183C; border-radius: 17px;")
-        fold_row = QHBoxLayout(self.fold_pill)
-        fold_row.setContentsMargins(3, 3, 3, 3)
-        fold_row.setSpacing(2)
-
-        self.btn_fold_cover = QPushButton(tr("Màn ngoài", "Cover"))
-        self.btn_fold_cover.setFixedSize(96, 28)
-        self.btn_fold_cover.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_fold_cover.clicked.connect(lambda: self._switch_fold_screen(False))
-
-        self.btn_fold_inner = QPushButton(tr("Màn trong", "Inner"))
-        self.btn_fold_inner.setFixedSize(96, 28)
-        self.btn_fold_inner.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_fold_inner.clicked.connect(lambda: self._switch_fold_screen(True))
-
-        fold_row.addWidget(self.btn_fold_cover)
-        fold_row.addWidget(self.btn_fold_inner)
-        layout.addWidget(self.fold_pill, 0, Qt.AlignmentFlag.AlignCenter)
-
-        # Single Toggle Button: Bật / Tắt (Turn On / Turn Off)
-        self.btn_toggle = QPushButton(tr("Bật", "Turn On"))
-        self.btn_toggle.setFixedSize(200, 50)
+        # Single Connect Button (DeX / Mirror mode is chosen on the phone)
+        self.btn_toggle = QPushButton(tr("Kết nối", "Connect"))
+        self.btn_toggle.setFixedSize(200, 48)
         self.btn_toggle.setFont(QFont("Segoe UI", 13, QFont.Weight.Bold))
         self.btn_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_toggle.clicked.connect(self._on_toggle_clicked)
         layout.addWidget(self.btn_toggle, 0, Qt.AlignmentFlag.AlignCenter)
 
+        self.phone_remote_ready = False
+        self.phone_preferred_mode = 2
+        self.waiting_mirror_auth = False
+        self.pending_auth_token = ""
+        self.auth_cancel_flag = False
+        samport_log("APP", f"Samport Desktop launched (log: {get_log_file_path()})")
         self._update_toggle_ui()
 
     def _pill_tab_style(self, active: bool, radius: int) -> str:
@@ -1384,42 +1360,49 @@ class SamportMainWindow(QMainWindow):
         return f"QPushButton {{ background-color: transparent; color: #A0A8B8; border: none; border-radius: {radius}px; font-weight: bold; }}"
 
     def _update_toggle_ui(self) -> None:
-        is_dex = self.selected_wfd_mode == 2
-        self.btn_mode_dex.setStyleSheet(self._pill_tab_style(is_dex, 16))
-        self.btn_mode_phone.setStyleSheet(self._pill_tab_style(not is_dex, 16))
-        self.fold_pill.setVisible((not is_dex) and self.phone_is_foldable)
-
-        self.btn_fold_cover.setStyleSheet(self._pill_tab_style(not self.selected_fold_inner, 14))
-        self.btn_fold_inner.setStyleSheet(self._pill_tab_style(self.selected_fold_inner, 14))
-
         if hasattr(self, "tb_btn_cover") and self.tb_btn_cover is not None:
             self.tb_btn_cover.setStyleSheet(self._pill_tab_style(not self.selected_fold_inner, 11))
             self.tb_btn_inner.setStyleSheet(self._pill_tab_style(self.selected_fold_inner, 11))
 
-        if self.wfd_session is not None and self.wfd_session.is_running:
+        if getattr(self, "waiting_mirror_auth", False):
+            self.status_lbl.setText(tr("Xác thực vân tay / mật khẩu trên điện thoại...", "Authenticate on your phone..."))
+            self.status_lbl.setStyleSheet("color: #38BDF8; margin-bottom: 10px;")
+            self.btn_toggle.setText(tr("Hủy", "Cancel"))
+            self.btn_toggle.setStyleSheet(
+                "QPushButton { background-color: #DA3633; color: #FFFFFF; border: none; border-radius: 24px; font-weight: bold; }"
+            )
+        elif self.wfd_session is not None and self.wfd_session.is_running:
             if self.wfd_session.wfd_mode == 0:
                 self.status_lbl.setText(
-                    tr(f"Đang chiếu {self.phone_device_name} (Không dây)", f"Mirroring {self.phone_device_name} (Wireless)")
+                    tr(f"Đang chiếu {self.phone_device_name} (Wi-Fi)", f"Mirroring {self.phone_device_name} (Wi-Fi)")
                     if self.wfd_session.use_wifi_lan
-                    else tr(f"Đang chiếu {self.phone_device_name} (Có dây USB-C)", f"Mirroring {self.phone_device_name} (USB-C Wired)")
+                    else tr(f"Đang chiếu {self.phone_device_name} (USB-C)", f"Mirroring {self.phone_device_name} (USB-C)")
                 )
             else:
                 self.status_lbl.setText(
-                    tr("Đang phát DeX (Không dây)", "DeX Active (Wireless)")
+                    tr("Đang phát DeX (Wi-Fi)", "DeX Active (Wi-Fi)")
                     if self.wfd_session.use_wifi_lan
-                    else tr("Đang phát DeX (Có dây USB-C)", "DeX Active (USB-C Wired)")
+                    else tr("Đang phát DeX (USB-C)", "DeX Active (USB-C)")
                 )
-            self.status_lbl.setStyleSheet("color: #3FB950; margin-bottom: 6px;")
-            self.btn_toggle.setText(tr("Tắt", "Turn Off"))
+            self.status_lbl.setStyleSheet("color: #3FB950; margin-bottom: 10px;")
+            self.btn_toggle.setText(tr("Ngắt kết nối", "Disconnect"))
             self.btn_toggle.setStyleSheet(
-                "QPushButton { background-color: #DA3633; color: #FFFFFF; border: none; border-radius: 25px; font-weight: bold; }"
+                "QPushButton { background-color: #DA3633; color: #FFFFFF; border: none; border-radius: 24px; font-weight: bold; }"
+            )
+        elif getattr(self, "phone_remote_ready", False):
+            mode_name = "Mirror" if getattr(self, "phone_preferred_mode", 2) == 0 else "DeX"
+            self.status_lbl.setText(tr(f"Sẵn sàng • {mode_name}", f"Ready • {mode_name}"))
+            self.status_lbl.setStyleSheet("color: #38BDF8; margin-bottom: 10px;")
+            self.btn_toggle.setText(tr("Kết nối", "Connect"))
+            self.btn_toggle.setStyleSheet(
+                "QPushButton { background-color: #2563EB; color: #FFFFFF; border: none; border-radius: 24px; font-weight: bold; }"
             )
         else:
-            self.status_lbl.setText(tr("Đang tắt", "Disconnected"))
-            self.status_lbl.setStyleSheet("color: #A0A8B8; margin-bottom: 6px;")
-            self.btn_toggle.setText(tr("Bật", "Turn On"))
+            self.status_lbl.setText(tr("Bấm Bắt đầu trên điện thoại", "Tap Start on your phone"))
+            self.status_lbl.setStyleSheet("color: #A0A8B8; margin-bottom: 10px;")
+            self.btn_toggle.setText(tr("Kết nối", "Connect"))
             self.btn_toggle.setStyleSheet(
-                "QPushButton { background-color: #2563EB; color: #FFFFFF; border: none; border-radius: 25px; font-weight: bold; }"
+                "QPushButton { background-color: #2563EB; color: #FFFFFF; border: none; border-radius: 24px; font-weight: bold; }"
             )
 
     def _switch_wfd_mode(self, mode: int) -> None:
@@ -1468,25 +1451,109 @@ class SamportMainWindow(QMainWindow):
             self.display_win.resize(iw, ih + 34)
 
     def _on_toggle_clicked(self) -> None:
-        if self.wfd_session is not None:
+        if getattr(self, "waiting_mirror_auth", False):
+            self.auth_cancel_flag = True
+            tok = getattr(self, "pending_auth_token", "")
+            self.waiting_mirror_auth = False
+            self.pending_auth_token = ""
+            samport_log("AUTH", f"User cancelled Mirror auth on PC (token={tok})")
+            if tok:
+                threading.Thread(target=lambda: self.send_daemon_cmd_sync(f"CANCEL_AUTH:{tok}"), daemon=True).start()
+            self._update_toggle_ui()
+        elif self.wfd_session is not None:
             self._stop_session()
         else:
             self._start_session()
 
     def _start_session(self) -> None:
         self.user_initiated_stop = False
-        usb_serial = detect_physical_usb_serial()
-        if usb_serial:
-            self.active_serial = usb_serial
-            self._open_display_window(use_wifi_lan=False, phone_ip="127.0.0.1", already_triggered=False)
-            self._update_toggle_ui()
-            return
-        if self.active_wifi_ip:
-            self.status_lbl.setText(tr("Đang kết nối...", "Connecting..."))
-            self.send_udp_to_phone(self.active_wifi_ip, f"MAC_REQUEST_START:{self.selected_wfd_mode}")
-            return
-        self.status_lbl.setText(tr("Đang tìm Fold8 trên Wi-Fi...", "Searching for Fold8 on Wi-Fi..."))
-        self.send_udp_to_phone("255.255.255.255", f"MAC_REQUEST_START:{self.selected_wfd_mode}")
+        self.auth_cancel_flag = False
+        samport_log("CONNECT", "User clicked Connect on PC")
+        self.status_lbl.setText(tr("Đang kiểm tra trạng thái điện thoại...", "Checking phone status..."))
+
+        def worker():
+            usb_serial = detect_physical_usb_serial()
+            use_wifi = not bool(usb_serial)
+            target_ip = self.active_wifi_ip or ""
+            if usb_serial:
+                self.active_serial = usb_serial
+                run_adb(["forward", "tcp:7240", "tcp:7240"], usb_serial)
+            elif not target_ip:
+                samport_log("CONNECT", "Phone not found on USB or Wi-Fi")
+                QTimer.singleShot(0, lambda: self.status_lbl.setText(tr("Không tìm thấy điện thoại", "Phone not found")))
+                return
+
+            host = target_ip if use_wifi else "127.0.0.1"
+            cfg = self.send_daemon_cmd_sync("GET_REMOTE_CONFIG") or ""
+            if not cfg.startswith("REMOTE_CONFIG:"):
+                samport_log("CONNECT", f"Phone daemon unreachable ({host}:7240)")
+                QTimer.singleShot(0, lambda: self.status_lbl.setText(tr("Không kết nối được điện thoại", "Cannot reach phone")))
+                return
+            parts = cfg[len("REMOTE_CONFIG:"):].split(":")
+            ready = len(parts) >= 1 and parts[0].strip() == "1"
+            mode = 0 if (len(parts) >= 2 and parts[1].strip() == "0") else 2
+            self.phone_remote_ready = ready
+            self.phone_preferred_mode = mode
+            self.selected_wfd_mode = mode
+
+            if not ready:
+                samport_log("CONNECT", "Blocked: phone is NOT Ready")
+                QTimer.singleShot(0, lambda: (
+                    self._update_toggle_ui(),
+                    self.status_lbl.setText(tr("Hãy mở Samport trên điện thoại và bấm Bắt đầu", "Open Samport on phone and tap Start")),
+                ))
+                return
+
+            if mode == 2:
+                samport_log("CONNECT", f"Phone Ready in DeX mode -> opening DeX ({'Wi-Fi' if use_wifi else 'USB'})")
+                QTimer.singleShot(0, lambda: (
+                    self._open_display_window(use_wifi_lan=use_wifi, phone_ip=host, already_triggered=False),
+                    self._update_toggle_ui(),
+                ))
+                return
+
+            # Mirror mode -> prompt fingerprint / passcode on phone first
+            transport_tok = "WIFI" if use_wifi else "USB"
+            init_resp = self.send_daemon_cmd_sync(f"START_WFD_DEX:{host}:0:{transport_tok}") or ""
+            if not init_resp.startswith("AUTH_REQUIRED:"):
+                samport_log("AUTH", f"Unexpected auth init reply: {init_resp}")
+                QTimer.singleShot(0, lambda: self.status_lbl.setText(tr("Không thể xác thực trên điện thoại", "Phone authentication failed")))
+                return
+            tok = init_resp.split(":")[1].strip()
+            self.waiting_mirror_auth = True
+            self.pending_auth_token = tok
+            samport_log("AUTH", f"Prompted phone fingerprint/passcode (token={tok})")
+            QTimer.singleShot(0, self._update_toggle_ui)
+
+            deadline = time.time() + 62.0
+            while not self.auth_cancel_flag and time.time() < deadline:
+                time.sleep(0.4)
+                if self.auth_cancel_flag:
+                    break
+                st = self.send_daemon_cmd_sync(f"CHECK_AUTH:{tok}") or ""
+                if st == "AUTH_OK":
+                    samport_log("AUTH", f"Phone authentication APPROVED (token={tok}) -> starting Mirror")
+                    self.waiting_mirror_auth = False
+                    self.pending_auth_token = ""
+                    QTimer.singleShot(0, lambda t=tok: (
+                        self._open_display_window(use_wifi_lan=use_wifi, phone_ip=host, already_triggered=False, auth_token=t),
+                        self._update_toggle_ui(),
+                    ))
+                    return
+                if st in ("AUTH_DENIED", "AUTH_TIMEOUT"):
+                    samport_log("AUTH", f"Phone authentication {st} (token={tok})")
+                    self.waiting_mirror_auth = False
+                    self.pending_auth_token = ""
+                    QTimer.singleShot(0, lambda: (
+                        self._update_toggle_ui(),
+                        self.status_lbl.setText(tr("Đã hủy xác thực trên điện thoại", "Authentication cancelled on phone")),
+                    ))
+                    return
+            self.waiting_mirror_auth = False
+            self.pending_auth_token = ""
+            QTimer.singleShot(0, self._update_toggle_ui)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _stop_session(self) -> None:
         self.user_initiated_stop = True
@@ -1511,7 +1578,7 @@ class SamportMainWindow(QMainWindow):
         if win is not None:
             win.close()
 
-    def _open_display_window(self, use_wifi_lan: bool, phone_ip: str, already_triggered: bool) -> None:
+    def _open_display_window(self, use_wifi_lan: bool, phone_ip: str, already_triggered: bool, auth_token: str = "") -> None:
         if self.wfd_session is not None:
             prev = self.wfd_session
             self.wfd_session = None
@@ -1609,6 +1676,7 @@ class SamportMainWindow(QMainWindow):
         session.target_width = 1920 if is_phone_mode else tw
         session.target_height = 1080 if is_phone_mode else th
         session.fps = 60 if is_phone_mode else tfps
+        session.auth_token = auth_token
 
         vwidget = DeXInteractiveWidget(
             is_phone_mirror=is_phone_mode,
@@ -1747,38 +1815,13 @@ class SamportMainWindow(QMainWindow):
 
     def _on_udp_trigger(self, msg: str) -> None:
         now = time.monotonic()
-        if msg.startswith("FOLD8_WFD_USB_READY:"):
-            if now - self._last_trigger_ts < 0.8:
-                return
-            self._last_trigger_ts = now
+        if msg.startswith("FOLD8_WFD_USB_READY:") or msg.startswith("FOLD8_WFD_READY:"):
             parts = msg.split(":")
             if len(parts) >= 2 and parts[1]:
                 self.active_wifi_ip = parts[1]
-            if len(parts) >= 4:
-                self.selected_wfd_mode = 0 if parts[3] == "0" else 2
-            usb_serial = detect_physical_usb_serial()
-            if usb_serial:
-                self.active_serial = usb_serial
-                self._open_display_window(use_wifi_lan=False, phone_ip="127.0.0.1", already_triggered=True)
-            elif self.active_wifi_ip:
-                self._open_display_window(use_wifi_lan=True, phone_ip=self.active_wifi_ip, already_triggered=False)
-        elif msg.startswith("FOLD8_WFD_READY:"):
-            if now - self._last_trigger_ts < 0.9:
-                return
-            self._last_trigger_ts = now
-            parts = msg.split(":")
-            if len(parts) < 2:
-                return
-            self.active_wifi_ip = parts[1]
-            if len(parts) >= 4:
-                self.selected_wfd_mode = 0 if parts[3] == "0" else 2
-            usb_serial = detect_physical_usb_serial()
-            if usb_serial:
-                self.active_serial = usb_serial
-                self._open_display_window(use_wifi_lan=False, phone_ip="127.0.0.1", already_triggered=False)
-            else:
-                self._open_display_window(use_wifi_lan=True, phone_ip=self.active_wifi_ip, already_triggered=True)
-        elif msg.startswith("FOLD8_STOP_DEX:"):
+            samport_log("UDP", f"Ignored unsolicited phone trigger (passive model): {msg}")
+        elif msg.startswith("FOLD8_STOP_DEX:") or msg.startswith("FOLD8_WFD_STOPPED"):
+            samport_log("SESSION", f"Received stop signal from phone: {msg}")
             self._stop_session()
         elif msg.startswith("FOLD8_NOTIF:"):
             self._process_incoming_notification(msg[len("FOLD8_NOTIF:"):])
@@ -1961,17 +2004,9 @@ class SamportMainWindow(QMainWindow):
 
         menu.addSeparator()
 
-        act_dex = QAction("Samsung DeX", self)
-        act_dex.triggered.connect(lambda: (setattr(self, "selected_wfd_mode", 2), self._update_toggle_ui(), self._on_toggle_clicked()))
-        menu.addAction(act_dex)
-
-        act_mirror_out = QAction(tr("Chiếu màn ngoài", "Mirror Cover Screen"), self)
-        act_mirror_out.triggered.connect(lambda: (setattr(self, "selected_wfd_mode", 0), self._switch_fold_screen(False), self._start_session() if self.wfd_session is None else None))
-        menu.addAction(act_mirror_out)
-
-        act_mirror_in = QAction(tr("Chiếu màn trong", "Mirror Inner Screen"), self)
-        act_mirror_in.triggered.connect(lambda: (setattr(self, "selected_wfd_mode", 0), self._switch_fold_screen(True), self._start_session() if self.wfd_session is None else None))
-        menu.addAction(act_mirror_in)
+        act_connect = QAction(tr("Kết nối / Ngắt kết nối", "Connect / Disconnect"), self)
+        act_connect.triggered.connect(self._on_toggle_clicked)
+        menu.addAction(act_connect)
 
         menu.addSeparator()
 
@@ -2055,6 +2090,11 @@ class SamportMainWindow(QMainWindow):
             res_menu.addAction(act_r)
             self._res_actions[res_key] = act_r
 
+        prefs_menu.addSeparator()
+        act_logs = QAction(tr("Mở nhật ký thao tác (Logs)", "Open Action Logs"), self)
+        act_logs.triggered.connect(self._open_action_logs)
+        prefs_menu.addAction(act_logs)
+
         menu.addSeparator()
 
         act_quit = QAction(tr("Thoát Samport", "Quit Samport"), self)
@@ -2064,6 +2104,19 @@ class SamportMainWindow(QMainWindow):
         tray.setContextMenu(menu)
         tray.show()
         self.tray_icon = tray
+
+    def _open_action_logs(self) -> None:
+        log_path = get_log_file_path()
+        samport_log("LOGS", f"User opened action logs: {log_path}")
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(str(log_path))
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(log_path)])
+            else:
+                subprocess.Popen(["xdg-open", str(log_path)])
+        except Exception:
+            pass
 
     def _set_dex_resolution(self, key: str) -> None:
         self.selected_dex_res = key
@@ -2156,6 +2209,15 @@ class SamportMainWindow(QMainWindow):
             new_fold = parts[12] == "1"
             if new_fold != self.phone_is_foldable:
                 self.phone_is_foldable = new_fold
+                self.signals.status_updated.emit()
+        if len(parts) >= 14:
+            new_ready = parts[13] == "1"
+            new_mode = 0 if (len(parts) >= 15 and parts[14] == "0") else 2
+            if new_ready != getattr(self, "phone_remote_ready", False) or new_mode != getattr(self, "phone_preferred_mode", 2):
+                self.phone_remote_ready = new_ready
+                self.phone_preferred_mode = new_mode
+                if self.wfd_session is None:
+                    self.selected_wfd_mode = new_mode
                 self.signals.status_updated.emit()
 
         self.signals.continuity_updated.emit()

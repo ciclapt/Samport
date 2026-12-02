@@ -6,6 +6,68 @@ import Foundation
 import UserNotifications
 import VideoToolbox
 
+// MARK: - Persistent Rotating Action & Session Logger (~/Library/Logs/Samport/samport.log)
+
+final class SamportLogger {
+    static let shared = SamportLogger()
+    private let queue = DispatchQueue(label: "com.samport.logger", qos: .utility)
+    private let maxFileSize: UInt64 = 5 * 1024 * 1024
+    private let formatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return df
+    }()
+
+    var logDirectoryURL: URL {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return home.appendingPathComponent("Library/Logs/Samport", isDirectory: true)
+    }
+
+    var logFileURL: URL {
+        return logDirectoryURL.appendingPathComponent("samport.log")
+    }
+
+    var phoneLogFileURL: URL {
+        return logDirectoryURL.appendingPathComponent("samport_phone.log")
+    }
+
+    func log(_ category: String, _ message: String) {
+        let ts = formatter.string(from: Date())
+        let cleanMsg = message.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+        let line = "\(ts) [\(category.uppercased())] \(cleanMsg)\n"
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            let fm = FileManager.default
+            let dir = self.logDirectoryURL
+            let file = self.logFileURL
+            do {
+                if !fm.fileExists(atPath: dir.path) {
+                    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                }
+                if fm.fileExists(atPath: file.path),
+                   let attrs = try? fm.attributesOfItem(atPath: file.path),
+                   let size = attrs[.size] as? UInt64,
+                   size > self.maxFileSize {
+                    let rotated = dir.appendingPathComponent("samport.log.1")
+                    try? fm.removeItem(at: rotated)
+                    try? fm.moveItem(at: file, to: rotated)
+                }
+                if let data = line.data(using: .utf8) {
+                    if fm.fileExists(atPath: file.path),
+                       let handle = try? FileHandle(forWritingTo: file) {
+                        defer { try? handle.close() }
+                        _ = try? handle.seekToEnd()
+                        try? handle.write(contentsOf: data)
+                    } else {
+                        try data.write(to: file, options: .atomic)
+                    }
+                }
+            } catch {}
+        }
+    }
+}
+
 // MARK: - POSIX Socket Helpers
 
 private func createTCPListener(port: UInt16) -> Int32 {
@@ -1651,6 +1713,7 @@ final class WFDSinkSession {
     let wfdMode: Int
     let foldInnerScreen: Bool
     let alreadyTriggeredOnPhone: Bool
+    let authToken: String
     var suppressDisconnectCleanup = false
     let uibc = UIBCClient()
     let daemonInput = DaemonInputClient()
@@ -1687,6 +1750,7 @@ final class WFDSinkSession {
         wfdMode: Int = 2,
         foldInnerScreen: Bool = false,
         alreadyTriggeredOnPhone: Bool = false,
+        authToken: String = "",
         displayLayer: AVSampleBufferDisplayLayer,
         runADBCommand: @escaping ([String]) -> String,
         sendDaemonCommand: @escaping (String) -> String?,
@@ -1704,6 +1768,7 @@ final class WFDSinkSession {
         self.wfdMode = wfdMode
         self.foldInnerScreen = foldInnerScreen
         self.alreadyTriggeredOnPhone = alreadyTriggeredOnPhone
+        self.authToken = authToken
         self.demuxer = WFDTSStreamDemuxer(displayLayer: displayLayer)
         self.runADBCommand = runADBCommand
         self.sendDaemonCommand = sendDaemonCommand
@@ -1864,28 +1929,21 @@ final class WFDSinkSession {
             if !useWifiLAN {
                 _ = runADBCommand(["shell", wfdCfgCmd])
             }
-            let foldSuffix = (wfdMode == 0) ? (foldInnerScreen ? ":INNER" : ":OUTER") : ""
             let transportTok = useWifiLAN ? "WIFI" : "USB"
             let resSuffix = (wfdMode == 2) ? ":\(effW)x\(effH):\(transportTok)" : ":\(transportTok)"
-            if let daemonResp = sendDaemonCommand("START_WFD_DEX:\(listenIP):\(wfdMode)\(foldSuffix)\(resSuffix)"),
-               daemonResp.hasPrefix("OK:STARTED:") {
+            let authSuffix = authToken.isEmpty ? "" : ":AUTH=\(authToken)"
+            let startCmd = "START_WFD_DEX:\(listenIP):\(wfdMode)\(resSuffix)\(authSuffix)"
+            SamportLogger.shared.log("WFD", "Sending \(startCmd)")
+            let daemonResp = sendDaemonCommand(startCmd)
+            if let r = daemonResp, r.hasPrefix("OK:STARTED:") {
+                SamportLogger.shared.log("WFD", "Daemon started WFD: \(r)")
                 Thread.sleep(forTimeInterval: 0.65)
+            } else if let r = daemonResp, (r.hasPrefix("ERR:PHONE_NOT_READY") || r.hasPrefix("AUTH_REQUIRED:")) {
+                SamportLogger.shared.log("WFD", "Session gated by phone: \(r)")
+                return
             } else {
-                _ = runADBCommand(["shell", "settings put global touch_keyboard 1; settings put global keyboard_dex 1; settings put secure show_ime_with_hard_keyboard 0"])
-                _ = runADBCommand(["shell", wfdCfgCmd])
-                _ = runADBCommand(["shell", "service call display 15"])
-                Thread.sleep(forTimeInterval: 0.65)
-                if wfdMode == 0 {
-                    let stateCmd = foldInnerScreen ? "cmd device_state state 3;" : "cmd device_state state 0;"
-                    _ = runADBCommand(["shell", "\(stateCmd) input keyevent 224; wm dismiss-keyguard >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7; svc power stayon true >/dev/null 2>&1; cmd media_session volume --stream 3 --set 15 >/dev/null 2>&1"])
-                }
-                _ = runADBCommand(["shell", "settings", "put", "global", "wifi_display_on", "1"])
-                Thread.sleep(forTimeInterval: 0.25)
-
-                let sinkName = (wfdMode == 0) ? "MacBook Mirror" : "MacBook DeX"
-                let binderCmd = "service call display 33 i32 1 s16 \"02:11:22:33:44:55\" s16 \"\(listenIP)\" s16 \"7236\" s16 \"\(sinkName)\" i32 2 i32 0 i32 \(wfdMode) i32 4 i32 1 s16 \"connection-type\" s16 \"2\" i32 1 s16 \"mode\" s16 \"\(wfdMode)\" i32 1 s16 \"frequency\" s16 \"5180\" i32 1 s16 \"high_resolution_mode\" s16 \"true\" i32 0 i32 0 null"
-                _ = runADBCommand(["shell", binderCmd])
-                Thread.sleep(forTimeInterval: 0.75)
+                SamportLogger.shared.log("WFD", "Daemon command failed (\(daemonResp ?? "nil")) -> aborting WFD start")
+                return
             }
         }
 
@@ -2361,18 +2419,7 @@ final class PhoneMirrorHoverRootView: NSView {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     var window: NSWindow!
     var statusLabel: NSTextField!
-    var modePillView: NSView!
-    var modeDeXBgView: NSView!
-    var modePhoneBgView: NSView!
-    var modeDeXLabel: NSTextField!
-    var modePhoneLabel: NSTextField!
 
-    // Fold Screen Selector (Màn ngoài / Cover vs Màn trong / Inner) in Launcher & Titlebar
-    var foldScreenPillView: NSView!
-    var foldCoverBgView: NSView!
-    var foldInnerBgView: NSView!
-    var foldCoverLabel: NSTextField!
-    var foldInnerLabel: NSTextField!
     var logoImageView: NSImageView?
     var titleLabelField: NSTextField!
 
@@ -2389,7 +2436,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     var dexWindow: NSWindow?
     var dexView: DeXInteractiveView?
     var wfdSession: WFDSinkSession?
-    var selectedWfdMode: Int = 2 // 2 = Samsung DeX, 0 = Phone Mirror (iPhone Mirroring style)
+    var selectedWfdMode: Int = 2 // Driven by phone's DeX / Mirror toggle (2 = DeX, 0 = Mirror)
+    var phoneRemoteReady: Bool = false
+    var phonePreferredMode: Int = 2
+    var isWaitingForMirrorAuth: Bool = false
+    var pendingMirrorAuthToken: String = ""
+    var authCancelFlag: Bool = false
     var selectedFoldInnerScreen: Bool = false // false = Cover Screen (1248x1972), true = Inner Screen (2448x1848)
     var phoneLogicalSize = NSSize(width: 1248, height: 1972)
     var activeSerial: String?
@@ -2407,12 +2459,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     var userInitiatedStop = false
     var lastSyncedPhoneClipboard: String = ""
 
-    // MARK: - Samport Continuity Suite State (Menu Bar, Notifications/OTP, Media, Calls, Hotspot, Handoff)
+    // MARK: - Samport Continuity Suite State (Menu Bar, Notifications, Media, Calls, Hotspot, Handoff)
     var statusItem: NSStatusItem?
     var menuHeaderItem: NSMenuItem?
-    var menuDeXItem: NSMenuItem?
-    var menuMirrorOuterItem: NSMenuItem?
-    var menuMirrorInnerItem: NSMenuItem?
+    var menuConnectItem: NSMenuItem?
     var menuNowPlayingItem: NSMenuItem?
     var menuHotspotItem: NSMenuItem?
     var menuDndItem: NSMenuItem?
@@ -2636,7 +2686,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
-    func probePhoneAPKOverUDP() -> (ip: String, hasPerm: Bool, daemonAlive: Bool)? {
+    func probePhoneAPKOverUDP() -> (ip: String, hasPerm: Bool, daemonAlive: Bool, ready: Bool, mode: Int)? {
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
@@ -2682,7 +2732,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let ip = parts[1]
         let hasPerm = (parts[2] == "1")
         let daemonAlive = (parts[3] == "1")
-        return (ip, hasPerm, daemonAlive)
+        let ready = (parts.count >= 6) ? (parts[5] == "1") : false
+        let mode = (parts.count >= 7) ? ((parts[6] == "0") ? 0 : 2) : 2
+        return (ip, hasPerm, daemonAlive, ready, mode)
     }
 
     func startMacUdpTriggerListener() {
@@ -2747,61 +2799,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func handleIncomingPhoneUDP(_ msg: String) {
         let now = ProcessInfo.processInfo.systemUptime
-        if msg.hasPrefix("FOLD8_WFD_USB_READY:") {
-            guard now - lastTriggerTimestamp > 0.8 else { return }
-            lastTriggerTimestamp = now
+        // Passive-phone model: phone NEVER proactively initiates a remote session on Mac.
+        // We only record phone IP from discovery/ready beacons and honor Stop/Disconnect signals.
+        if msg.hasPrefix("FOLD8_WFD_USB_READY:") || msg.hasPrefix("FOLD8_WFD_READY:") {
             let parts = msg.components(separatedBy: ":")
-            let ip = parts.count >= 2 ? parts[1] : ""
-            let incomingMode: Int? = (parts.count >= 4) ? ((parts[3] == "0") ? 0 : 2) : nil
-            let usbSerial = detectPhysicalUSBCableSerial()
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                if !ip.isEmpty {
-                    self.activeWifiIP = ip
+            if parts.count >= 2 && !parts[1].isEmpty {
+                let ip = parts[1]
+                DispatchQueue.main.async { [weak self] in
+                    self?.activeWifiIP = ip
+                    self?.pollContinuityState()
                 }
-                if let m = incomingMode {
-                    self.selectedWfdMode = m
-                }
-                self.userInitiatedStop = false
-                if let serial = usbSerial {
-                    self.activeSerial = serial
-                    self.openDeXDisplayWindow(useWifiLAN: false, phoneIP: "127.0.0.1", fps: 60, alreadyTriggeredOnPhone: true)
-                } else if !ip.isEmpty {
-                    self.openDeXDisplayWindow(useWifiLAN: true, phoneIP: ip, fps: 60, alreadyTriggeredOnPhone: false)
-                }
-                self.updateToggleUI()
             }
-        } else if msg.hasPrefix("FOLD8_WFD_READY:") {
-            guard now - lastTriggerTimestamp > 0.9 else { return }
-            lastTriggerTimestamp = now
-            let parts = msg.components(separatedBy: ":")
-            guard parts.count >= 2 else { return }
-            let ip = parts[1]
-            let incomingMode: Int? = (parts.count >= 4) ? ((parts[3] == "0") ? 0 : 2) : nil
-            let usbSerial = detectPhysicalUSBCableSerial()
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                self.activeWifiIP = ip
-                if let m = incomingMode {
-                    self.selectedWfdMode = m
-                }
-                let modeChanged = (self.wfdSession != nil && self.wfdSession?.wfdMode != self.selectedWfdMode)
-                self.userInitiatedStop = false
-                if let serial = usbSerial {
-                    // USB-C cable is plugged in -> always prioritize wired USB-C transport
-                    self.activeSerial = serial
-                    if self.wfdSession == nil || (self.wfdSession?.useWifiLAN ?? true) || modeChanged {
-                        self.openDeXDisplayWindow(useWifiLAN: false, phoneIP: "127.0.0.1", fps: 60, alreadyTriggeredOnPhone: false)
-                    } else {
-                        self.dexWindow?.makeKeyAndOrderFront(nil)
-                    }
-                } else if self.wfdSession == nil || modeChanged {
-                    self.openDeXDisplayWindow(useWifiLAN: true, phoneIP: ip, fps: 60, alreadyTriggeredOnPhone: true)
-                } else {
-                    self.dexWindow?.makeKeyAndOrderFront(nil)
-                }
-                self.updateToggleUI()
-            }
+            SamportLogger.shared.log("UDP", "Ignored unsolicited remote trigger from phone (passive model): \(msg)")
         } else if msg.hasPrefix("FOLD8_NEED_BOOTSTRAP:") {
             guard now - lastTriggerTimestamp > 2.5 else { return }
             lastTriggerTimestamp = now
@@ -2809,15 +2818,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             guard parts.count >= 3 else { return }
             let ip = parts[1]
             let port = Int(parts[2]) ?? 0
+            SamportLogger.shared.log("BOOTSTRAP", "Phone requested post-reboot ADB bootstrap (\(ip):\(port))")
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 self?.bootstrapAfterRebootAndStartDeX(phoneIP: ip, tlsPort: port)
             }
-        } else if msg.hasPrefix("FOLD8_STOP_DEX:") {
-            guard now - lastTriggerTimestamp > 1.0 else { return }
+        } else if msg.hasPrefix("FOLD8_STOP_DEX:") || msg.hasPrefix("FOLD8_WFD_STOPPED") {
+            guard now - lastTriggerTimestamp > 0.6 else { return }
             lastTriggerTimestamp = now
+            SamportLogger.shared.log("SESSION", "Received remote stop signal from phone: \(msg)")
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 self.userInitiatedStop = true
+                self.authCancelFlag = true
+                self.isWaitingForMirrorAuth = false
+                self.pendingMirrorAuthToken = ""
                 let s = self.wfdSession
                 self.wfdSession = nil
                 s?.stop()
@@ -2876,12 +2890,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.activeWifiIP = phoneIP
-            if daemonBootstrapped {
-                self.openDeXDisplayWindow(useWifiLAN: true, phoneIP: phoneIP, fps: 60, alreadyTriggeredOnPhone: false)
-                self.updateToggleUI()
-            } else {
-                self.sendUDPToPhoneAPK(phoneIP: phoneIP, message: "MAC_REQUEST_START:\(self.selectedWfdMode)")
-            }
+            SamportLogger.shared.log("BOOTSTRAP", "Post-reboot daemon bootstrap finished (ok=\(daemonBootstrapped))")
+            self.pollContinuityState()
+            self.updateToggleUI()
         }
     }
 
@@ -3037,12 +3048,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self, !self.isSwitchingTransport, let active = self.wfdSession, active.isRunning else { return }
             let usbSerial = self.detectPhysicalUSBCableSerial()
-            if active.useWifiLAN, let serial = usbSerial {
-                // USB-C cable was plugged in while running wirelessly -> switch immediately to wired USB-C
+            if active.useWifiLAN, active.wfdMode == 2, let serial = usbSerial {
+                // USB-C cable was plugged in while running DeX wirelessly -> switch immediately to wired USB-C
                 DispatchQueue.main.async {
-                    guard !self.isSwitchingTransport, let s = self.wfdSession, s.useWifiLAN else { return }
+                    guard !self.isSwitchingTransport, let s = self.wfdSession, s.useWifiLAN, s.wfdMode == 2 else { return }
                     self.isSwitchingTransport = true
                     self.activeSerial = serial
+                    SamportLogger.shared.log("TRANSPORT", "USB-C plugged in mid-DeX -> switching to wired USB-C")
                     self.statusLabel.stringValue = self.tr("Đang chuyển sang Có dây USB-C...", "Switching to USB-C Wired...")
                     self.openDeXDisplayWindow(useWifiLAN: false, phoneIP: "127.0.0.1", fps: 60, alreadyTriggeredOnPhone: false)
                     self.isSwitchingTransport = false
@@ -3091,7 +3103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func buildWindow() {
-        let rect = NSRect(x: 0, y: 0, width: 300, height: 344)
+        let rect = NSRect(x: 0, y: 0, width: 300, height: 292)
         window = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
@@ -3107,12 +3119,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.center()
 
         guard let content = window.contentView else { return }
-        let hairline = NSColor(calibratedWhite: 1.0, alpha: 0.09).cgColor
-        let pillBg = NSColor(calibratedRed: 16.0/255.0, green: 23.0/255.0, blue: 58.0/255.0, alpha: 1.0).cgColor
         let activeBlue = NSColor(calibratedRed: 37.0/255.0, green: 99.0/255.0, blue: 235.0/255.0, alpha: 1.0).cgColor
 
         if let logo = appLogoImage() {
-            let iconView = NSImageView(frame: NSRect(x: (rect.width - 76) / 2, y: 232, width: 76, height: 76))
+            let iconView = NSImageView(frame: NSRect(x: (rect.width - 76) / 2, y: 180, width: 76, height: 76))
             iconView.image = logo
             iconView.imageScaling = .scaleProportionallyUpOrDown
             content.addSubview(iconView)
@@ -3123,126 +3133,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         titleLabel.font = NSFont.systemFont(ofSize: 22, weight: .bold)
         titleLabel.textColor = .white
         titleLabel.alignment = .center
-        titleLabel.frame = NSRect(x: 20, y: 194, width: rect.width - 40, height: 28)
+        titleLabel.frame = NSRect(x: 20, y: 142, width: rect.width - 40, height: 28)
         content.addSubview(titleLabel)
         self.titleLabelField = titleLabel
 
-        statusLabel = NSTextField(labelWithString: tr("Đang tắt", "Disconnected"))
+        statusLabel = NSTextField(labelWithString: tr("Bấm Bắt đầu trên điện thoại", "Tap Start on your phone"))
         statusLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
         statusLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1.0)
         statusLabel.alignment = .center
-        statusLabel.frame = NSRect(x: 20, y: 168, width: rect.width - 40, height: 18)
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.frame = NSRect(x: 16, y: 112, width: rect.width - 32, height: 20)
         content.addSubview(statusLabel)
 
-        // Minimalist 2-Way Mode Selector Pill: DeX | Điện thoại (Phone)
-        let pillFrame = NSRect(x: (rect.width - 208) / 2, y: 108, width: 208, height: 38)
-        modePillView = NSView(frame: pillFrame)
-        modePillView.wantsLayer = true
-        modePillView.layer?.cornerRadius = 19
-        modePillView.layer?.backgroundColor = pillBg
-        modePillView.layer?.borderWidth = 1
-        modePillView.layer?.borderColor = hairline
-        content.addSubview(modePillView)
-
-        let dexTabFrame = NSRect(x: 3, y: 3, width: 100, height: 32)
-        modeDeXBgView = NSView(frame: dexTabFrame)
-        modeDeXBgView.wantsLayer = true
-        modeDeXBgView.layer?.cornerRadius = 16
-        modeDeXBgView.layer?.backgroundColor = activeBlue
-        modePillView.addSubview(modeDeXBgView)
-
-        modeDeXLabel = NSTextField(labelWithString: "DeX")
-        modeDeXLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        modeDeXLabel.textColor = .white
-        modeDeXLabel.alignment = .center
-        modeDeXLabel.frame = NSRect(x: 0, y: 7, width: dexTabFrame.width, height: 18)
-        modeDeXBgView.addSubview(modeDeXLabel)
-
-        let btnDeXMode = NSButton(frame: dexTabFrame)
-        btnDeXMode.title = ""
-        btnDeXMode.isTransparent = true
-        btnDeXMode.isBordered = false
-        btnDeXMode.target = self
-        btnDeXMode.action = #selector(selectDeXModeClicked)
-        modePillView.addSubview(btnDeXMode)
-
-        let phoneTabFrame = NSRect(x: 105, y: 3, width: 100, height: 32)
-        modePhoneBgView = NSView(frame: phoneTabFrame)
-        modePhoneBgView.wantsLayer = true
-        modePhoneBgView.layer?.cornerRadius = 16
-        modePhoneBgView.layer?.backgroundColor = NSColor.clear.cgColor
-        modePillView.addSubview(modePhoneBgView)
-
-        modePhoneLabel = NSTextField(labelWithString: tr("Điện thoại", "Phone"))
-        modePhoneLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        modePhoneLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1.0)
-        modePhoneLabel.alignment = .center
-        modePhoneLabel.frame = NSRect(x: 0, y: 7, width: phoneTabFrame.width, height: 18)
-        modePhoneBgView.addSubview(modePhoneLabel)
-
-        let btnPhoneMode = NSButton(frame: phoneTabFrame)
-        btnPhoneMode.title = ""
-        btnPhoneMode.isTransparent = true
-        btnPhoneMode.isBordered = false
-        btnPhoneMode.target = self
-        btnPhoneMode.action = #selector(selectPhoneModeClicked)
-        modePillView.addSubview(btnPhoneMode)
-
-        // Foldable Screen Selector Pill (only shown in Phone Mirror mode on Foldable devices)
-        let foldPillFrame = NSRect(x: (rect.width - 208) / 2, y: 98, width: 208, height: 34)
-        foldScreenPillView = NSView(frame: foldPillFrame)
-        foldScreenPillView.wantsLayer = true
-        foldScreenPillView.layer?.cornerRadius = 17
-        foldScreenPillView.layer?.backgroundColor = pillBg
-        foldScreenPillView.layer?.borderWidth = 1
-        foldScreenPillView.layer?.borderColor = hairline
-        content.addSubview(foldScreenPillView)
-
-        let coverTabFrame = NSRect(x: 3, y: 3, width: 100, height: 28)
-        foldCoverBgView = NSView(frame: coverTabFrame)
-        foldCoverBgView.wantsLayer = true
-        foldCoverBgView.layer?.cornerRadius = 14
-        foldCoverBgView.layer?.backgroundColor = activeBlue
-        foldScreenPillView.addSubview(foldCoverBgView)
-
-        foldCoverLabel = NSTextField(labelWithString: tr("Màn ngoài", "Cover"))
-        foldCoverLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        foldCoverLabel.textColor = .white
-        foldCoverLabel.alignment = .center
-        foldCoverLabel.frame = NSRect(x: 0, y: 5, width: coverTabFrame.width, height: 17)
-        foldCoverBgView.addSubview(foldCoverLabel)
-
-        let btnFoldCover = NSButton(frame: coverTabFrame)
-        btnFoldCover.title = ""
-        btnFoldCover.isTransparent = true
-        btnFoldCover.isBordered = false
-        btnFoldCover.target = self
-        btnFoldCover.action = #selector(selectFoldCoverClicked)
-        foldScreenPillView.addSubview(btnFoldCover)
-
-        let innerTabFrame = NSRect(x: 105, y: 3, width: 100, height: 28)
-        foldInnerBgView = NSView(frame: innerTabFrame)
-        foldInnerBgView.wantsLayer = true
-        foldInnerBgView.layer?.cornerRadius = 14
-        foldInnerBgView.layer?.backgroundColor = NSColor.clear.cgColor
-        foldScreenPillView.addSubview(foldInnerBgView)
-
-        foldInnerLabel = NSTextField(labelWithString: tr("Màn trong", "Inner"))
-        foldInnerLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        foldInnerLabel.textColor = NSColor(calibratedWhite: 0.62, alpha: 1.0)
-        foldInnerLabel.alignment = .center
-        foldInnerLabel.frame = NSRect(x: 0, y: 5, width: innerTabFrame.width, height: 17)
-        foldInnerBgView.addSubview(foldInnerLabel)
-
-        let btnFoldInner = NSButton(frame: innerTabFrame)
-        btnFoldInner.title = ""
-        btnFoldInner.isTransparent = true
-        btnFoldInner.isBordered = false
-        btnFoldInner.target = self
-        btnFoldInner.action = #selector(selectFoldInnerClicked)
-        foldScreenPillView.addSubview(btnFoldInner)
-
-        let btnFrame = NSRect(x: (rect.width - 208) / 2, y: 34, width: 208, height: 46)
+        let btnFrame = NSRect(x: (rect.width - 208) / 2, y: 38, width: 208, height: 46)
         toggleBgView = NSView(frame: btnFrame)
         toggleBgView.wantsLayer = true
         toggleBgView.layer?.cornerRadius = 23
@@ -3265,40 +3168,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         toggleButton.action = #selector(toggleDeXClicked)
         content.addSubview(toggleButton)
 
+        SamportLogger.shared.log("APP", "Samport macOS launched (log: \(SamportLogger.shared.logFileURL.path))")
         updateToggleUI()
         window.makeKeyAndOrderFront(nil)
-    }
-
-    private func layoutControlWindow(showFoldPill: Bool) {
-        guard let win = window else { return }
-        let targetH: CGFloat = showFoldPill ? 386 : 344
-        if abs(win.contentRect(forFrameRect: win.frame).height - targetH) > 1.0 {
-            var f = win.frame
-            let oldTop = f.maxY
-            let newRect = win.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 300, height: targetH))
-            f.size = newRect.size
-            f.origin.y = oldTop - f.size.height
-            win.setFrame(f, display: true, animate: false)
-        }
-        let w: CGFloat = 300
-        let extra: CGFloat = showFoldPill ? 42 : 0
-        logoImageView?.frame = NSRect(x: (w - 76) / 2, y: 232 + extra, width: 76, height: 76)
-        titleLabelField?.frame = NSRect(x: 20, y: 194 + extra, width: w - 40, height: 28)
-        statusLabel?.frame = NSRect(x: 20, y: 168 + extra, width: w - 40, height: 18)
-        modePillView?.frame = NSRect(x: (w - 208) / 2, y: 108 + extra, width: 208, height: 38)
-        foldScreenPillView?.frame = NSRect(x: (w - 208) / 2, y: 98, width: 208, height: 34)
-        foldScreenPillView?.isHidden = !showFoldPill
-        let btnFrame = NSRect(x: (w - 208) / 2, y: 34, width: 208, height: 46)
-        toggleBgView?.frame = btnFrame
-        toggleButton?.frame = btnFrame
-    }
-
-    @objc func selectDeXModeClicked() {
-        switchWfdMode(2)
-    }
-
-    @objc func selectPhoneModeClicked() {
-        switchWfdMode(0)
     }
 
     @objc func selectFoldCoverClicked() {
@@ -3356,78 +3228,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
-    private func switchWfdMode(_ newMode: Int) {
-        guard selectedWfdMode != newMode else { return }
-        selectedWfdMode = newMode
-        updateToggleUI()
-        if wfdSession != nil {
-            statusLabel.stringValue = tr("Đang chuyển chế độ...", "Switching mode...")
-            startDeXSession()
-        }
-    }
-
     func updateToggleUI() {
         DispatchQueue.main.async {
             let activeBlue = NSColor(calibratedRed: 37.0/255.0, green: 99.0/255.0, blue: 235.0/255.0, alpha: 1.0).cgColor
+            let dangerRed = NSColor(calibratedRed: 218.0/255.0, green: 54.0/255.0, blue: 51.0/255.0, alpha: 1.0).cgColor
             let mutedText = NSColor(calibratedWhite: 0.65, alpha: 1.0)
-            self.modePhoneLabel?.stringValue = self.tr("Điện thoại", "Phone")
-            self.foldCoverLabel?.stringValue = self.tr("Màn ngoài", "Cover")
-            self.foldInnerLabel?.stringValue = self.tr("Màn trong", "Inner")
+            let readyCyan = NSColor(calibratedRed: 56.0/255.0, green: 189.0/255.0, blue: 248.0/255.0, alpha: 1.0)
+
             self.titlebarFoldCoverLabel?.stringValue = self.tr("Màn ngoài", "Cover")
             self.titlebarFoldInnerLabel?.stringValue = self.tr("Màn trong", "Inner")
             self.titlebarFoldPillView?.isHidden = !self.phoneIsFoldable
 
-            if self.selectedWfdMode == 2 {
-                self.modeDeXBgView?.layer?.backgroundColor = activeBlue
-                self.modeDeXLabel?.textColor = .white
-                self.modePhoneBgView?.layer?.backgroundColor = NSColor.clear.cgColor
-                self.modePhoneLabel?.textColor = mutedText
-                self.layoutControlWindow(showFoldPill: false)
-            } else {
-                self.modePhoneBgView?.layer?.backgroundColor = activeBlue
-                self.modePhoneLabel?.textColor = .white
-                self.modeDeXBgView?.layer?.backgroundColor = NSColor.clear.cgColor
-                self.modeDeXLabel?.textColor = mutedText
-                self.layoutControlWindow(showFoldPill: self.phoneIsFoldable)
-            }
-
             if self.selectedFoldInnerScreen {
-                self.foldInnerBgView?.layer?.backgroundColor = activeBlue
-                self.foldInnerLabel?.textColor = .white
-                self.foldCoverBgView?.layer?.backgroundColor = NSColor.clear.cgColor
-                self.foldCoverLabel?.textColor = mutedText
-
                 self.titlebarFoldInnerBgView?.layer?.backgroundColor = activeBlue
                 self.titlebarFoldInnerLabel?.textColor = .white
                 self.titlebarFoldCoverBgView?.layer?.backgroundColor = NSColor.clear.cgColor
                 self.titlebarFoldCoverLabel?.textColor = mutedText
             } else {
-                self.foldCoverBgView?.layer?.backgroundColor = activeBlue
-                self.foldCoverLabel?.textColor = .white
-                self.foldInnerBgView?.layer?.backgroundColor = NSColor.clear.cgColor
-                self.foldInnerLabel?.textColor = mutedText
-
                 self.titlebarFoldCoverBgView?.layer?.backgroundColor = activeBlue
                 self.titlebarFoldCoverLabel?.textColor = .white
                 self.titlebarFoldInnerBgView?.layer?.backgroundColor = NSColor.clear.cgColor
                 self.titlebarFoldInnerLabel?.textColor = mutedText
             }
 
-            if let s = self.wfdSession {
+            if self.isWaitingForMirrorAuth {
+                self.statusLabel.stringValue = self.tr("Xác thực vân tay / mật khẩu trên điện thoại...", "Authenticate on your phone...")
+                self.statusLabel.textColor = readyCyan
+                self.toggleTitleField.stringValue = self.tr("Hủy", "Cancel")
+                self.toggleBgView.layer?.backgroundColor = dangerRed
+            } else if let s = self.wfdSession {
                 if s.wfdMode == 0 {
                     self.statusLabel.stringValue = s.useWifiLAN
-                        ? self.tr("Đang chiếu \(self.phoneDeviceName) (Không dây)", "Mirroring \(self.phoneDeviceName) (Wireless)")
-                        : self.tr("Đang chiếu \(self.phoneDeviceName) (Có dây USB-C)", "Mirroring \(self.phoneDeviceName) (USB-C Wired)")
+                        ? self.tr("Đang chiếu \(self.phoneDeviceName) (Wi-Fi)", "Mirroring \(self.phoneDeviceName) (Wi-Fi)")
+                        : self.tr("Đang chiếu \(self.phoneDeviceName) (USB-C)", "Mirroring \(self.phoneDeviceName) (USB-C)")
                 } else {
                     self.statusLabel.stringValue = s.useWifiLAN
-                        ? self.tr("Đang phát DeX (Không dây)", "DeX Active (Wireless)")
-                        : self.tr("Đang phát DeX (Có dây USB-C)", "DeX Active (USB-C Wired)")
+                        ? self.tr("Đang phát DeX (Wi-Fi)", "DeX Active (Wi-Fi)")
+                        : self.tr("Đang phát DeX (USB-C)", "DeX Active (USB-C)")
                 }
                 self.statusLabel.textColor = .systemGreen
                 self.toggleTitleField.stringValue = self.tr("Ngắt kết nối", "Disconnect")
-                self.toggleBgView.layer?.backgroundColor = NSColor(calibratedRed: 218.0/255.0, green: 54.0/255.0, blue: 51.0/255.0, alpha: 1.0).cgColor
+                self.toggleBgView.layer?.backgroundColor = dangerRed
+            } else if self.phoneRemoteReady {
+                let modeName = (self.phonePreferredMode == 0) ? "Mirror" : "DeX"
+                self.statusLabel.stringValue = self.tr("Sẵn sàng • \(modeName)", "Ready • \(modeName)")
+                self.statusLabel.textColor = readyCyan
+                self.toggleTitleField.stringValue = self.tr("Kết nối", "Connect")
+                self.toggleBgView.layer?.backgroundColor = activeBlue
+            } else if self.phoneApkReachable || self.activeSerial != nil || self.phoneBatteryPercent >= 0 {
+                self.statusLabel.stringValue = self.tr("Bấm Bắt đầu trên điện thoại", "Tap Start on your phone")
+                self.statusLabel.textColor = mutedText
+                self.toggleTitleField.stringValue = self.tr("Kết nối", "Connect")
+                self.toggleBgView.layer?.backgroundColor = activeBlue
             } else {
-                self.statusLabel.stringValue = self.tr("Đang tắt", "Disconnected")
+                self.statusLabel.stringValue = self.tr("Chưa tìm thấy điện thoại", "Phone not found")
                 self.statusLabel.textColor = mutedText
                 self.toggleTitleField.stringValue = self.tr("Kết nối", "Connect")
                 self.toggleBgView.layer?.backgroundColor = activeBlue
@@ -3478,7 +3332,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
 
             // Only broadcast UDP discovery if we don't have a live phone IP or once every 12s
-            var udpProbe: (ip: String, hasPerm: Bool, daemonAlive: Bool)? = nil
+            var udpProbe: (ip: String, hasPerm: Bool, daemonAlive: Bool, ready: Bool, mode: Int)? = nil
             if self.activeWifiIP == nil || (now - self.lastUdpDiscoveryTime) >= 12.0 {
                 self.lastUdpDiscoveryTime = now
                 udpProbe = self.probePhoneAPKOverUDP()
@@ -3488,6 +3342,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 if let probe = udpProbe {
                     self.phoneApkReachable = true
                     self.phoneDaemonAlive = probe.daemonAlive
+                    self.phoneRemoteReady = probe.ready
+                    self.phonePreferredMode = probe.mode
+                    self.selectedWfdMode = probe.mode
                     if !probe.ip.isEmpty {
                         self.activeWifiIP = probe.ip
                     }
@@ -3498,56 +3355,203 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc func toggleDeXClicked() {
-        if wfdSession != nil {
+        if isWaitingForMirrorAuth {
+            cancelPendingMirrorAuth()
+        } else if wfdSession != nil {
             stopDeXSession()
         } else {
             startDeXSession()
         }
     }
 
+    private func cancelPendingMirrorAuth() {
+        let tok = pendingMirrorAuthToken
+        authCancelFlag = true
+        isWaitingForMirrorAuth = false
+        pendingMirrorAuthToken = ""
+        SamportLogger.shared.log("AUTH", "User cancelled Mirror authentication on Mac (token=\(tok))")
+        if !tok.isEmpty {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                _ = self?.sendDaemonCommandSync("CANCEL_AUTH:\(tok)")
+            }
+        }
+        updateToggleUI()
+    }
+
     private func startDeXSession() {
         userInitiatedStop = false
-        if let usbSerial = detectPhysicalUSBCableSerial() {
-            activeSerial = usbSerial
-            openDeXDisplayWindow(useWifiLAN: false, phoneIP: "127.0.0.1", fps: 60, alreadyTriggeredOnPhone: false)
-            updateToggleUI()
-            return
-        }
-        // Wireless mode (no USB cable): probe phone on Wi-Fi LAN if IP isn't cached yet,
-        // and connect directly to Fold8DeXDaemon (:7240 -> :7236) whenever reachable, with UDP APK fallback.
-        let cachedIP = activeWifiIP ?? ""
-        statusLabel.stringValue = tr("Đang kết nối không dây...", "Connecting wirelessly...")
+        authCancelFlag = false
+        SamportLogger.shared.log("CONNECT", "User clicked Connect on Mac")
+        statusLabel?.stringValue = tr("Đang kiểm tra trạng thái điện thoại...", "Checking phone status...")
+        statusLabel?.textColor = NSColor(calibratedWhite: 0.72, alpha: 1.0)
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            var targetIP = cachedIP
-            var daemonReady = false
-            if let probe = self.probePhoneAPKOverUDP() {
-                targetIP = probe.ip
-                daemonReady = probe.daemonAlive
-            } else if !targetIP.isEmpty {
-                // Even if Android APK wasn't running in background, check if Fold8DeXDaemon is alive directly on TCP :7240
-                let pingFD = connectTCPSocket(host: targetIP, port: 7240, timeoutSec: 1)
-                if pingFD >= 0 {
-                    close(pingFD)
-                    daemonReady = true
+
+            let usbSerial = self.detectPhysicalUSBCableSerial()
+            var useWifi = (usbSerial == nil)
+            var targetIP = self.activeWifiIP ?? ""
+
+            if let serial = usbSerial {
+                self.activeSerial = serial
+                if self.autoProvisionedSerial != serial {
+                    self.autoProvisionedSerial = serial
+                    self.provisionPhoneAppAndDaemon(launchOnPhone: false)
+                }
+                _ = self.runADB(["forward", "tcp:7240", "tcp:7240"])
+                self.usbForwardedSerial = serial
+                useWifi = false
+                SamportLogger.shared.log("CONNECT", "Selected USB-C transport (serial=\(serial))")
+            } else {
+                if let probe = self.probePhoneAPKOverUDP() {
+                    targetIP = probe.ip
+                    DispatchQueue.main.async {
+                        self.activeWifiIP = probe.ip
+                        self.phoneApkReachable = true
+                        self.phoneDaemonAlive = probe.daemonAlive
+                        self.phoneRemoteReady = probe.ready
+                        self.phonePreferredMode = probe.mode
+                    }
+                }
+                guard !targetIP.isEmpty else {
+                    SamportLogger.shared.log("CONNECT", "Failed: phone not found on USB or Wi-Fi")
+                    DispatchQueue.main.async {
+                        self.statusLabel?.stringValue = self.tr("Không tìm thấy điện thoại", "Phone not found")
+                        self.statusLabel?.textColor = .systemOrange
+                    }
+                    return
+                }
+                SamportLogger.shared.log("CONNECT", "Selected Wi-Fi transport (ip=\(targetIP))")
+            }
+
+            let connectHost = useWifi ? targetIP : "127.0.0.1"
+            let listenIP = useWifi ? targetIP : "127.0.0.1"
+
+            // Step 1: Query phone's passive Ready state & DeX/Mirror toggle from daemon
+            guard let cfgResp = self.sendDaemonCommandToHost(host: connectHost, cmd: "GET_REMOTE_CONFIG"),
+                  cfgResp.hasPrefix("REMOTE_CONFIG:") else {
+                SamportLogger.shared.log("CONNECT", "Daemon unreachable at \(connectHost):7240")
+                DispatchQueue.main.async {
+                    self.statusLabel?.stringValue = self.tr("Không kết nối được điện thoại", "Cannot reach phone daemon")
+                    self.statusLabel?.textColor = .systemOrange
+                }
+                return
+            }
+
+            let cfgParts = cfgResp.dropFirst("REMOTE_CONFIG:".count).components(separatedBy: ":")
+            let ready = (cfgParts.count >= 1) && (cfgParts[0].trimmingCharacters(in: .whitespacesAndNewlines) == "1")
+            let mode = (cfgParts.count >= 2 && cfgParts[1].trimmingCharacters(in: .whitespacesAndNewlines) == "0") ? 0 : 2
+
+            DispatchQueue.main.async {
+                self.phoneRemoteReady = ready
+                self.phonePreferredMode = mode
+                self.selectedWfdMode = mode
+            }
+
+            guard ready else {
+                SamportLogger.shared.log("CONNECT", "Blocked: phone is NOT Ready (user must tap Start on phone)")
+                DispatchQueue.main.async {
+                    self.statusLabel?.stringValue = self.tr("Hãy mở Samport trên điện thoại và bấm Bắt đầu", "Open Samport on phone and tap Start")
+                    self.statusLabel?.textColor = .systemOrange
+                    self.showFloatingToastBanner(
+                        title: self.tr("Điện thoại chưa sẵn sàng", "Phone Not Ready"),
+                        subtitle: self.tr("Mở Samport trên điện thoại, chọn DeX/Mirror rồi bấm Bắt đầu", "Open Samport on your phone, select DeX/Mirror, then tap Start"),
+                        body: "",
+                        isOTP: false
+                    )
+                }
+                return
+            }
+
+            // Step 2: If phone is in DeX mode (mode=2), connect straight into Samsung DeX
+            if mode == 2 {
+                SamportLogger.shared.log("CONNECT", "Phone Ready in DeX mode -> launching DeX window")
+                DispatchQueue.main.async {
+                    self.openDeXDisplayWindow(useWifiLAN: useWifi, phoneIP: connectHost, fps: 60, alreadyTriggeredOnPhone: false, authToken: "")
+                    self.updateToggleUI()
+                }
+                return
+            }
+
+            // Step 3: Mirror mode (mode=0) -> trigger native Fingerprint / Passcode auth on phone first!
+            let transportTok = useWifi ? "WIFI" : "USB"
+            let authInitResp = self.sendDaemonCommandToHost(host: connectHost, cmd: "START_WFD_DEX:\(listenIP):0:\(transportTok)") ?? ""
+            guard authInitResp.hasPrefix("AUTH_REQUIRED:") else {
+                SamportLogger.shared.log("AUTH", "Unexpected Mirror auth init response: \(authInitResp)")
+                DispatchQueue.main.async {
+                    self.statusLabel?.stringValue = self.tr("Không thể yêu cầu xác thực trên điện thoại", "Could not start phone authentication")
+                    self.statusLabel?.textColor = .systemOrange
+                }
+                return
+            }
+
+            let authParts = authInitResp.components(separatedBy: ":")
+            let token = (authParts.count >= 2) ? authParts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            SamportLogger.shared.log("AUTH", "Phone biometric/passcode prompt triggered (token=\(token)), waiting for approval...")
+            DispatchQueue.main.async {
+                self.isWaitingForMirrorAuth = true
+                self.pendingMirrorAuthToken = token
+                self.updateToggleUI()
+            }
+
+            let deadline = ProcessInfo.processInfo.systemUptime + 62.0
+            while !self.authCancelFlag && ProcessInfo.processInfo.systemUptime < deadline {
+                Thread.sleep(forTimeInterval: 0.4)
+                if self.authCancelFlag { break }
+                let pollResp = self.sendDaemonCommandToHost(host: connectHost, cmd: "CHECK_AUTH:\(token)") ?? ""
+                if pollResp == "AUTH_OK" {
+                    SamportLogger.shared.log("AUTH", "Phone authentication APPROVED (token=\(token)) -> starting Mirror & phone status curtain")
+                    DispatchQueue.main.async {
+                        self.isWaitingForMirrorAuth = false
+                        self.pendingMirrorAuthToken = ""
+                        self.selectedWfdMode = 0
+                        self.openDeXDisplayWindow(useWifiLAN: useWifi, phoneIP: connectHost, fps: 60, alreadyTriggeredOnPhone: false, authToken: token)
+                        self.updateToggleUI()
+                    }
+                    return
+                }
+                if pollResp == "AUTH_DENIED" || pollResp == "AUTH_TIMEOUT" {
+                    SamportLogger.shared.log("AUTH", "Phone authentication rejected/expired (\(pollResp), token=\(token))")
+                    DispatchQueue.main.async {
+                        self.isWaitingForMirrorAuth = false
+                        self.pendingMirrorAuthToken = ""
+                        self.updateToggleUI()
+                        self.statusLabel?.stringValue = (pollResp == "AUTH_TIMEOUT")
+                            ? self.tr("Hết thời gian xác thực trên điện thoại", "Phone authentication timed out")
+                            : self.tr("Đã hủy xác thực trên điện thoại", "Authentication cancelled on phone")
+                        self.statusLabel?.textColor = .systemOrange
+                    }
+                    return
                 }
             }
+
             DispatchQueue.main.async {
-                if !targetIP.isEmpty {
-                    self.activeWifiIP = targetIP
-                }
-                if !targetIP.isEmpty && daemonReady {
-                    self.openDeXDisplayWindow(useWifiLAN: true, phoneIP: targetIP, fps: 60, alreadyTriggeredOnPhone: false)
-                    self.updateToggleUI()
-                } else {
-                    self.sendUDPToPhoneAPK(phoneIP: targetIP, message: "MAC_REQUEST_START:\(self.selectedWfdMode)")
-                }
+                self.isWaitingForMirrorAuth = false
+                self.pendingMirrorAuthToken = ""
+                self.updateToggleUI()
             }
         }
     }
 
+    private func sendDaemonCommandToHost(host: String, cmd: String) -> String? {
+        let fd = connectTCPSocket(host: host, port: 7240, timeoutSec: 3)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var tv = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        guard sendAll(fd: fd, bytes: Array("CMD\n\(cmd)\n".utf8)) else { return nil }
+        var buf = [UInt8](repeating: 0, count: 4096)
+        let n = recv(fd, &buf, buf.count, 0)
+        guard n > 0 else { return nil }
+        return String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private func stopDeXSession() {
+        SamportLogger.shared.log("SESSION", "User clicked Disconnect on Mac")
         userInitiatedStop = true
+        authCancelFlag = true
+        isWaitingForMirrorAuth = false
+        pendingMirrorAuthToken = ""
         let s = wfdSession
         wfdSession = nil
         s?.stop()
@@ -3636,7 +3640,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         self.titlebarFoldInnerLabel = innerLbl
     }
 
-    private func openDeXDisplayWindow(useWifiLAN: Bool, phoneIP: String, fps: Int, alreadyTriggeredOnPhone: Bool = false) {
+    private func openDeXDisplayWindow(useWifiLAN: Bool, phoneIP: String, fps: Int, alreadyTriggeredOnPhone: Bool = false, authToken: String = "") {
         let prevMode = wfdSession?.wfdMode
         if let prevSession = wfdSession {
             wfdSession = nil
@@ -3748,6 +3752,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             wfdMode: selectedWfdMode,
             foldInnerScreen: selectedFoldInnerScreen,
             alreadyTriggeredOnPhone: alreadyTriggeredOnPhone,
+            authToken: authToken,
             displayLayer: vView.displayLayer,
             runADBCommand: { [weak self] args in
                 self?.runADB(args) ?? ""
@@ -3758,7 +3763,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             sendPhoneUDP: { [weak self] ip, msg in
                 self?.sendUDPToPhoneAPK(phoneIP: ip, message: msg)
             },
-            onLog: { _ in },
+            onLog: { msg in
+                SamportLogger.shared.log("WFD", msg)
+            },
             onStatusUpdate: { [weak self] status in
                 guard let self = self, !isPhoneMode else { return }
                 DispatchQueue.main.async {
@@ -3774,10 +3781,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.closeDeXWindowSafely()
                 self.updateToggleUI()
 
-                if wasWiredUSB && !wasUserStop && !self.isSwitchingTransport {
+                if wasWiredUSB && endedSession.wfdMode == 2 && !wasUserStop && !self.isSwitchingTransport {
                     DispatchQueue.global(qos: .userInitiated).async {
                         if self.detectPhysicalUSBCableSerial() == nil {
-                            // USB-C cable was unplugged mid-session -> automatically hand over to Wireless
+                            // USB-C cable was unplugged mid-DeX -> automatically hand over to Wireless
                             let probe = self.probePhoneAPKOverUDP()
                             let wifiIP = probe?.ip ?? (self.activeWifiIP ?? "")
                             var daemonReady = probe?.daemonAlive ?? false
@@ -3792,12 +3799,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                                 if !wifiIP.isEmpty {
                                     self.activeWifiIP = wifiIP
                                 }
-                                self.statusLabel.stringValue = self.tr("Đang chuyển sang Không dây...", "Switching to Wireless...")
-                                if !wifiIP.isEmpty && daemonReady {
+                                if !wifiIP.isEmpty && daemonReady && self.phoneRemoteReady {
+                                    SamportLogger.shared.log("TRANSPORT", "USB-C unplugged mid-DeX -> handing over to Wi-Fi (\(wifiIP))")
+                                    self.statusLabel.stringValue = self.tr("Đang chuyển sang Không dây...", "Switching to Wireless...")
                                     self.openDeXDisplayWindow(useWifiLAN: true, phoneIP: wifiIP, fps: 60, alreadyTriggeredOnPhone: false)
                                     self.updateToggleUI()
                                 } else {
-                                    self.sendUDPToPhoneAPK(phoneIP: wifiIP, message: "MAC_REQUEST_START:\(self.selectedWfdMode)")
+                                    self.showControlWindowAfterRemoteEnded()
+                                    self.refreshStatus()
                                 }
                             }
                             return
@@ -3806,6 +3815,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                         self.refreshStatus()
                     }
                 } else {
+                    SamportLogger.shared.log("SESSION", "Remote session ended (mode=\(endedSession.wfdMode == 0 ? "Mirror" : "DeX"))")
                     self.showControlWindowAfterRemoteEnded()
                     self.refreshStatus()
                 }
@@ -4173,36 +4183,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         menu.addItem(NSMenuItem.separator())
 
-        let dexItem = NSMenuItem(title: "Samsung DeX", action: #selector(menuToggleDeXClicked), keyEquivalent: "")
-        dexItem.image = sfSymbol("display")
-        dexItem.state = (wfdSession?.wfdMode == 2) ? .on : .off
-        dexItem.target = self
-        menu.addItem(dexItem)
-        self.menuDeXItem = dexItem
-
-        if phoneIsFoldable {
-            let mirrorOuterItem = NSMenuItem(title: tr("Chiếu màn ngoài", "Mirror Cover Screen"), action: #selector(menuMirrorOuterClicked), keyEquivalent: "")
-            mirrorOuterItem.image = sfSymbol("iphone")
-            mirrorOuterItem.state = (wfdSession?.wfdMode == 0 && !selectedFoldInnerScreen) ? .on : .off
-            mirrorOuterItem.target = self
-            menu.addItem(mirrorOuterItem)
-            self.menuMirrorOuterItem = mirrorOuterItem
-
-            let mirrorInnerItem = NSMenuItem(title: tr("Chiếu màn trong", "Mirror Inner Screen"), action: #selector(menuMirrorInnerClicked), keyEquivalent: "")
-            mirrorInnerItem.image = sfSymbol("ipad")
-            mirrorInnerItem.state = (wfdSession?.wfdMode == 0 && selectedFoldInnerScreen) ? .on : .off
-            mirrorInnerItem.target = self
-            menu.addItem(mirrorInnerItem)
-            self.menuMirrorInnerItem = mirrorInnerItem
-        } else {
-            let mirrorItem = NSMenuItem(title: tr("Chiếu màn hình điện thoại", "Phone Mirror"), action: #selector(menuMirrorOuterClicked), keyEquivalent: "")
-            mirrorItem.image = sfSymbol("iphone")
-            mirrorItem.state = (wfdSession?.wfdMode == 0) ? .on : .off
-            mirrorItem.target = self
-            menu.addItem(mirrorItem)
-            self.menuMirrorOuterItem = mirrorItem
-            self.menuMirrorInnerItem = nil
-        }
+        let connectItem = NSMenuItem(title: tr("Kết nối", "Connect"), action: #selector(menuToggleConnectClicked), keyEquivalent: "")
+        connectItem.image = sfSymbol("bolt.horizontal.circle")
+        connectItem.target = self
+        menu.addItem(connectItem)
+        self.menuConnectItem = connectItem
 
         menu.addItem(NSMenuItem.separator())
 
@@ -4348,6 +4333,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         langParent.submenu = langSub
         prefsSub.addItem(langParent)
 
+        prefsSub.addItem(NSMenuItem.separator())
+
+        let openLogsItem = NSMenuItem(title: tr("Mở nhật ký thao tác (Mac Logs)", "Open Action Logs (Mac)"), action: #selector(menuOpenLogsClicked), keyEquivalent: "")
+        openLogsItem.image = sfSymbol("doc.text")
+        openLogsItem.target = self
+        prefsSub.addItem(openLogsItem)
+
+        let pullPhoneLogsItem = NSMenuItem(title: tr("Xuất nhật ký điện thoại (Phone Logs)", "Pull Phone Logs"), action: #selector(menuPullPhoneLogsClicked), keyEquivalent: "")
+        pullPhoneLogsItem.image = sfSymbol("iphone.and.arrow.forward")
+        pullPhoneLogsItem.target = self
+        prefsSub.addItem(pullPhoneLogsItem)
+
         prefsParent.submenu = prefsSub
         menu.addItem(prefsParent)
 
@@ -4381,15 +4378,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             let dev = self.phoneDeviceName
+            let modeName = (self.phonePreferredMode == 0) ? "Mirror" : "DeX"
             if self.phoneBatteryPercent >= 0 {
                 let symName = self.phoneIsCharging ? "bolt.fill" : "iphone"
                 self.statusItem?.button?.image = self.sfSymbol(symName)
                 self.statusItem?.button?.title = " \(self.phoneBatteryPercent)%"
                 let chargeText = self.phoneIsCharging ? self.tr(" (Đang sạc)", " (Charging)") : ""
+                let readyBadge = self.phoneRemoteReady ? self.tr(" • Sẵn sàng (\(modeName))", " • Ready (\(modeName))") : ""
                 let dndBadge = self.phoneDndActive ? " • DND" : ""
-                let hsBadge = self.phoneHotspotActive ? " • 5G Hotspot" : ""
                 let battWord = self.tr("Pin", "Battery")
-                self.menuHeaderItem?.title = "\(dev) • \(battWord) \(self.phoneBatteryPercent)%\(chargeText)\(dndBadge)\(hsBadge)"
+                self.menuHeaderItem?.title = "\(dev) • \(battWord) \(self.phoneBatteryPercent)%\(chargeText)\(readyBadge)\(dndBadge)"
             } else {
                 self.statusItem?.button?.image = self.sfSymbol("iphone")
                 self.statusItem?.button?.title = " Samport"
@@ -4403,12 +4401,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.menuNowPlayingItem?.title = self.tr("Điều khiển Nhạc trên \(dev)", "Media Controls (\(dev))")
             }
 
-            self.menuDeXItem?.state = (self.wfdSession?.wfdMode == 2) ? .on : .off
-            if self.phoneIsFoldable {
-                self.menuMirrorOuterItem?.state = (self.wfdSession?.wfdMode == 0 && !self.selectedFoldInnerScreen) ? .on : .off
-                self.menuMirrorInnerItem?.state = (self.wfdSession?.wfdMode == 0 && self.selectedFoldInnerScreen) ? .on : .off
+            if self.isWaitingForMirrorAuth {
+                self.menuConnectItem?.title = self.tr("Hủy xác thực trên điện thoại", "Cancel Phone Authentication")
+                self.menuConnectItem?.state = .mixed
+            } else if let s = self.wfdSession {
+                let activeMode = (s.wfdMode == 0) ? "Mirror" : "DeX"
+                self.menuConnectItem?.title = self.tr("Ngắt kết nối (\(activeMode))", "Disconnect (\(activeMode))")
+                self.menuConnectItem?.state = .on
+            } else if self.phoneRemoteReady {
+                self.menuConnectItem?.title = self.tr("Kết nối (\(modeName))", "Connect (\(modeName))")
+                self.menuConnectItem?.state = .off
             } else {
-                self.menuMirrorOuterItem?.state = (self.wfdSession?.wfdMode == 0) ? .on : .off
+                self.menuConnectItem?.title = self.tr("Kết nối", "Connect")
+                self.menuConnectItem?.state = .off
             }
             self.menuHotspotItem?.state = self.phoneHotspotActive ? .on : .off
             self.menuDndItem?.state = self.phoneDndActive ? .on : .off
@@ -4421,35 +4426,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    @objc func menuToggleDeXClicked() {
-        if wfdSession != nil && wfdSession?.wfdMode == 2 {
-            stopDeXSession()
-        } else {
-            selectedWfdMode = 2
-            updateToggleUI()
-            startDeXSession()
+    @objc func menuToggleConnectClicked() {
+        toggleDeXClicked()
+    }
+
+    @objc func menuOpenLogsClicked() {
+        SamportLogger.shared.log("LOGS", "User opened Mac action log file")
+        let url = SamportLogger.shared.logFileURL
+        if !FileManager.default.fileExists(atPath: url.path) {
+            SamportLogger.shared.log("LOGS", "Initialized log file")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            NSWorkspace.shared.open(url)
         }
     }
 
-    @objc func menuMirrorOuterClicked() {
-        selectedWfdMode = 0
-        selectedFoldInnerScreen = false
-        updateToggleUI()
-        if wfdSession != nil && wfdSession?.wfdMode == 0 {
-            switchFoldScreen(inner: false)
-        } else {
-            startDeXSession()
-        }
-    }
-
-    @objc func menuMirrorInnerClicked() {
-        selectedWfdMode = 0
-        selectedFoldInnerScreen = true
-        updateToggleUI()
-        if wfdSession != nil && wfdSession?.wfdMode == 0 {
-            switchFoldScreen(inner: true)
-        } else {
-            startDeXSession()
+    @objc func menuPullPhoneLogsClicked() {
+        SamportLogger.shared.log("LOGS", "User requested phone action logs (GLOG)")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            var pulled: Data? = nil
+            for host in self.daemonTargetHosts() {
+                let fd = connectTCPSocket(host: host, port: 7240, timeoutSec: 3)
+                if fd >= 0 {
+                    defer { close(fd) }
+                    var tv = timeval(tv_sec: 4, tv_usec: 0)
+                    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                    guard sendAll(fd: fd, bytes: Array("GLOG".utf8)) else { continue }
+                    guard let magic = recvExact(fd: fd, count: 4, isRunning: { true }),
+                          String(bytes: magic, encoding: .utf8) == "OKLG" else { continue }
+                    guard let lenBytes = recvExact(fd: fd, count: 4, isRunning: { true }) else { continue }
+                    let length = (Int(lenBytes[0]) << 24) | (Int(lenBytes[1]) << 16) | (Int(lenBytes[2]) << 8) | Int(lenBytes[3])
+                    if length > 0 && length <= 2 * 1024 * 1024,
+                       let body = recvExact(fd: fd, count: length, isRunning: { true }) {
+                        pulled = Data(body)
+                        break
+                    } else if length == 0 {
+                        pulled = Data()
+                        break
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                if let data = pulled {
+                    let dir = SamportLogger.shared.logDirectoryURL
+                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let outURL = SamportLogger.shared.phoneLogFileURL
+                    try? data.write(to: outURL, options: .atomic)
+                    SamportLogger.shared.log("LOGS", "Pulled phone log (\(data.count) bytes) -> \(outURL.path)")
+                    NSWorkspace.shared.open(outURL)
+                } else {
+                    self.showFloatingToastBanner(
+                        title: self.tr("Không thể tải nhật ký điện thoại", "Failed to Pull Phone Logs"),
+                        subtitle: self.tr("Kiểm tra kết nối USB hoặc Wi-Fi với điện thoại", "Check USB or Wi-Fi connection to phone"),
+                        body: "",
+                        isOTP: false
+                    )
+                }
+            }
         }
     }
 
@@ -4644,6 +4678,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let pendingHandoffB64 = (parts.count >= 11) ? parts[10] : ""
             let devNameDecoded = (parts.count >= 12) ? self.decodeBase64UTF8(parts[11]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
             let foldableFlag = (parts.count >= 13) ? (parts[12] == "1") : self.phoneIsFoldable
+            let readyFlag = (parts.count >= 14) ? (parts[13] == "1") : self.phoneRemoteReady
+            let prefModeVal = (parts.count >= 15) ? ((parts[14] == "0") ? 0 : 2) : self.phonePreferredMode
 
             var profileChanged = false
             if !devNameDecoded.isEmpty && devNameDecoded != self.phoneDeviceName {
@@ -4653,6 +4689,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if parts.count >= 13 && foldableFlag != self.phoneIsFoldable {
                 self.phoneIsFoldable = foldableFlag
                 profileChanged = true
+            }
+            let readyOrModeChanged = (readyFlag != self.phoneRemoteReady || prefModeVal != self.phonePreferredMode)
+            self.phoneRemoteReady = readyFlag
+            self.phonePreferredMode = prefModeVal
+            if self.wfdSession == nil {
+                self.selectedWfdMode = prefModeVal
             }
 
             self.phoneBatteryPercent = batt
@@ -4667,6 +4709,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     self.updateToggleUI()
                     self.setupNativeNotifications()
                 }
+            } else if readyOrModeChanged {
+                self.updateToggleUI()
             } else {
                 self.updateMenuBarUI()
             }

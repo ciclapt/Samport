@@ -33,6 +33,7 @@ public final class DeXController {
     private static final String PREFS_NAME = "fold8_dex_prefs";
     private static final String KEY_MAC_IP = "mac_ip";
     private static final String KEY_REMOTE_WAKE = "remote_wake_enabled";
+    private static final String KEY_REMOTE_READY = "remote_ready";
     private static final String KEY_DEX_ACTIVE = "dex_active";
     private static final String KEY_WFD_MODE = "wfd_mode"; // 2 = Samsung DeX, 0 = Phone Mirror
     private static final String KEY_FOLD_INNER = "fold_inner_screen"; // false = Cover (OUTER), true = Inner (INNER)
@@ -99,6 +100,35 @@ public final class DeXController {
                 .edit()
                 .putBoolean(KEY_REMOTE_WAKE, enabled)
                 .apply();
+    }
+
+    public static boolean isRemoteReady(Context context) {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_REMOTE_READY, false);
+    }
+
+    public static void setRemoteReady(Context context, boolean ready) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_REMOTE_READY, ready)
+                .apply();
+    }
+
+    public static void syncRemoteConfigToDaemon(final Context context) {
+        final int ready = isRemoteReady(context) ? 1 : 0;
+        final int mode = getSelectedWfdMode(context);
+        new Thread(() -> {
+            sendLocalDaemonCommand("SET_REMOTE_CONFIG:" + ready + ":" + mode, 1200);
+        }, "SamportSyncRemoteConfig").start();
+    }
+
+    public static void logPhoneAction(final String category, final String message) {
+        if (message == null || message.isEmpty()) return;
+        final String safeCat = (category != null && !category.isEmpty()) ? category.replace(":", "_") : "APP";
+        final String safeMsg = message.replace('\n', ' ').replace('\r', ' ');
+        new Thread(() -> {
+            sendLocalDaemonCommand("LOG_ACTION:" + safeCat + ":" + safeMsg, 600);
+        }, "SamportLogAction").start();
     }
 
     public static boolean isDeXMarkedActive(Context context) {

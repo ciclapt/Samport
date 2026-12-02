@@ -77,19 +77,32 @@ public final class DeXBridgeService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        startForegroundWithNotif(DeXController.tr("Sẵn sàng kết nối Samsung DeX với MacBook", "Ready to connect Samsung DeX to MacBook"));
+        startForegroundWithNotif(buildNotifText());
+        DeXController.syncRemoteConfigToDaemon(this);
         startUdpListener();
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        startForegroundWithNotif(DeXController.isDeXMarkedActive(this)
-                ? DeXController.tr("Đang phát Samsung DeX sang MacBook", "Streaming Samsung DeX to MacBook")
-                : DeXController.tr("Sẵn sàng kết nối Samsung DeX với MacBook", "Ready to connect Samsung DeX to MacBook"));
+        startForegroundWithNotif(buildNotifText());
+        DeXController.syncRemoteConfigToDaemon(this);
         if (!isRunning) {
             startUdpListener();
         }
         return START_STICKY;
+    }
+
+    private String buildNotifText() {
+        boolean ready = DeXController.isRemoteReady(this);
+        boolean active = DeXController.isDeXMarkedActive(this);
+        String modeLabel = (DeXController.getSelectedWfdMode(this) == 0) ? "Mirror" : "DeX";
+        if (active && ready) {
+            return DeXController.tr("Đang kết nối từ xa (" + modeLabel + ")", "Remote session active (" + modeLabel + ")");
+        }
+        if (ready) {
+            return DeXController.tr("Sẵn sàng kết nối (" + modeLabel + ")", "Ready for connection (" + modeLabel + ")");
+        }
+        return DeXController.tr("Samport đang chờ bật Sẵn sàng", "Samport standing by");
     }
 
     private void startForegroundWithNotif(String text) {
@@ -158,45 +171,38 @@ public final class DeXBridgeService extends Service {
         boolean hasPerm = DeXController.hasWriteSecureSettings(this);
         boolean daemonAlive = DeXController.isLocalDaemonAlive();
         boolean active = DeXController.isDeXMarkedActive(this);
+        boolean ready = DeXController.isRemoteReady(this);
+        int selectedMode = DeXController.getSelectedWfdMode(this);
 
         if (msg.startsWith("MAC_DISCOVER")) {
-            String reply = "FOLD8_APK_HERE:" + phoneIP + ":" + (hasPerm ? 1 : 0) + ":" + (daemonAlive ? 1 : 0) + ":" + (active ? 1 : 0);
+            String reply = "FOLD8_APK_HERE:" + phoneIP + ":" + (hasPerm ? 1 : 0) + ":" + (daemonAlive ? 1 : 0)
+                    + ":" + (active ? 1 : 0) + ":" + (ready ? 1 : 0) + ":" + selectedMode;
             sendReply(sock, pkt, reply);
             return;
         }
 
         if (msg.startsWith("MAC_REQUEST_START")) {
-            if (!DeXController.isRemoteWakeEnabled(this)) {
-                sendReply(sock, pkt, "ERR:REMOTE_WAKE_DISABLED");
+            if (!ready) {
+                DeXController.logPhoneAction("CONNECT", "Rejected UDP start from " + senderIP + ": phone not Ready");
+                sendReply(sock, pkt, "ERR:PHONE_NOT_READY");
                 return;
             }
-            if (msg.contains(":")) {
-                String[] parts = msg.split(":");
-                if (parts.length >= 2) {
-                    int m = "0".equals(parts[1].trim()) ? 0 : 2;
-                    DeXController.setSelectedWfdMode(getApplicationContext(), m);
-                }
-            }
-            sendReply(sock, pkt, "ACK:STARTING");
-            DeXController.startDeXAsync(getApplicationContext(), null);
+            // Computer drives the connection directly via TCP :7240 START_WFD_DEX so Mirror auth is enforced.
+            DeXController.syncRemoteConfigToDaemon(this);
+            sendReply(sock, pkt, "ACK:READY:" + selectedMode);
             return;
         }
 
         if (msg.startsWith("MAC_DEX_CONNECTED")) {
-            if (msg.contains(":")) {
-                String[] parts = msg.split(":");
-                if (parts.length >= 2) {
-                    int m = "0".equals(parts[1].trim()) ? 0 : 2;
-                    DeXController.setSelectedWfdMode(getApplicationContext(), m);
-                }
-            }
             DeXController.setDeXMarkedActive(this, true);
             if (hasPerm) {
                 try {
                     Settings.Global.putInt(getContentResolver(), "adb_wifi_enabled", 0);
                 } catch (Throwable ignored) {}
             }
+            startForegroundWithNotif(buildNotifText());
             notifyTileUpdate(this);
+            DeXController.logPhoneAction("SESSION", "Computer connected (" + senderIP + ", mode=" + (selectedMode == 0 ? "Mirror" : "DeX") + ")");
             sendReply(sock, pkt, "ACK:CONNECTED");
             return;
         }
@@ -211,13 +217,26 @@ public final class DeXBridgeService extends Service {
         }
 
         if (msg.equals("PHONE_OVERLAY_DISCONNECT")) {
-            DeXController.stopDeXAsync(getApplicationContext(), null);
+            DeXController.logPhoneAction("SESSION", "User tapped Disconnect on Mirror curtain");
+            DeXController.setDeXMarkedActive(this, false);
+            new Thread(() -> {
+                DeXController.sendLocalDaemonCommand("STOP_WFD_DEX", 2500);
+                DeXController.sendUdpToMac(getApplicationContext(), "FOLD8_WFD_STOPPED");
+            }, "SamportCurtainDisconnect").start();
+            startForegroundWithNotif(buildNotifText());
+            notifyTileUpdate(this);
             sendReply(sock, pkt, "OK:DISCONNECTING");
             return;
         }
 
         if (msg.startsWith("MAC_REQUEST_STOP") || msg.startsWith("MAC_DEX_DISCONNECTED")) {
-            DeXController.stopDeXAsync(getApplicationContext(), null);
+            DeXController.logPhoneAction("SESSION", "Computer disconnected (" + senderIP + ")");
+            DeXController.setDeXMarkedActive(this, false);
+            new Thread(() -> {
+                DeXController.sendLocalDaemonCommand("STOP_WFD_DEX", 2500);
+            }, "SamportRemoteStop").start();
+            startForegroundWithNotif(buildNotifText());
+            notifyTileUpdate(this);
             sendReply(sock, pkt, "ACK:STOPPED");
             return;
         }

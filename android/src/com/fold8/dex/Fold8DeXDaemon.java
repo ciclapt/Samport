@@ -139,12 +139,22 @@ public final class Fold8DeXDaemon {
     private static volatile long sLastBatteryDumpsysTime = 0L;
     private static volatile long sLastClientPollTime = 0L;
     private static volatile long sLastMediaShellPollTime = 0L;
+    // Passive phone-ready state + Mirror biometric/passcode authentication gate + persistent audit logger
+    private static volatile int sRemoteReady = 0; // 0 = Not Ready, 1 = Ready (user tapped Start on phone)
+    private static volatile int sPreferredWfdMode = 2; // 2 = DeX, 0 = Mirror (controlled on phone)
+    private static volatile String sPendingAuthToken = "";
+    private static volatile String sPendingAuthStatus = "NONE"; // NONE, PENDING, OK, DENIED
+    private static volatile long sPendingAuthExpiryMs = 0L;
+    private static final Object sAuthLock = new Object();
+    private static final Object sLogLock = new Object();
     private static final Object sQueueLock = new Object();
     private static final ConcurrentHashMap<String, byte[]> sAppIconCache = new ConcurrentHashMap<>();
     private static final Pattern URL_EXTRACT_PATTERN = Pattern.compile("(https?://[^\\s\"'<>]+)");
 
     public static void main(String[] args) {
         System.out.println("[Fold8DeXDaemon] Starting on UDP :" + DAEMON_PORT + " and TCP :" + TCP_PORT);
+        loadPersistedRemoteConfig();
+        logAction("DAEMON", "Fold8DeXDaemon started (ready=" + sRemoteReady + ", mode=" + (sPreferredWfdMode == 0 ? "Mirror" : "DeX") + ")");
         initReflectionHandles();
         initDeviceProfile();
         updateFastSysfsTelemetry();
@@ -469,6 +479,19 @@ public final class Fold8DeXDaemon {
                 return;
             }
 
+            if ("GLOG".equals(header)) {
+                // Stream recent phone audit logs to Mac/PC for 1-click troubleshooting
+                byte[] logBytes = readPhoneLogTailBytes(128 * 1024);
+                DataOutputStream dos = new DataOutputStream(out);
+                dos.writeBytes("OKLG");
+                dos.writeInt(logBytes.length);
+                if (logBytes.length > 0) {
+                    dos.write(logBytes);
+                }
+                dos.flush();
+                return;
+            }
+
             if ("SCRN".equals(header)) {
                 // 1-Click Native Screenshot (Cmd+Shift+S) -> stream lossless PNG bytes back to Mac/PC Clipboard
                 int displayId = getDeXDisplayId();
@@ -639,14 +662,97 @@ public final class Fold8DeXDaemon {
         if ("PING".equals(cmd)) {
             return "PONG";
         }
+        if (cmd.startsWith("LOG_ACTION:")) {
+            String rest = cmd.substring("LOG_ACTION:".length());
+            int cIdx = rest.indexOf(':');
+            if (cIdx > 0) {
+                logAction(rest.substring(0, cIdx).trim(), rest.substring(cIdx + 1).trim());
+            } else {
+                logAction("APP", rest.trim());
+            }
+            return "OK:LOGGED";
+        }
+        if (cmd.startsWith("SET_REMOTE_CONFIG:")) {
+            String[] p = cmd.substring("SET_REMOTE_CONFIG:".length()).trim().split(":");
+            int prevReady = sRemoteReady;
+            int prevMode = sPreferredWfdMode;
+            if (p.length >= 1) {
+                sRemoteReady = "1".equals(p[0].trim()) ? 1 : 0;
+            }
+            if (p.length >= 2) {
+                sPreferredWfdMode = "0".equals(p[1].trim()) ? 0 : 2;
+            }
+            savePersistedRemoteConfig();
+            if (prevReady != sRemoteReady || prevMode != sPreferredWfdMode) {
+                logAction("CONFIG", "Remote config updated: ready=" + sRemoteReady
+                        + ", mode=" + (sPreferredWfdMode == 0 ? "Mirror" : "DeX"));
+            }
+            if (sRemoteReady == 0 && prevReady == 1) {
+                synchronized (sAuthLock) {
+                    sPendingAuthToken = "";
+                    sPendingAuthStatus = "DENIED";
+                }
+            }
+            return "OK:REMOTE_CONFIG:" + sRemoteReady + ":" + sPreferredWfdMode;
+        }
+        if ("GET_REMOTE_CONFIG".equals(cmd)) {
+            return "REMOTE_CONFIG:" + sRemoteReady + ":" + sPreferredWfdMode;
+        }
+        if (cmd.startsWith("AUTH_RESULT:")) {
+            String[] p = cmd.substring("AUTH_RESULT:".length()).trim().split(":");
+            if (p.length >= 2) {
+                String tok = p[0].trim();
+                String outcome = p[1].trim().toUpperCase();
+                synchronized (sAuthLock) {
+                    if (!tok.isEmpty() && tok.equals(sPendingAuthToken)) {
+                        sPendingAuthStatus = "OK".equals(outcome) ? "OK" : "DENIED";
+                        logAction("AUTH", "Phone auth result for token=" + tok + " -> " + sPendingAuthStatus);
+                    }
+                }
+            }
+            return "OK:AUTH_RECORDED";
+        }
+        if (cmd.startsWith("CHECK_AUTH:")) {
+            String tok = cmd.substring("CHECK_AUTH:".length()).trim();
+            synchronized (sAuthLock) {
+                if (tok.isEmpty() || !tok.equals(sPendingAuthToken)) {
+                    return "AUTH_DENIED";
+                }
+                if (System.currentTimeMillis() > sPendingAuthExpiryMs && "PENDING".equals(sPendingAuthStatus)) {
+                    sPendingAuthStatus = "DENIED";
+                    logAction("AUTH", "Auth token=" + tok + " timed out");
+                    return "AUTH_TIMEOUT";
+                }
+                if ("OK".equals(sPendingAuthStatus)) return "AUTH_OK";
+                if ("DENIED".equals(sPendingAuthStatus)) return "AUTH_DENIED";
+                return "AUTH_PENDING";
+            }
+        }
+        if (cmd.startsWith("CANCEL_AUTH:")) {
+            String tok = cmd.substring("CANCEL_AUTH:".length()).trim();
+            synchronized (sAuthLock) {
+                if (tok.isEmpty() || tok.equals(sPendingAuthToken)) {
+                    sPendingAuthToken = "";
+                    sPendingAuthStatus = "DENIED";
+                    logAction("AUTH", "Auth cancelled by computer (token=" + tok + ")");
+                }
+            }
+            return "OK:AUTH_CANCELLED";
+        }
         if (cmd.startsWith("START_WFD_DEX:")) {
             String arg = cmd.substring("START_WFD_DEX:".length()).trim();
             if (arg.isEmpty()) {
                 return "ERR:EMPTY_IP";
             }
+            if (sRemoteReady == 0) {
+                logAction("CONNECT", "Rejected START_WFD_DEX (" + arg + "): phone is NOT Ready");
+                return "ERR:PHONE_NOT_READY";
+            }
             String phoneIP = arg;
-            String wfdMode = "2"; // Default: 2 = Samsung DeX, 0 = Phone Mirror (iPhone Mirroring style)
-            String foldScreenMode = ""; // Optional: "INNER" (state 3) or "OUTER" (state 0)
+            // Mode is strictly governed by the phone's DeX / Mirror toggle!
+            String wfdMode = (sPreferredWfdMode == 0) ? "0" : "2";
+            String foldScreenMode = "";
+            String providedAuthToken = "";
             int reqWidth = 1920;
             int reqHeight = 1080;
             boolean isWifiTransport = false;
@@ -655,15 +761,12 @@ public final class Fold8DeXDaemon {
                 phoneIP = startParts[0].trim();
                 isWifiTransport = !"127.0.0.1".equals(phoneIP);
             }
-            if (startParts.length >= 2) {
-                String m = startParts[1].trim();
-                if ("0".equals(m) || "2".equals(m)) {
-                    wfdMode = m;
-                }
-            }
             for (int i = 2; i < startParts.length; i++) {
-                String tok = startParts[i].trim().toUpperCase();
-                if ("INNER".equals(tok) || "OUTER".equals(tok)) {
+                String rawTok = startParts[i].trim();
+                String tok = rawTok.toUpperCase();
+                if (tok.startsWith("AUTH=")) {
+                    providedAuthToken = rawTok.substring("AUTH=".length()).trim();
+                } else if ("INNER".equals(tok) || "OUTER".equals(tok)) {
                     foldScreenMode = tok;
                 } else if ("WIFI".equals(tok)) {
                     isWifiTransport = true;
@@ -683,6 +786,45 @@ public final class Fold8DeXDaemon {
                     }
                 }
             }
+
+            // Mirror mode requires explicit fingerprint / passcode authentication on the phone BEFORE
+            // starting WFD mirroring or showing the "Remote Active" status curtain.
+            if ("0".equals(wfdMode)) {
+                boolean authApproved = false;
+                synchronized (sAuthLock) {
+                    if (!providedAuthToken.isEmpty()
+                            && providedAuthToken.equals(sPendingAuthToken)
+                            && "OK".equals(sPendingAuthStatus)
+                            && System.currentTimeMillis() <= sPendingAuthExpiryMs + 15000L) {
+                        authApproved = true;
+                        sPendingAuthToken = "";
+                        sPendingAuthStatus = "NONE";
+                    }
+                }
+                if (!authApproved) {
+                    String newToken = String.valueOf(System.currentTimeMillis());
+                    synchronized (sAuthLock) {
+                        sPendingAuthToken = newToken;
+                        sPendingAuthStatus = "PENDING";
+                        sPendingAuthExpiryMs = System.currentTimeMillis() + 65000L;
+                    }
+                    logAction("AUTH", "Mirror connect requested from " + (isWifiTransport ? "Wi-Fi " + phoneIP : "USB")
+                            + " -> prompting fingerprint/passcode on phone (token=" + newToken + ")");
+                    // Wake phone screen without dismissing Keyguard, then launch native Biometric/Keyguard prompt
+                    final String launchTok = newToken;
+                    new Thread(() -> {
+                        runShell("input keyevent 224 >/dev/null 2>&1; am start -n com.fold8.dex/.MirrorAuthActivity "
+                                + "--es auth_token \"" + launchTok + "\" "
+                                + "--activity-new-task --activity-clear-top >/dev/null 2>&1");
+                    }, "SamportLaunchAuth").start();
+                    return "AUTH_REQUIRED:" + newToken + ":0";
+                }
+                logAction("AUTH", "Verified approved Mirror auth token -> starting Mirror WFD + status curtain");
+            } else {
+                logAction("CONNECT", "Starting DeX session (" + reqWidth + "x" + reqHeight + ", "
+                        + (isWifiTransport ? "Wi-Fi " + phoneIP : "USB") + ")");
+            }
+
             // Route IME policy so typing on Mac never pops up the soft keyboard on the phone.
             runShell("settings put global touch_keyboard 1; settings put global keyboard_dex 1; settings put secure show_ime_with_hard_keyboard 0");
             saveOriginalMusicVolumeIfNeeded();
@@ -691,8 +833,8 @@ public final class Fold8DeXDaemon {
             triggerDisconnectWifiDisplay();
             try { Thread.sleep(650); } catch (InterruptedException ignored) {}
             if ("0".equals(wfdMode)) {
-                // Phone Mirror mode: apply requested fold screen (Outer cover vs Inner main screen on foldables),
-                // wake logical Display 0 so SurfaceFlinger & r_submix audio never sleep, then power off physical AMOLED panel (POWER_MODE_OFF = 0).
+                // Phone Mirror mode (already authenticated via fingerprint/passcode):
+                // keep logical Display 0 awake and immediately show full-bleed normal-brightness remote status curtain!
                 if (sIsFoldableDevice == 1) {
                     if ("INNER".equals(foldScreenMode)) {
                         sDeviceStateOverridden = true;
@@ -704,7 +846,7 @@ public final class Fold8DeXDaemon {
                         try { Thread.sleep(250); } catch (InterruptedException ignored) {}
                     }
                 }
-                runShell("input keyevent 224; wm dismiss-keyguard >/dev/null 2>&1; settings put global stay_on_while_plugged_in 7");
+                runShell("input keyevent 224; settings put global stay_on_while_plugged_in 7");
                 try { Thread.sleep(150); } catch (InterruptedException ignored) {}
                 saveAndDimPhoneBrightness();
             } else {
@@ -719,10 +861,12 @@ public final class Fold8DeXDaemon {
             runShell("settings put global adb_wifi_enabled 0");
             long gen = ++sWfdSessionGeneration;
             scheduleWfdAudioUnmute("0".equals(wfdMode), gen);
+            logAction("SESSION", "WFD started (mode=" + ("0".equals(wfdMode) ? "Mirror" : "DeX") + ", result=" + res + ")");
             return "OK:STARTED:" + wfdMode + ":" + res;
         }
         if ("STOP_WFD_DEX".equals(cmd)) {
             sWfdSessionGeneration++;
+            logAction("SESSION", "Stopping WFD session & restoring phone screen/curtain");
             String res = triggerDisconnectWifiDisplay();
             clearHighQualityWfdConfig();
             restorePhoneBrightnessIfNeeded();
@@ -917,7 +1061,9 @@ public final class Fold8DeXDaemon {
                     + ":" + encodeBase64Utf8(notif)
                     + ":" + (handoff != null ? handoff : "")
                     + ":" + encodeBase64Utf8(sDeviceName)
-                    + ":" + sIsFoldableDevice;
+                    + ":" + sIsFoldableDevice
+                    + ":" + sRemoteReady
+                    + ":" + sPreferredWfdMode;
         }
         if ("GET_DEVICE_INFO".equals(cmd)) {
             return "DEVICE_INFO:" + encodeBase64Utf8(sDeviceName) + ":" + sIsFoldableDevice;
@@ -1417,6 +1563,7 @@ public final class Fold8DeXDaemon {
                     // EV_KEY (1), KEY_POWER (0x74 = 116), Key Up (val == 0)
                     if (type == 1 && code == 0x74 && val == 0 && sMirrorCurtainActive) {
                         sPhysicalOledToggledOff = !sPhysicalOledToggledOff;
+                        logAction("POWER", "Physical Power key toggled phone OLED -> " + (sPhysicalOledToggledOff ? "OFF" : "ON"));
                         setPhysicalScreensPowerMode(sPhysicalOledToggledOff ? 0 : 2);
                     }
                 }
@@ -1527,6 +1674,7 @@ public final class Fold8DeXDaemon {
         boolean downInside = (dNx >= 0.22f && dNx <= 0.78f && dNy >= 0.77f && dNy <= 0.89f);
         boolean upInside   = (uNx >= 0.20f && uNx <= 0.80f && uNy >= 0.75f && uNy <= 0.91f);
         if (downInside && upInside && travel < 0.06f) {
+            logAction("CURTAIN", "User tapped Disconnect pill on phone status curtain");
             new Thread(() -> {
                 handleCommand("STOP_WFD_DEX");
                 sendLocalApkUdp("PHONE_OVERLAY_DISCONNECT");
@@ -2420,6 +2568,90 @@ public final class Fold8DeXDaemon {
         } catch (Throwable e) {
             return "";
         }
+    }
+
+    private static void loadPersistedRemoteConfig() {
+        try {
+            File f = new File("/data/local/tmp/samport_state.conf");
+            if (!f.exists() || !f.canRead()) return;
+            try (BufferedReader br = new BufferedReader(new FileReader(f))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    line = line.trim();
+                    if (line.startsWith("ready=")) {
+                        sRemoteReady = "1".equals(line.substring("ready=".length()).trim()) ? 1 : 0;
+                    } else if (line.startsWith("mode=")) {
+                        sPreferredWfdMode = "0".equals(line.substring("mode=".length()).trim()) ? 0 : 2;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void savePersistedRemoteConfig() {
+        try {
+            File f = new File("/data/local/tmp/samport_state.conf");
+            String content = "ready=" + sRemoteReady + "\nmode=" + sPreferredWfdMode + "\n";
+            try (FileOutputStream fos = new FileOutputStream(f)) {
+                fos.write(content.getBytes(StandardCharsets.UTF_8));
+                fos.flush();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void logAction(String category, String message) {
+        if (message == null) return;
+        String ts = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US)
+                .format(new java.util.Date());
+        String cat = (category != null && !category.isEmpty()) ? category.toUpperCase(java.util.Locale.US) : "INFO";
+        String line = ts + " [" + cat + "] " + message.replace('\n', ' ').replace('\r', ' ') + "\n";
+        byte[] bytes = line.getBytes(StandardCharsets.UTF_8);
+        synchronized (sLogLock) {
+            String[] paths = new String[]{
+                "/sdcard/Documents/Samport/samport_phone.log",
+                "/data/local/tmp/samport_actions.log"
+            };
+            for (String p : paths) {
+                try {
+                    File f = new File(p);
+                    File parent = f.getParentFile();
+                    if (parent != null && !parent.exists()) {
+                        parent.mkdirs();
+                    }
+                    if (f.exists() && f.length() > 2 * 1024 * 1024L) {
+                        File rot = new File(p + ".1");
+                        if (rot.exists()) rot.delete();
+                        f.renameTo(rot);
+                    }
+                    try (FileOutputStream fos = new FileOutputStream(f, true)) {
+                        fos.write(bytes);
+                        fos.flush();
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static byte[] readPhoneLogTailBytes(int maxBytes) {
+        synchronized (sLogLock) {
+            String[] paths = new String[]{
+                "/sdcard/Documents/Samport/samport_phone.log",
+                "/data/local/tmp/samport_actions.log"
+            };
+            for (String p : paths) {
+                File f = new File(p);
+                if (!f.exists() || !f.canRead() || f.length() <= 0) continue;
+                try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+                    long len = raf.length();
+                    int toRead = (int) Math.min(len, maxBytes);
+                    raf.seek(len - toRead);
+                    byte[] buf = new byte[toRead];
+                    raf.readFully(buf);
+                    return buf;
+                } catch (Throwable ignored) {}
+            }
+        }
+        return new byte[0];
     }
 
     private static String runShellMultiline(String command) {
