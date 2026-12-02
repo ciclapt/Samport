@@ -3425,11 +3425,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
 
             let connectHost = useWifi ? targetIP : "127.0.0.1"
-            let listenIP = useWifi ? targetIP : "127.0.0.1"
 
-            // Step 1: Query phone's passive Ready state & DeX/Mirror toggle from daemon
-            guard let cfgResp = self.sendDaemonCommandToHost(host: connectHost, cmd: "GET_REMOTE_CONFIG"),
-                  cfgResp.hasPrefix("REMOTE_CONFIG:") else {
+            // Step 1: Query phone's passive Ready state & DeX/Mirror toggle from daemon (retry briefly right after USB bootstrap)
+            var cfgResp: String? = nil
+            for attempt in 0..<6 {
+                if let r = self.sendDaemonCommandToHost(host: connectHost, cmd: "GET_REMOTE_CONFIG"),
+                   r.hasPrefix("REMOTE_CONFIG:") {
+                    cfgResp = r
+                    break
+                }
+                if attempt < 5 { Thread.sleep(forTimeInterval: 0.3) }
+            }
+            guard let validCfgResp = cfgResp else {
                 SamportLogger.shared.log("CONNECT", "Daemon unreachable at \(connectHost):7240")
                 DispatchQueue.main.async {
                     self.statusLabel?.stringValue = self.tr("Không kết nối được điện thoại", "Cannot reach phone daemon")
@@ -3438,7 +3445,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 return
             }
 
-            let cfgParts = cfgResp.dropFirst("REMOTE_CONFIG:".count).components(separatedBy: ":")
+            let cfgParts = validCfgResp.dropFirst("REMOTE_CONFIG:".count).components(separatedBy: ":")
             let ready = (cfgParts.count >= 1) && (cfgParts[0].trimmingCharacters(in: .whitespacesAndNewlines) == "1")
             let mode = (cfgParts.count >= 2 && cfgParts[1].trimmingCharacters(in: .whitespacesAndNewlines) == "0") ? 0 : 2
 
@@ -3463,71 +3470,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 return
             }
 
-            // Step 2: If phone is in DeX mode (mode=2), connect straight into Samsung DeX
-            if mode == 2 {
-                SamportLogger.shared.log("CONNECT", "Phone Ready in DeX mode -> launching DeX window")
-                DispatchQueue.main.async {
-                    self.openDeXDisplayWindow(useWifiLAN: useWifi, phoneIP: connectHost, fps: 60, alreadyTriggeredOnPhone: false, authToken: "")
-                    self.updateToggleUI()
-                }
-                return
-            }
-
-            // Step 3: Mirror mode (mode=0) -> trigger native Fingerprint / Passcode auth on phone first!
-            let transportTok = useWifi ? "WIFI" : "USB"
-            let authInitResp = self.sendDaemonCommandToHost(host: connectHost, cmd: "START_WFD_DEX:\(listenIP):0:\(transportTok)") ?? ""
-            guard authInitResp.hasPrefix("AUTH_REQUIRED:") else {
-                SamportLogger.shared.log("AUTH", "Unexpected Mirror auth init response: \(authInitResp)")
-                DispatchQueue.main.async {
-                    self.statusLabel?.stringValue = self.tr("Không thể yêu cầu xác thực trên điện thoại", "Could not start phone authentication")
-                    self.statusLabel?.textColor = .systemOrange
-                }
-                return
-            }
-
-            let authParts = authInitResp.components(separatedBy: ":")
-            let token = (authParts.count >= 2) ? authParts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
-            SamportLogger.shared.log("AUTH", "Phone biometric/passcode prompt triggered (token=\(token)), waiting for approval...")
+            // Step 2: Launch DeX or Mirror directly.
+            // In Mirror mode, Android OS itself handles Lockscreen (fingerprint / passcode) natively;
+            // once Android OS unlocks, Fold8DeXDaemon automatically shows the remote status curtain!
+            let modeLabel = (mode == 0) ? "Mirror" : "DeX"
+            SamportLogger.shared.log("CONNECT", "Phone Ready in \(modeLabel) mode -> launching \(modeLabel) window")
             DispatchQueue.main.async {
-                self.isWaitingForMirrorAuth = true
-                self.pendingMirrorAuthToken = token
-                self.updateToggleUI()
-            }
-
-            let deadline = ProcessInfo.processInfo.systemUptime + 62.0
-            while !self.authCancelFlag && ProcessInfo.processInfo.systemUptime < deadline {
-                Thread.sleep(forTimeInterval: 0.4)
-                if self.authCancelFlag { break }
-                let pollResp = self.sendDaemonCommandToHost(host: connectHost, cmd: "CHECK_AUTH:\(token)") ?? ""
-                if pollResp == "AUTH_OK" {
-                    SamportLogger.shared.log("AUTH", "Phone authentication APPROVED (token=\(token)) -> starting Mirror & phone status curtain")
-                    DispatchQueue.main.async {
-                        self.isWaitingForMirrorAuth = false
-                        self.pendingMirrorAuthToken = ""
-                        self.selectedWfdMode = 0
-                        self.openDeXDisplayWindow(useWifiLAN: useWifi, phoneIP: connectHost, fps: 60, alreadyTriggeredOnPhone: false, authToken: token)
-                        self.updateToggleUI()
-                    }
-                    return
-                }
-                if pollResp == "AUTH_DENIED" || pollResp == "AUTH_TIMEOUT" {
-                    SamportLogger.shared.log("AUTH", "Phone authentication rejected/expired (\(pollResp), token=\(token))")
-                    DispatchQueue.main.async {
-                        self.isWaitingForMirrorAuth = false
-                        self.pendingMirrorAuthToken = ""
-                        self.updateToggleUI()
-                        self.statusLabel?.stringValue = (pollResp == "AUTH_TIMEOUT")
-                            ? self.tr("Hết thời gian xác thực trên điện thoại", "Phone authentication timed out")
-                            : self.tr("Đã hủy xác thực trên điện thoại", "Authentication cancelled on phone")
-                        self.statusLabel?.textColor = .systemOrange
-                    }
-                    return
-                }
-            }
-
-            DispatchQueue.main.async {
-                self.isWaitingForMirrorAuth = false
-                self.pendingMirrorAuthToken = ""
+                self.openDeXDisplayWindow(useWifiLAN: useWifi, phoneIP: connectHost, fps: 60, alreadyTriggeredOnPhone: false, authToken: "")
                 self.updateToggleUI()
             }
         }

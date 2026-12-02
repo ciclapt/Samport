@@ -1504,54 +1504,15 @@ class SamportMainWindow(QMainWindow):
                 ))
                 return
 
-            if mode == 2:
-                samport_log("CONNECT", f"Phone Ready in DeX mode -> opening DeX ({'Wi-Fi' if use_wifi else 'USB'})")
-                QTimer.singleShot(0, lambda: (
-                    self._open_display_window(use_wifi_lan=use_wifi, phone_ip=host, already_triggered=False),
-                    self._update_toggle_ui(),
-                ))
-                return
-
-            # Mirror mode -> prompt fingerprint / passcode on phone first
-            transport_tok = "WIFI" if use_wifi else "USB"
-            init_resp = self.send_daemon_cmd_sync(f"START_WFD_DEX:{host}:0:{transport_tok}") or ""
-            if not init_resp.startswith("AUTH_REQUIRED:"):
-                samport_log("AUTH", f"Unexpected auth init reply: {init_resp}")
-                QTimer.singleShot(0, lambda: self.status_lbl.setText(tr("Không thể xác thực trên điện thoại", "Phone authentication failed")))
-                return
-            tok = init_resp.split(":")[1].strip()
-            self.waiting_mirror_auth = True
-            self.pending_auth_token = tok
-            samport_log("AUTH", f"Prompted phone fingerprint/passcode (token={tok})")
-            QTimer.singleShot(0, self._update_toggle_ui)
-
-            deadline = time.time() + 62.0
-            while not self.auth_cancel_flag and time.time() < deadline:
-                time.sleep(0.4)
-                if self.auth_cancel_flag:
-                    break
-                st = self.send_daemon_cmd_sync(f"CHECK_AUTH:{tok}") or ""
-                if st == "AUTH_OK":
-                    samport_log("AUTH", f"Phone authentication APPROVED (token={tok}) -> starting Mirror")
-                    self.waiting_mirror_auth = False
-                    self.pending_auth_token = ""
-                    QTimer.singleShot(0, lambda t=tok: (
-                        self._open_display_window(use_wifi_lan=use_wifi, phone_ip=host, already_triggered=False, auth_token=t),
-                        self._update_toggle_ui(),
-                    ))
-                    return
-                if st in ("AUTH_DENIED", "AUTH_TIMEOUT"):
-                    samport_log("AUTH", f"Phone authentication {st} (token={tok})")
-                    self.waiting_mirror_auth = False
-                    self.pending_auth_token = ""
-                    QTimer.singleShot(0, lambda: (
-                        self._update_toggle_ui(),
-                        self.status_lbl.setText(tr("Đã hủy xác thực trên điện thoại", "Authentication cancelled on phone")),
-                    ))
-                    return
-            self.waiting_mirror_auth = False
-            self.pending_auth_token = ""
-            QTimer.singleShot(0, self._update_toggle_ui)
+            # Launch DeX or Mirror directly; Android OS natively handles Lockscreen (fingerprint / passcode)
+            # and Fold8DeXDaemon automatically shows the remote status curtain as soon as Android OS unlocks!
+            mode_label = "Mirror" if mode == 0 else "DeX"
+            samport_log("CONNECT", f"Phone Ready in {mode_label} mode -> opening {mode_label} ({'Wi-Fi' if use_wifi else 'USB'})")
+            QTimer.singleShot(0, lambda: (
+                self._open_display_window(use_wifi_lan=use_wifi, phone_ip=host, already_triggered=False),
+                self._update_toggle_ui(),
+            ))
+            return
 
         threading.Thread(target=worker, daemon=True).start()
 

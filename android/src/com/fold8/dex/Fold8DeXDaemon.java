@@ -139,13 +139,11 @@ public final class Fold8DeXDaemon {
     private static volatile long sLastBatteryDumpsysTime = 0L;
     private static volatile long sLastClientPollTime = 0L;
     private static volatile long sLastMediaShellPollTime = 0L;
-    // Passive phone-ready state + Mirror biometric/passcode authentication gate + persistent audit logger
+    // Passive phone-ready state + native Android Keyguard watcher + persistent audit logger
     private static volatile int sRemoteReady = 0; // 0 = Not Ready, 1 = Ready (user tapped Start on phone)
     private static volatile int sPreferredWfdMode = 2; // 2 = DeX, 0 = Mirror (controlled on phone)
-    private static volatile String sPendingAuthToken = "";
-    private static volatile String sPendingAuthStatus = "NONE"; // NONE, PENDING, OK, DENIED
-    private static volatile long sPendingAuthExpiryMs = 0L;
-    private static final Object sAuthLock = new Object();
+    private static volatile Object sWindowManagerService;
+    private static volatile Method sIsKeyguardLockedMethod;
     private static final Object sLogLock = new Object();
     private static final Object sQueueLock = new Object();
     private static final ConcurrentHashMap<String, byte[]> sAppIconCache = new ConcurrentHashMap<>();
@@ -262,6 +260,14 @@ public final class Fold8DeXDaemon {
                     sBatteryPropertyClass = Class.forName("android.os.BatteryProperty");
                     sBatteryGetPropertyMethod = sBatteryPropertiesRegistrar.getClass().getMethod("getProperty", int.class, sBatteryPropertyClass);
                     sBatteryPropertyGetLongMethod = sBatteryPropertyClass.getMethod("getLong");
+                }
+            } catch (Throwable ignored) {}
+            try {
+                IBinder wmBinder = (IBinder) smClass.getMethod("getService", String.class).invoke(null, "window");
+                if (wmBinder != null) {
+                    Class<?> wmStub = Class.forName("android.view.IWindowManager$Stub");
+                    sWindowManagerService = wmStub.getMethod("asInterface", IBinder.class).invoke(null, wmBinder);
+                    sIsKeyguardLockedMethod = sWindowManagerService.getClass().getMethod("isKeyguardLocked");
                 }
             } catch (Throwable ignored) {}
             try {
@@ -687,57 +693,13 @@ public final class Fold8DeXDaemon {
                 logAction("CONFIG", "Remote config updated: ready=" + sRemoteReady
                         + ", mode=" + (sPreferredWfdMode == 0 ? "Mirror" : "DeX"));
             }
-            if (sRemoteReady == 0 && prevReady == 1) {
-                synchronized (sAuthLock) {
-                    sPendingAuthToken = "";
-                    sPendingAuthStatus = "DENIED";
-                }
-            }
             return "OK:REMOTE_CONFIG:" + sRemoteReady + ":" + sPreferredWfdMode;
         }
         if ("GET_REMOTE_CONFIG".equals(cmd)) {
             return "REMOTE_CONFIG:" + sRemoteReady + ":" + sPreferredWfdMode;
         }
-        if (cmd.startsWith("AUTH_RESULT:")) {
-            String[] p = cmd.substring("AUTH_RESULT:".length()).trim().split(":");
-            if (p.length >= 2) {
-                String tok = p[0].trim();
-                String outcome = p[1].trim().toUpperCase();
-                synchronized (sAuthLock) {
-                    if (!tok.isEmpty() && tok.equals(sPendingAuthToken)) {
-                        sPendingAuthStatus = "OK".equals(outcome) ? "OK" : "DENIED";
-                        logAction("AUTH", "Phone auth result for token=" + tok + " -> " + sPendingAuthStatus);
-                    }
-                }
-            }
-            return "OK:AUTH_RECORDED";
-        }
-        if (cmd.startsWith("CHECK_AUTH:")) {
-            String tok = cmd.substring("CHECK_AUTH:".length()).trim();
-            synchronized (sAuthLock) {
-                if (tok.isEmpty() || !tok.equals(sPendingAuthToken)) {
-                    return "AUTH_DENIED";
-                }
-                if (System.currentTimeMillis() > sPendingAuthExpiryMs && "PENDING".equals(sPendingAuthStatus)) {
-                    sPendingAuthStatus = "DENIED";
-                    logAction("AUTH", "Auth token=" + tok + " timed out");
-                    return "AUTH_TIMEOUT";
-                }
-                if ("OK".equals(sPendingAuthStatus)) return "AUTH_OK";
-                if ("DENIED".equals(sPendingAuthStatus)) return "AUTH_DENIED";
-                return "AUTH_PENDING";
-            }
-        }
-        if (cmd.startsWith("CANCEL_AUTH:")) {
-            String tok = cmd.substring("CANCEL_AUTH:".length()).trim();
-            synchronized (sAuthLock) {
-                if (tok.isEmpty() || tok.equals(sPendingAuthToken)) {
-                    sPendingAuthToken = "";
-                    sPendingAuthStatus = "DENIED";
-                    logAction("AUTH", "Auth cancelled by computer (token=" + tok + ")");
-                }
-            }
-            return "OK:AUTH_CANCELLED";
+        if ("GET_KEYGUARD_LOCKED".equals(cmd)) {
+            return "KEYGUARD:" + (isAndroidKeyguardLocked() ? 1 : 0);
         }
         if (cmd.startsWith("START_WFD_DEX:")) {
             String arg = cmd.substring("START_WFD_DEX:".length()).trim();
@@ -752,7 +714,6 @@ public final class Fold8DeXDaemon {
             // Mode is strictly governed by the phone's DeX / Mirror toggle!
             String wfdMode = (sPreferredWfdMode == 0) ? "0" : "2";
             String foldScreenMode = "";
-            String providedAuthToken = "";
             int reqWidth = 1920;
             int reqHeight = 1080;
             boolean isWifiTransport = false;
@@ -762,11 +723,8 @@ public final class Fold8DeXDaemon {
                 isWifiTransport = !"127.0.0.1".equals(phoneIP);
             }
             for (int i = 2; i < startParts.length; i++) {
-                String rawTok = startParts[i].trim();
-                String tok = rawTok.toUpperCase();
-                if (tok.startsWith("AUTH=")) {
-                    providedAuthToken = rawTok.substring("AUTH=".length()).trim();
-                } else if ("INNER".equals(tok) || "OUTER".equals(tok)) {
+                String tok = startParts[i].trim().toUpperCase();
+                if ("INNER".equals(tok) || "OUTER".equals(tok)) {
                     foldScreenMode = tok;
                 } else if ("WIFI".equals(tok)) {
                     isWifiTransport = true;
@@ -787,43 +745,8 @@ public final class Fold8DeXDaemon {
                 }
             }
 
-            // Mirror mode requires explicit fingerprint / passcode authentication on the phone BEFORE
-            // starting WFD mirroring or showing the "Remote Active" status curtain.
-            if ("0".equals(wfdMode)) {
-                boolean authApproved = false;
-                synchronized (sAuthLock) {
-                    if (!providedAuthToken.isEmpty()
-                            && providedAuthToken.equals(sPendingAuthToken)
-                            && "OK".equals(sPendingAuthStatus)
-                            && System.currentTimeMillis() <= sPendingAuthExpiryMs + 15000L) {
-                        authApproved = true;
-                        sPendingAuthToken = "";
-                        sPendingAuthStatus = "NONE";
-                    }
-                }
-                if (!authApproved) {
-                    String newToken = String.valueOf(System.currentTimeMillis());
-                    synchronized (sAuthLock) {
-                        sPendingAuthToken = newToken;
-                        sPendingAuthStatus = "PENDING";
-                        sPendingAuthExpiryMs = System.currentTimeMillis() + 65000L;
-                    }
-                    logAction("AUTH", "Mirror connect requested from " + (isWifiTransport ? "Wi-Fi " + phoneIP : "USB")
-                            + " -> prompting fingerprint/passcode on phone (token=" + newToken + ")");
-                    // Wake phone screen without dismissing Keyguard, then launch native Biometric/Keyguard prompt
-                    final String launchTok = newToken;
-                    new Thread(() -> {
-                        runShell("input keyevent 224 >/dev/null 2>&1; am start -n com.fold8.dex/.MirrorAuthActivity "
-                                + "--es auth_token \"" + launchTok + "\" "
-                                + "--activity-new-task --activity-clear-top >/dev/null 2>&1");
-                    }, "SamportLaunchAuth").start();
-                    return "AUTH_REQUIRED:" + newToken + ":0";
-                }
-                logAction("AUTH", "Verified approved Mirror auth token -> starting Mirror WFD + status curtain");
-            } else {
-                logAction("CONNECT", "Starting DeX session (" + reqWidth + "x" + reqHeight + ", "
-                        + (isWifiTransport ? "Wi-Fi " + phoneIP : "USB") + ")");
-            }
+            logAction("CONNECT", "Starting " + ("0".equals(wfdMode) ? "Mirror" : "DeX")
+                    + " (" + reqWidth + "x" + reqHeight + ", " + (isWifiTransport ? "Wi-Fi " + phoneIP : "USB") + ")");
 
             // Route IME policy so typing on Mac never pops up the soft keyboard on the phone.
             runShell("settings put global touch_keyboard 1; settings put global keyboard_dex 1; settings put secure show_ime_with_hard_keyboard 0");
@@ -832,9 +755,12 @@ public final class Fold8DeXDaemon {
             writeHighQualityWfdConfig(reqWidth, reqHeight, reqFps, isWifiTransport);
             triggerDisconnectWifiDisplay();
             try { Thread.sleep(650); } catch (InterruptedException ignored) {}
+
+            long gen = ++sWfdSessionGeneration;
             if ("0".equals(wfdMode)) {
-                // Phone Mirror mode (already authenticated via fingerprint/passcode):
-                // keep logical Display 0 awake and immediately show full-bleed normal-brightness remote status curtain!
+                // Phone Mirror mode:
+                // Let Android OS handle Lockscreen / Fingerprint / Passcode natively (NEVER wm dismiss-keyguard!).
+                // Only show the "Remote Active" status curtain & grab physical touch AFTER Android OS is unlocked!
                 if (sIsFoldableDevice == 1) {
                     if ("INNER".equals(foldScreenMode)) {
                         sDeviceStateOverridden = true;
@@ -846,9 +772,19 @@ public final class Fold8DeXDaemon {
                         try { Thread.sleep(250); } catch (InterruptedException ignored) {}
                     }
                 }
-                runShell("input keyevent 224; settings put global stay_on_while_plugged_in 7");
-                try { Thread.sleep(150); } catch (InterruptedException ignored) {}
-                saveAndDimPhoneBrightness();
+                // Wake screen so Android OS Lockscreen (fingerprint / passcode) is immediately visible if locked
+                runShell("input keyevent 224; settings put global stay_on_while_plugged_in 7; svc power stayon true >/dev/null 2>&1");
+                try { Thread.sleep(120); } catch (InterruptedException ignored) {}
+                if (isAndroidKeyguardLocked()) {
+                    // Phone is locked -> keep curtain OFF so user unlocks natively via Android fingerprint/passcode
+                    stopPhysicalTouchGrab();
+                    hideSurfaceControlMirrorCurtain();
+                    logAction("AUTH", "Phone locked by Android OS -> waiting for native OS unlock (fingerprint/passcode) before showing curtain");
+                    scheduleCurtainAfterAndroidUnlock(gen);
+                } else {
+                    logAction("AUTH", "Phone already unlocked -> showing remote status curtain immediately");
+                    saveAndDimPhoneBrightness();
+                }
             } else {
                 restorePhoneBrightnessIfNeeded();
             }
@@ -859,7 +795,6 @@ public final class Fold8DeXDaemon {
             String res = triggerConnectWifiDisplay(phoneIP, sinkName, wfdModeInt);
             // Turn off wireless debugging notification if it was temporarily turned on for bootstrap
             runShell("settings put global adb_wifi_enabled 0");
-            long gen = ++sWfdSessionGeneration;
             scheduleWfdAudioUnmute("0".equals(wfdMode), gen);
             logAction("SESSION", "WFD started (mode=" + ("0".equals(wfdMode) ? "Mirror" : "DeX") + ", result=" + res + ")");
             return "OK:STARTED:" + wfdMode + ":" + res;
@@ -2568,6 +2503,43 @@ public final class Fold8DeXDaemon {
         } catch (Throwable e) {
             return "";
         }
+    }
+
+    private static boolean isAndroidKeyguardLocked() {
+        if (sWindowManagerService != null && sIsKeyguardLockedMethod != null) {
+            try {
+                Object res = sIsKeyguardLockedMethod.invoke(sWindowManagerService);
+                if (res instanceof Boolean) {
+                    return (Boolean) res;
+                }
+            } catch (Throwable ignored) {}
+        }
+        try {
+            String out = runShell("dumpsys window policy 2>/dev/null | grep -m1 'showing='");
+            return out != null && out.contains("showing=true");
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    /**
+     * Watches Android OS's real Lockscreen (Keyguard) via zero-fork IWindowManager.isKeyguardLocked().
+     * While Android OS is locked, the user unlocks natively with Fingerprint / Face / PIN / Passcode.
+     * The instant Android OS unlocks, immediately raises SamportMirrorCurtain + physical touch grab.
+     */
+    private static void scheduleCurtainAfterAndroidUnlock(final long expectedGen) {
+        Thread t = new Thread(() -> {
+            while (sWfdSessionGeneration == expectedGen) {
+                try { Thread.sleep(250); } catch (InterruptedException ignored) {}
+                if (sWfdSessionGeneration != expectedGen) return;
+                if (!isAndroidKeyguardLocked()) {
+                    logAction("AUTH", "Android OS unlocked natively -> activating remote status curtain");
+                    saveAndDimPhoneBrightness();
+                    return;
+                }
+            }
+        }, "SamportKeyguardWatcher");
+        t.setDaemon(true);
+        t.start();
     }
 
     private static void loadPersistedRemoteConfig() {
