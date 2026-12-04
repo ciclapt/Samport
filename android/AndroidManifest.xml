@@ -79,6 +79,17 @@
             </intent-filter>
         </service>
 
+        <!-- Pairing keys from a computer over ADB. android.permission.DUMP is held by the
+             shell user (ADB) and cannot be obtained by third-party apps. -->
+        <receiver
+            android:name=".PairingReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="com.fold8.dex.ADD_PAIRING_KEY" />
+            </intent-filter>
+        </receiver>
+
         <receiver
             android:name=".BootReceiver"
             android:exported="true">

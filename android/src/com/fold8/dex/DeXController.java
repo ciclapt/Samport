@@ -320,7 +320,9 @@ public final class DeXController {
         try (DatagramSocket sock = new DatagramSocket()) {
             sock.setBroadcast(true);
             sock.setSoTimeout(160);
-            byte[] data = "FOLD8_QUERY_USB".getBytes(StandardCharsets.UTF_8);
+            List<byte[]> pairingKeys = SamportCrypto.loadPairingKeys(context);
+            List<byte[]> payloads = sealForPairedComputers(pairingKeys, "FOLD8_QUERY_USB");
+            if (payloads.isEmpty()) return false;
             List<InetAddress> targets = new ArrayList<>();
             String savedMac = getSavedMacIP(context);
             if (!savedMac.isEmpty()) {
@@ -340,16 +342,21 @@ public final class DeXController {
             } catch (Throwable ignored) {}
 
             for (InetAddress target : targets) {
-                try {
-                    DatagramPacket pkt = new DatagramPacket(data, data.length, target, MAC_UDP_PORT);
-                    sock.send(pkt);
-                } catch (Throwable ignored) {}
+                for (byte[] data : payloads) {
+                    try {
+                        DatagramPacket pkt = new DatagramPacket(data, data.length, target, MAC_UDP_PORT);
+                        sock.send(pkt);
+                    } catch (Throwable ignored) {}
+                }
             }
 
-            byte[] buf = new byte[256];
+            byte[] buf = new byte[2048];
             DatagramPacket resp = new DatagramPacket(buf, buf.length);
             sock.receive(resp);
-            String reply = new String(resp.getData(), 0, resp.getLength(), StandardCharsets.UTF_8).trim();
+            String sealedReply = new String(resp.getData(), 0, resp.getLength(), StandardCharsets.UTF_8).trim();
+            SamportCrypto.Opened opened = SamportCrypto.open(pairingKeys, sealedReply, SamportCrypto.DIR_TO_PHONE);
+            if (opened == null || opened.message == null) return false;
+            String reply = opened.message.trim();
             String senderIP = resp.getAddress().getHostAddress();
             if (senderIP != null && !senderIP.isEmpty() && !"127.0.0.1".equals(senderIP)) {
                 saveMacIP(context, senderIP);
@@ -376,10 +383,25 @@ public final class DeXController {
         }
     }
 
+    /**
+     * Seals a message once per paired computer. Phone-to-computer UDP goes to the saved address
+     * and to broadcast addresses, so it is always encrypted and authenticated (SamportCrypto);
+     * with no paired computer nothing is sent.
+     */
+    private static List<byte[]> sealForPairedComputers(List<byte[]> keys, String message) {
+        List<byte[]> out = new ArrayList<>();
+        for (byte[] key : keys) {
+            String sealed = SamportCrypto.seal(key, message, SamportCrypto.DIR_TO_DESKTOP);
+            if (sealed != null) out.add(sealed.getBytes(StandardCharsets.UTF_8));
+        }
+        return out;
+    }
+
     public static void sendUdpToMac(Context context, String payload) {
         try (DatagramSocket sock = new DatagramSocket()) {
             sock.setBroadcast(true);
-            byte[] data = payload.getBytes(StandardCharsets.UTF_8);
+            List<byte[]> payloads = sealForPairedComputers(SamportCrypto.loadPairingKeys(context), payload);
+            if (payloads.isEmpty()) return;
             List<InetAddress> targets = new ArrayList<>();
             String savedMac = getSavedMacIP(context);
             if (!savedMac.isEmpty()) {
@@ -404,10 +426,12 @@ public final class DeXController {
             // Send 3 times with short spacing for UDP reliability over Wi-Fi
             for (int round = 0; round < 3; round++) {
                 for (InetAddress target : targets) {
-                    try {
-                        DatagramPacket pkt = new DatagramPacket(data, data.length, target, MAC_UDP_PORT);
-                        sock.send(pkt);
-                    } catch (Throwable ignored) {}
+                    for (byte[] data : payloads) {
+                        try {
+                            DatagramPacket pkt = new DatagramPacket(data, data.length, target, MAC_UDP_PORT);
+                            sock.send(pkt);
+                        } catch (Throwable ignored) {}
+                    }
                 }
                 if (round < 2) {
                     try { Thread.sleep(60); } catch (InterruptedException ignored) {}

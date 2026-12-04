@@ -145,17 +145,45 @@ public final class DeXBridgeService extends Service {
                 sock.setReuseAddress(true);
                 sock.bind(new InetSocketAddress(DeXController.APK_UDP_PORT));
                 udpSocket = sock;
-                byte[] buf = new byte[1024];
+                byte[] buf = new byte[65507];
 
                 while (isRunning && !sock.isClosed()) {
                     DatagramPacket pkt = new DatagramPacket(buf, buf.length);
                     sock.receive(pkt);
-                    String msg = new String(pkt.getData(), 0, pkt.getLength(), StandardCharsets.UTF_8).trim();
+                    String raw = new String(pkt.getData(), 0, pkt.getLength(), StandardCharsets.UTF_8).trim();
                     String senderIP = pkt.getAddress().getHostAddress();
-                    if (senderIP != null && !senderIP.isEmpty() && !"127.0.0.1".equals(senderIP)) {
+                    boolean fromLoopback = pkt.getAddress().isLoopbackAddress();
+
+                    // Messages from the network must be sealed with a paired computer's key
+                    // (SamportCrypto). Plaintext is accepted only from the phone itself (daemon).
+                    String msg;
+                    byte[] replyKey = null;
+                    if (SamportCrypto.isSealed(raw)) {
+                        SamportCrypto.Opened opened = SamportCrypto.open(
+                                SamportCrypto.loadPairingKeys(DeXBridgeService.this), raw, SamportCrypto.DIR_TO_PHONE);
+                        if (opened == null) {
+                            logRejectedUdp(senderIP, "invalid or expired sealed message");
+                            continue;
+                        }
+                        if (opened.message == null) continue; // duplicate copy of a message already handled
+                        msg = opened.message.trim();
+                        replyKey = opened.key;
+                    } else if (fromLoopback) {
+                        msg = raw;
+                    } else {
+                        logRejectedUdp(senderIP, "unsealed message (computer not paired?)");
+                        continue;
+                    }
+
+                    if (replyKey != null && senderIP != null && !senderIP.isEmpty() && !fromLoopback) {
                         DeXController.saveMacIP(DeXBridgeService.this, senderIP);
                     }
-                    handleIncomingUdp(sock, pkt, msg, senderIP);
+                    currentReplyKey = replyKey;
+                    try {
+                        handleIncomingUdp(sock, pkt, msg, senderIP);
+                    } finally {
+                        currentReplyKey = null;
+                    }
                 }
             } catch (Throwable ignored) {
             } finally {
@@ -286,8 +314,24 @@ public final class DeXBridgeService extends Service {
         }
     }
 
+    /** Key of the paired computer whose sealed request is being handled (listener thread only). */
+    private byte[] currentReplyKey;
+    private long lastRejectLogMs;
+
+    private void logRejectedUdp(String senderIP, String reason) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (now - lastRejectLogMs < 10000L) return; // avoid log flooding
+        lastRejectLogMs = now;
+        DeXController.logPhoneAction("SECURITY", "Rejected UDP from " + senderIP + ": " + reason);
+    }
+
     private void sendReply(DatagramSocket sock, DatagramPacket req, String reply) {
         try {
+            if (currentReplyKey != null) {
+                String sealed = SamportCrypto.seal(currentReplyKey, reply, SamportCrypto.DIR_TO_DESKTOP);
+                if (sealed == null) return;
+                reply = sealed;
+            }
             byte[] data = reply.getBytes(StandardCharsets.UTF_8);
             DatagramPacket resp = new DatagramPacket(data, data.length, req.getAddress(), req.getPort());
             sock.send(resp);

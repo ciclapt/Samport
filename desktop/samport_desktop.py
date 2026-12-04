@@ -276,9 +276,100 @@ def push_pairing_key_to_phone(serial: Optional[str]) -> None:
         run_adb(["shell", f"mkdir -p {PHONE_PAIRING_KEYS_DIR} && chmod 700 {PHONE_PAIRING_KEYS_DIR}"], serial)
         run_adb(["push", str(get_pairing_key_path()), remote], serial)
         run_adb(["shell", f"chmod 600 {remote}"], serial)
+        push_pairing_key_to_phone_app(serial)
         samport_log("PAIRING", f"Installed pairing key {key_id[:8]} on phone")
     except Exception as e:
         samport_log("PAIRING", f"Failed to install pairing key: {e}")
+
+
+def push_pairing_key_to_phone_app(serial: Optional[str]) -> None:
+    """Gives the pairing key to the Samport APK, so it can open and seal UDP messages.
+
+    PairingReceiver is protected by android.permission.DUMP, which only the shell user (ADB) holds.
+    """
+    try:
+        key = get_pairing_key()
+        run_adb([
+            "shell", "am", "broadcast",
+            "-n", "com.fold8.dex/.PairingReceiver",
+            "-a", "com.fold8.dex.ADD_PAIRING_KEY",
+            "-f", "0x20",  # FLAG_INCLUDE_STOPPED_PACKAGES
+            "--es", "key", key.hex(),
+        ], serial)
+    except Exception as e:
+        samport_log("PAIRING", f"Failed to give pairing key to the phone app: {e}")
+
+
+# Sealed UDP messages (phone app <-> computer), see SamportCrypto.java:
+#   "SP1:" + base64(keyId(8) || nonce(12) || AES-256-GCM(ts_ms(8, BE) || utf8 msg) || tag(16))
+#   AES key = HMAC-SHA256(pairing key, "samport-udp-v1-enc"); AAD = "samport-udp-v1|" + direction
+UDP_SEAL_PREFIX = b"SP1:"
+UDP_TO_PHONE = "to-phone"
+UDP_TO_DESKTOP = "to-desktop"
+_UDP_MAX_SKEW_MS = 120_000
+_UDP_SEEN_NONCES: dict[bytes, float] = {}
+_UDP_NONCE_LOCK = threading.Lock()
+_UDP_DUPLICATE = object()
+
+
+def _aesgcm():
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError as e:  # pragma: no cover - dependency listed in requirements.txt
+        raise RuntimeError("the 'cryptography' package is required (pip install -r requirements.txt)") from e
+    return AESGCM
+
+
+def _udp_key_material() -> tuple[bytes, bytes]:
+    key = get_pairing_key()
+    enc_key = hmac.new(key, b"samport-udp-v1-enc", hashlib.sha256).digest()
+    key_id = hashlib.sha256(key).digest()[:8]
+    return enc_key, key_id
+
+
+def seal_udp(message: str, direction: str = UDP_TO_PHONE) -> bytes:
+    enc_key, key_id = _udp_key_material()
+    nonce = secrets.token_bytes(12)
+    plain = struct.pack(">q", int(time.time() * 1000)) + message.encode("utf-8")
+    ct = _aesgcm()(enc_key).encrypt(nonce, plain, b"samport-udp-v1|" + direction.encode("ascii"))
+    return UDP_SEAL_PREFIX + base64.b64encode(key_id + nonce + ct)
+
+
+def open_udp(data: bytes, direction: str = UDP_TO_DESKTOP):
+    """Returns the message, None if not authentic / too old, or _UDP_DUPLICATE for a repeated copy."""
+    data = data.strip()
+    if not data.startswith(UDP_SEAL_PREFIX):
+        return None
+    try:
+        raw = base64.b64decode(data[len(UDP_SEAL_PREFIX):], validate=True)
+        if len(raw) < 8 + 12 + 16 + 8:
+            return None
+        enc_key, key_id = _udp_key_material()
+        if not hmac.compare_digest(raw[:8], key_id):
+            return None
+        nonce = raw[8:20]
+        plain = _aesgcm()(enc_key).decrypt(nonce, raw[20:], b"samport-udp-v1|" + direction.encode("ascii"))
+    except Exception:
+        return None
+    ts = struct.unpack(">q", plain[:8])[0]
+    now = time.time()
+    if abs(now * 1000 - ts) > _UDP_MAX_SKEW_MS:
+        return None
+    with _UDP_NONCE_LOCK:
+        for n, exp in list(_UDP_SEEN_NONCES.items()):
+            if exp < now:
+                del _UDP_SEEN_NONCES[n]
+        if nonce in _UDP_SEEN_NONCES:
+            return _UDP_DUPLICATE
+        if len(_UDP_SEEN_NONCES) > 4096:
+            return None
+        _UDP_SEEN_NONCES[nonce] = now + 2 * _UDP_MAX_SKEW_MS / 1000
+    return plain[8:].decode("utf-8", errors="replace")
+
+
+def _open_udp_reply(data: bytes) -> Optional[str]:
+    msg = open_udp(data, UDP_TO_DESKTOP)
+    return msg.strip() if isinstance(msg, str) else None
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -1963,14 +2054,15 @@ class SamportMainWindow(QMainWindow):
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
                 s.settimeout(0.45)
+                sealed_discover = seal_udp("MAC_DISCOVER")
                 for host in targets:
                     try:
-                        s.sendto(b"MAC_DISCOVER", (host, 7238))
+                        s.sendto(sealed_discover, (host, 7238))
                     except Exception:
                         pass
-                data, _ = s.recvfrom(512)
-                reply = data.decode("utf-8", errors="replace").strip()
-                if not reply.startswith("FOLD8_APK_HERE:"):
+                data, _ = s.recvfrom(65535)
+                reply = _open_udp_reply(data)
+                if not reply or not reply.startswith("FOLD8_APK_HERE:"):
                     return None
                 parts = reply.split(":")
                 if len(parts) < 4:
@@ -1992,9 +2084,9 @@ class SamportMainWindow(QMainWindow):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.settimeout(timeout)
-                s.sendto(message.encode("utf-8"), (phone_ip, 7238))
-                data, _ = s.recvfrom(512)
-                return data.decode("utf-8", errors="replace").strip()
+                s.sendto(seal_udp(message), (phone_ip, 7238))
+                data, _ = s.recvfrom(65535)
+                return _open_udp_reply(data)
         except Exception:
             return None
 
@@ -2119,7 +2211,7 @@ class SamportMainWindow(QMainWindow):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-                data = message.encode("utf-8")
+                data = seal_udp(message)
                 for host in targets:
                     try:
                         s.sendto(data, (host, 7238))
@@ -2134,12 +2226,22 @@ class SamportMainWindow(QMainWindow):
                 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 s.bind(("0.0.0.0", 7237))
+                last_reject_log = 0.0
                 while True:
-                    data, addr = s.recvfrom(1024)
-                    msg = data.decode("utf-8", errors="replace").strip()
+                    data, addr = s.recvfrom(65535)
+                    # Only sealed messages from a paired phone are accepted (see SamportCrypto.java).
+                    opened = open_udp(data, UDP_TO_DESKTOP)
+                    if opened is _UDP_DUPLICATE:
+                        continue
+                    if not isinstance(opened, str):
+                        if time.monotonic() - last_reject_log > 10.0:
+                            last_reject_log = time.monotonic()
+                            samport_log("SECURITY", f"Ignored unauthenticated UDP message from {addr[0]}")
+                        continue
+                    msg = opened.strip()
                     if msg.startswith("FOLD8_QUERY_USB"):
                         has_usb = 1 if detect_physical_usb_serial() is not None else 0
-                        s.sendto(f"MAC_USB_STATUS:{has_usb}".encode(), addr)
+                        s.sendto(seal_udp(f"MAC_USB_STATUS:{has_usb}", UDP_TO_PHONE), addr)
                     else:
                         self.signals.udp_trigger.emit(msg)
             except Exception:

@@ -242,6 +242,90 @@ func authenticateDaemonSocket(fd: Int32) -> Bool {
     return verdict == Array("AUOK".utf8)
 }
 
+// MARK: - Sealed UDP Messages (phone app <-> computer), see SamportCrypto.java
+//   "SP1:" + base64(keyId(8) || nonce(12) || AES-256-GCM(ts_ms(8, BE) || utf8 msg) || tag(16))
+//   AES key = HMAC-SHA256(pairing key, "samport-udp-v1-enc"); AAD = "samport-udp-v1|" + direction
+
+let udpDirectionToPhone = "to-phone"
+let udpDirectionToDesktop = "to-desktop"
+private let udpSealPrefix = Array("SP1:".utf8)
+private let udpMaxSkewMs: Int64 = 120_000
+private let udpNonceLock = NSLock()
+private var udpSeenNonces: [Data: TimeInterval] = [:]
+
+enum OpenedUDPMessage {
+    case message(String)
+    case duplicate   // authentic copy of a message already handled (e.g. unicast + broadcast)
+    case invalid
+}
+
+private func udpKeyMaterial() -> (encKey: SymmetricKey, keyId: [UInt8])? {
+    guard let key = loadOrCreatePairingKey() else { return nil }
+    let enc = HMAC<SHA256>.authenticationCode(for: Array("samport-udp-v1-enc".utf8), using: SymmetricKey(data: key))
+    let keyId = Array(Array(SHA256.hash(data: Data(key))).prefix(8))
+    return (SymmetricKey(data: Array(enc)), keyId)
+}
+
+func sealUDPMessage(_ message: String, direction: String = udpDirectionToPhone) -> [UInt8]? {
+    guard let km = udpKeyMaterial() else { return nil }
+    let ts = UInt64(bitPattern: Int64(Date().timeIntervalSince1970 * 1000))
+    var plain = (0..<8).map { UInt8(truncatingIfNeeded: ts >> (56 - 8 * $0)) }
+    plain.append(contentsOf: Array(message.utf8))
+    do {
+        let nonce = AES.GCM.Nonce()
+        let box = try AES.GCM.seal(plain, using: km.encKey, nonce: nonce,
+                                   authenticating: Array("samport-udp-v1|\(direction)".utf8))
+        let raw = km.keyId + Array(nonce) + Array(box.ciphertext) + Array(box.tag)
+        return udpSealPrefix + Array(Data(raw).base64EncodedString().utf8)
+    } catch {
+        return nil
+    }
+}
+
+func openUDPMessage(_ bytes: [UInt8], direction: String = udpDirectionToDesktop) -> OpenedUDPMessage {
+    var data = bytes
+    while let last = data.last, last == 0x0a || last == 0x0d || last == 0x20 { data.removeLast() }
+    guard data.count > udpSealPrefix.count, Array(data[0..<udpSealPrefix.count]) == udpSealPrefix,
+          let b64 = String(bytes: data[udpSealPrefix.count...], encoding: .utf8),
+          let raw = Data(base64Encoded: b64).map({ [UInt8]($0) }),
+          raw.count >= 8 + 12 + 16 + 8,
+          let km = udpKeyMaterial(),
+          Array(raw[0..<8]) == km.keyId else {
+        return .invalid
+    }
+    let nonceBytes = Array(raw[8..<20])
+    let plain: [UInt8]
+    do {
+        let box = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: nonceBytes),
+                                        ciphertext: raw[20..<(raw.count - 16)],
+                                        tag: raw[(raw.count - 16)...])
+        plain = Array(try AES.GCM.open(box, using: km.encKey,
+                                       authenticating: Array("samport-udp-v1|\(direction)".utf8)))
+    } catch {
+        return .invalid
+    }
+    let ts = Int64(bitPattern: plain[0..<8].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) })
+    let now = Date().timeIntervalSince1970
+    guard abs(Int64(now * 1000) - ts) <= udpMaxSkewMs else { return .invalid }
+
+    udpNonceLock.lock()
+    defer { udpNonceLock.unlock() }
+    udpSeenNonces = udpSeenNonces.filter { $0.value >= now }
+    let nonceKey = Data(nonceBytes)
+    if udpSeenNonces[nonceKey] != nil { return .duplicate }
+    if udpSeenNonces.count > 4096 { return .invalid }
+    udpSeenNonces[nonceKey] = now + Double(2 * udpMaxSkewMs) / 1000
+    return .message(String(decoding: plain[8...], as: UTF8.self))
+}
+
+/// Opens a sealed reply from the phone app, returning the trimmed message or nil.
+func openUDPReply(_ bytes: [UInt8]) -> String? {
+    if case .message(let m) = openUDPMessage(bytes, direction: udpDirectionToDesktop) {
+        return m.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return nil
+}
+
 /// Opens a TCP connection to the phone daemon, authenticating when not over the USB tunnel.
 func connectDaemonSocket(host: String, port: UInt16 = 7240, timeoutSec: Int = 8) -> Int32 {
     let fd = connectTCPSocket(host: host, port: port, timeoutSec: timeoutSec)
@@ -2816,7 +2900,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         addr.sin_port = UInt16(7238).bigEndian
         guard inet_pton(AF_INET, phoneIP, &addr.sin_addr) == 1 else { return nil }
 
-        let bytes = Array(message.utf8)
+        guard let bytes = sealUDPMessage(message) else { return nil }
         bytes.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             withUnsafePointer(to: &addr) {
@@ -2825,7 +2909,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 }
             }
         }
-        var buf = [UInt8](repeating: 0, count: 512)
+        var buf = [UInt8](repeating: 0, count: 65535)
         var src = sockaddr_in()
         var srcLen = socklen_t(MemoryLayout<sockaddr_in>.size)
         let n = withUnsafeMutablePointer(to: &src) {
@@ -2834,7 +2918,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
         guard n > 0 else { return nil }
-        return String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return openUDPReply(Array(buf[0..<n]))
     }
 
     func sendUDPToPhoneAPK(phoneIP: String, message: String) {
@@ -2849,7 +2933,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             targets.insert(phoneIP, at: 0)
         }
 
-        let bytes = Array(message.utf8)
+        guard let bytes = sealUDPMessage(message) else { return }
         for host in targets {
             var addr = sockaddr_in()
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -2880,7 +2964,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if let ip = activeWifiIP, !ip.isEmpty, !targets.contains(ip) {
             targets.insert(ip, at: 0)
         }
-        let msg = Array("MAC_DISCOVER".utf8)
+        guard let msg = sealUDPMessage("MAC_DISCOVER") else { return nil }
         for host in targets {
             var addr = sockaddr_in()
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -2897,7 +2981,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
 
-        var buf = [UInt8](repeating: 0, count: 512)
+        var buf = [UInt8](repeating: 0, count: 65535)
         var srcAddr = sockaddr_in()
         var srcLen = socklen_t(MemoryLayout<sockaddr_in>.size)
         let n = withUnsafeMutablePointer(to: &srcAddr) {
@@ -2906,7 +2990,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
         guard n > 0 else { return nil }
-        let reply = String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let reply = openUDPReply(Array(buf[0..<n])) ?? ""
         guard reply.hasPrefix("FOLD8_APK_HERE:") else { return nil }
         let parts = reply.components(separatedBy: ":")
         guard parts.count >= 4 else { return nil }
@@ -2943,7 +3027,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         self.udpTriggerFD = fd
 
         let t = Thread { [weak self] in
-            var buf = [UInt8](repeating: 0, count: 1024)
+            var buf = [UInt8](repeating: 0, count: 65535)
+            var lastRejectLog: TimeInterval = 0
             while let self = self, self.udpTriggerFD >= 0 {
                 autoreleasepool {
                     var src = sockaddr_in()
@@ -2954,10 +3039,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                         }
                     }
                     if n > 0 {
-                        let msg = String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        // Only sealed messages from a paired phone are accepted (see SamportCrypto.java).
+                        let msg: String
+                        switch openUDPMessage(Array(buf[0..<n]), direction: udpDirectionToDesktop) {
+                        case .message(let m):
+                            msg = m.trimmingCharacters(in: .whitespacesAndNewlines)
+                        case .duplicate:
+                            return
+                        case .invalid:
+                            let nowUp = ProcessInfo.processInfo.systemUptime
+                            if nowUp - lastRejectLog > 10 {
+                                lastRejectLog = nowUp
+                                SamportLogger.shared.log("SECURITY", "Ignored unauthenticated UDP message on :7237")
+                            }
+                            return
+                        }
                         if msg.hasPrefix("FOLD8_QUERY_USB") {
                             let hasUsb = (self.detectPhysicalUSBCableSerial() != nil)
-                            let replyBytes = Array("MAC_USB_STATUS:\(hasUsb ? 1 : 0)".utf8)
+                            guard let replyBytes = sealUDPMessage("MAC_USB_STATUS:\(hasUsb ? 1 : 0)", direction: udpDirectionToPhone) else { return }
                             replyBytes.withUnsafeBytes { raw in
                                 guard let base = raw.baseAddress else { return }
                                 withUnsafePointer(to: &src) {
@@ -3211,6 +3310,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         _ = runADB(["shell", "mkdir -p \(phonePairingKeysDir) && chmod 700 \(phonePairingKeysDir)"])
         _ = runADB(["push", pairingKeyFileURL().path, remote])
         _ = runADB(["shell", "chmod 600 \(remote)"])
+        // Also give the key to the Samport APK for sealed UDP messages. PairingReceiver is protected
+        // by android.permission.DUMP, which only the shell user (ADB) holds.
+        let keyHex = key.map { String(format: "%02x", $0) }.joined()
+        _ = runADB(["shell", "am", "broadcast", "-n", "com.fold8.dex/.PairingReceiver",
+                    "-a", "com.fold8.dex.ADD_PAIRING_KEY", "-f", "0x20", "--es", "key", keyHex])
         SamportLogger.shared.log("PAIRING", "Installed pairing key \(keyId.prefix(8)) on phone")
     }
 
@@ -4258,9 +4362,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
 
-        // UDP fallback via port 7239 / 7238
+        // UDP fallback via the phone app (:7238), which relays to the daemon. Messages are sealed
+        // with the pairing key; the daemon's own UDP :7239 only accepts commands from the phone itself.
         if let ip = activeWifiIP, !ip.isEmpty, ip != "127.0.0.1" {
-            for port: UInt16 in [7239, 7238] {
+            for port: UInt16 in [7238] {
                 let fd = socket(AF_INET, SOCK_DGRAM, 0)
                 if fd >= 0 {
                     defer { close(fd) }
@@ -4271,7 +4376,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     addr.sin_family = sa_family_t(AF_INET)
                     addr.sin_port = port.bigEndian
                     if inet_pton(AF_INET, ip, &addr.sin_addr) == 1 {
-                        let bytes = Array(cmd.utf8)
+                        guard let bytes = sealUDPMessage(cmd) else { return nil }
                         bytes.withUnsafeBytes { raw in
                             guard let base = raw.baseAddress else { return }
                             withUnsafePointer(to: &addr) {
@@ -4282,7 +4387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                         }
                         var buf = [UInt8](repeating: 0, count: 8192)
                         let n = recv(fd, &buf, buf.count, 0)
-                        if n > 0, let s = String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                        if n > 0, let s = openUDPReply(Array(buf[0..<n])) {
                             return s
                         }
                     }
