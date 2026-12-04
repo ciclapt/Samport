@@ -18,9 +18,12 @@ from __future__ import annotations
 
 import array
 import base64
+import hashlib
+import hmac
 import locale
 import os
 import platform
+import secrets
 import shutil
 import socket
 import struct
@@ -213,6 +216,110 @@ def run_adb(args: list[str], serial: Optional[str] = None, timeout: float = 8.0)
 
 
 # ---------------------------------------------------------------------------
+# Pairing key & daemon authentication
+#
+# The computer keeps a random 32-byte pairing key and installs it on the phone over
+# ADB (already authenticated by USB / paired wireless debugging). Over Wi-Fi, every
+# TCP :7240 connection then proves knowledge of the key with a challenge-response
+# (HMAC-SHA256) before sending its normal 4-byte header. USB connections go through
+# `adb forward`, so the phone sees them as loopback and needs no extra step.
+# ---------------------------------------------------------------------------
+
+PAIRING_KEY_LEN = 32
+PHONE_PAIRING_KEYS_DIR = "/data/local/tmp/samport_keys"
+_AUTH_CONTEXT = b"samport-auth-v1"
+_PAIRING_KEY_LOCK = threading.Lock()
+_PAIRING_KEY_CACHE: Optional[bytes] = None
+
+
+def get_pairing_key_path() -> Path:
+    if sys.platform.startswith("win"):
+        base = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Samport"
+    else:
+        base = Path.home() / ".samport"
+    base.mkdir(parents=True, exist_ok=True)
+    return base / "pairing.key"
+
+
+def get_pairing_key() -> bytes:
+    """Returns this computer's pairing key, creating it (mode 0600) on first use."""
+    global _PAIRING_KEY_CACHE
+    with _PAIRING_KEY_LOCK:
+        if _PAIRING_KEY_CACHE is not None:
+            return _PAIRING_KEY_CACHE
+        path = get_pairing_key_path()
+        try:
+            data = path.read_bytes()
+            if len(data) == PAIRING_KEY_LEN:
+                _PAIRING_KEY_CACHE = data
+                return data
+        except FileNotFoundError:
+            pass
+        key = secrets.token_bytes(PAIRING_KEY_LEN)
+        tmp = path.with_suffix(".key.tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, key)
+        finally:
+            os.close(fd)
+        os.replace(str(tmp), str(path))
+        _PAIRING_KEY_CACHE = key
+        return key
+
+
+def push_pairing_key_to_phone(serial: Optional[str]) -> None:
+    """Installs this computer's pairing key on the phone over ADB (shell-only directory)."""
+    try:
+        key = get_pairing_key()
+        key_id = hashlib.sha256(key).hexdigest()[:16]
+        remote = f"{PHONE_PAIRING_KEYS_DIR}/{key_id}.key"
+        run_adb(["shell", f"mkdir -p {PHONE_PAIRING_KEYS_DIR} && chmod 700 {PHONE_PAIRING_KEYS_DIR}"], serial)
+        run_adb(["push", str(get_pairing_key_path()), remote], serial)
+        run_adb(["shell", f"chmod 600 {remote}"], serial)
+        samport_log("PAIRING", f"Installed pairing key {key_id[:8]} on phone")
+    except Exception as e:
+        samport_log("PAIRING", f"Failed to install pairing key: {e}")
+
+
+def _is_loopback_host(host: str) -> bool:
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _recv_exact_sock(sock: socket.socket, count: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < count:
+        chunk = sock.recv(count - len(buf))
+        if not chunk:
+            raise ConnectionError("daemon closed connection during authentication")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def authenticate_daemon_socket(sock: socket.socket) -> None:
+    sock.sendall(b"AUTH")
+    chal = _recv_exact_sock(sock, 4 + 16)
+    if chal[:4] != b"CHAL":
+        raise ConnectionError("daemon does not support pairing authentication (update the phone daemon)")
+    mac = hmac.new(get_pairing_key(), _AUTH_CONTEXT + chal[4:] + b"client", hashlib.sha256).digest()
+    sock.sendall(mac)
+    if _recv_exact_sock(sock, 4) != b"AUOK":
+        raise ConnectionError("phone rejected pairing key (connect once over USB to pair)")
+
+
+def connect_daemon(host: str, timeout: float, port: int = 7240) -> socket.socket:
+    """Opens a TCP connection to the phone daemon, authenticating when not over the USB tunnel."""
+    s = socket.create_connection((host, port), timeout=timeout)
+    if not _is_loopback_host(host):
+        try:
+            authenticate_daemon_socket(s)
+        except Exception as e:
+            samport_log("PAIRING", f"Daemon authentication with {host} failed: {e}")
+            s.close()
+            raise
+    return s
+
+
+# ---------------------------------------------------------------------------
 # WFD UIBC Client (Touch / Mouse / Scroll / Pinch / Virtual USB HID Keyboard)
 # ---------------------------------------------------------------------------
 
@@ -342,7 +449,7 @@ class DaemonInputClient:
             return False
         self._last_retry = now
         try:
-            s = socket.create_connection((self._host, self._port), timeout=2.0)
+            s = connect_daemon(self._host, timeout=2.0, port=self._port)
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             try:
                 s.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)  # DSCP EF (Wi-Fi WMM interactive priority)
@@ -1830,7 +1937,7 @@ class SamportMainWindow(QMainWindow):
         is_long_cmd = cmd.startswith("START_WFD_DEX:") or cmd == "STOP_WFD_DEX" or cmd.startswith("SET_FOLD_SCREEN:")
         recv_timeout = 6.0 if is_long_cmd else 2.0
         try:
-            with socket.create_connection((host, 7240), timeout=2.0) as s:
+            with connect_daemon(host, timeout=2.0) as s:
                 s.settimeout(recv_timeout)
                 s.sendall(f"CMD\n{cmd}\n".encode("utf-8"))
                 data = bytearray()
@@ -1892,14 +1999,28 @@ class SamportMainWindow(QMainWindow):
             return None
 
     def _ensure_daemon_running_locked(self, target_serial: Optional[str], force_replace: bool = False) -> None:
+        # Always (re)install this computer's pairing key: the daemon reloads keys on every
+        # authentication, so this works even when the daemon is already running.
+        push_pairing_key_to_phone(target_serial)
         jar = find_resource("fold8-dex-daemon.jar")
         if not jar.exists():
             return
-        _, ps_out = run_adb(["shell", "ps -ef 2>/dev/null | grep '[F]old8DeXDaemon' || true"], target_serial)
+        ps_out = run_adb(["shell", "ps -ef 2>/dev/null | grep '[F]old8DeXDaemon' || true"], target_serial)
         is_running = bool(ps_out.strip())
-        if is_running and not force_replace:
-            samport_log("DAEMON", "Fold8DeXDaemon already running on device -> skipping pkill/restart")
+        try:
+            local_sha = hashlib.sha256(jar.read_bytes()).hexdigest()
+        except Exception:
+            local_sha = ""
+        remote_sha = run_adb(
+            ["shell", "sha256sum /data/local/tmp/fold8-dex-daemon.jar 2>/dev/null | awk '{print $1}'"],
+            target_serial,
+        ).strip().lower()
+        jar_matches = bool(local_sha) and local_sha == remote_sha
+        if is_running and jar_matches and not force_replace:
+            samport_log("DAEMON", "Fold8DeXDaemon already running with matching binary -> skipping pkill/restart")
             return
+        if is_running and not jar_matches:
+            samport_log("DAEMON", f"Replacing outdated Fold8DeXDaemon binary (remote={remote_sha[:8]}, local={local_sha[:8]})")
         run_adb(["push", str(jar), "/data/local/tmp/fold8-dex-daemon.jar"], target_serial)
         if is_running:
             run_adb(["shell", "pkill -f '^app_process.*Fold8DeXDaemon' >/dev/null 2>&1 || true"], target_serial)
@@ -1973,7 +2094,7 @@ class SamportMainWindow(QMainWindow):
         recv_timeout = 6.0 if is_long_cmd else 2.0
         for host in self._daemon_target_hosts():
             try:
-                with socket.create_connection((host, 7240), timeout=2.0) as s:
+                with connect_daemon(host, timeout=2.0) as s:
                     s.settimeout(recv_timeout)
                     s.sendall(f"CMD\n{cmd}\n".encode("utf-8"))
                     data = bytearray()
@@ -2204,7 +2325,7 @@ class SamportMainWindow(QMainWindow):
                 fsize = p.stat().st_size
                 for host in self._daemon_target_hosts():
                     try:
-                        with socket.create_connection((host, 7240), timeout=4.0) as s:
+                        with connect_daemon(host, timeout=4.0) as s:
                             hdr = b"FILE" + struct.pack(">I", len(name_bytes)) + name_bytes + struct.pack(">Q", fsize)
                             s.sendall(hdr)
                             with open(p, "rb") as f:
@@ -2534,7 +2655,7 @@ class SamportMainWindow(QMainWindow):
     def _request_phone_binary_image(self, magic4: bytes) -> Optional[bytes]:
         for host in self._daemon_target_hosts():
             try:
-                with socket.create_connection((host, 7240), timeout=4.0) as s:
+                with connect_daemon(host, timeout=4.0) as s:
                     s.sendall(magic4)
                     hdr = bytearray()
                     while len(hdr) < 8:
@@ -2619,7 +2740,7 @@ class SamportMainWindow(QMainWindow):
         def worker() -> None:
             for host in self._daemon_target_hosts():
                 try:
-                    with socket.create_connection((host, 7240), timeout=4.0) as s:
+                    with connect_daemon(host, timeout=4.0) as s:
                         s.sendall(b"PIMG" + struct.pack(">I", len(png_bytes)) + png_bytes)
                         resp = s.recv(512).decode("utf-8", errors="replace")
                         if resp.startswith("OK:"):

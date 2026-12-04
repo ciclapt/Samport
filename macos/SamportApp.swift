@@ -1,5 +1,6 @@
 import AudioToolbox
 import AVFoundation
+import CryptoKit
 import Cocoa
 import CoreMedia
 import Foundation
@@ -164,6 +165,93 @@ private func recvExact(fd: Int32, count: Int, isRunning: () -> Bool) -> [UInt8]?
         }
     }
     return buf
+}
+
+// MARK: - Pairing Key & Daemon Authentication
+//
+// This Mac keeps a random 32-byte pairing key and installs it on the phone over ADB (already
+// authenticated by USB / paired wireless debugging). Over Wi-Fi, every TCP :7240 connection then
+// proves knowledge of the key with a challenge-response before sending its normal 4-byte header:
+//   client -> "AUTH"; daemon -> "CHAL" + 16 random bytes;
+//   client -> HMAC-SHA256(key, "samport-auth-v1" || challenge || "client"); daemon -> "AUOK" / "AUNO".
+// USB connections go through `adb forward`, so the phone sees them as loopback and skips this step.
+
+let pairingKeyLength = 32
+let phonePairingKeysDir = "/data/local/tmp/samport_keys"
+private let daemonAuthContext = Array("samport-auth-v1".utf8)
+private let pairingKeyLock = NSLock()
+private var pairingKeyCache: [UInt8]?
+
+func pairingKeyFileURL() -> URL {
+    let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+    let dir = base.appendingPathComponent("Samport", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                             attributes: [.posixPermissions: 0o700])
+    return dir.appendingPathComponent("pairing.key")
+}
+
+/// Returns this Mac's pairing key, creating it (mode 0600) on first use.
+func loadOrCreatePairingKey() -> [UInt8]? {
+    pairingKeyLock.lock()
+    defer { pairingKeyLock.unlock() }
+    if let cached = pairingKeyCache { return cached }
+    let url = pairingKeyFileURL()
+    if let data = try? Data(contentsOf: url), data.count == pairingKeyLength {
+        pairingKeyCache = [UInt8](data)
+        return pairingKeyCache
+    }
+    // SystemRandomNumberGenerator is a cryptographically secure source on Apple platforms.
+    var rng = SystemRandomNumberGenerator()
+    let key = (0..<pairingKeyLength).map { _ in UInt8.random(in: .min ... .max, using: &rng) }
+    let tmpPath = url.path + ".tmp"
+    guard FileManager.default.createFile(atPath: tmpPath, contents: Data(key),
+                                         attributes: [.posixPermissions: 0o600]),
+          rename(tmpPath, url.path) == 0 else {
+        try? FileManager.default.removeItem(atPath: tmpPath)
+        return nil
+    }
+    pairingKeyCache = key
+    return key
+}
+
+func pairingKeyIdentifier(_ key: [UInt8]) -> String {
+    return SHA256.hash(data: Data(key)).map { String(format: "%02x", $0) }.joined().prefix(16).description
+}
+
+func isLoopbackHost(_ host: String) -> Bool {
+    return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+/// Performs the pairing challenge-response on a freshly connected daemon socket.
+func authenticateDaemonSocket(fd: Int32) -> Bool {
+    guard let key = loadOrCreatePairingKey() else { return false }
+    let deadline = Date().addingTimeInterval(5)
+    let notExpired = { Date() < deadline }
+    guard sendAll(fd: fd, bytes: Array("AUTH".utf8)),
+          let chal = recvExact(fd: fd, count: 20, isRunning: notExpired),
+          Array(chal[0..<4]) == Array("CHAL".utf8) else {
+        return false
+    }
+    let message = daemonAuthContext + Array(chal[4..<20]) + Array("client".utf8)
+    let mac = Array(HMAC<SHA256>.authenticationCode(for: message, using: SymmetricKey(data: key)))
+    guard sendAll(fd: fd, bytes: mac),
+          let verdict = recvExact(fd: fd, count: 4, isRunning: notExpired) else {
+        return false
+    }
+    return verdict == Array("AUOK".utf8)
+}
+
+/// Opens a TCP connection to the phone daemon, authenticating when not over the USB tunnel.
+func connectDaemonSocket(host: String, port: UInt16 = 7240, timeoutSec: Int = 8) -> Int32 {
+    let fd = connectTCPSocket(host: host, port: port, timeoutSec: timeoutSec)
+    guard fd >= 0 else { return -1 }
+    if !isLoopbackHost(host) && !authenticateDaemonSocket(fd: fd) {
+        SamportLogger.shared.log("PAIRING", "Daemon authentication with \(host) failed (connect once over USB to pair)")
+        close(fd)
+        return -1
+    }
+    return fd
 }
 
 // MARK: - Low-Latency CoreAudio LPCM 48kHz 16-bit Big-Endian Stereo Player (PID 0x1100)
@@ -534,7 +622,7 @@ final class DaemonInputClient {
         let host = targetHost
         let port = targetPort
         reconnectQueue.async { [weak self] in
-            let s = connectTCPSocket(host: host, port: port, timeoutSec: 2)
+            let s = connectDaemonSocket(host: host, port: port, timeoutSec: 2)
             var readySock: Int32 = -1
             if s >= 0 {
                 var noDelay: Int32 = 1
@@ -3111,7 +3199,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     /// R2 fix: strictly distinguishes ensure-running vs replace-binary:
     /// - Checks whether daemon is ALREADY running on the device first.
     /// - If already running and (!forceReplaceBinary || remote JAR SHA-256 matches local JAR): NEVER runs pkill!
+    /// Installs this Mac's pairing key on the phone over ADB, in a directory only the shell user can read.
+    /// The daemon reloads keys on every authentication, so this also works while it is running.
+    private func pushPairingKeyToPhone() {
+        guard let key = loadOrCreatePairingKey() else {
+            SamportLogger.shared.log("PAIRING", "Could not create the local pairing key")
+            return
+        }
+        let keyId = pairingKeyIdentifier(key)
+        let remote = "\(phonePairingKeysDir)/\(keyId).key"
+        _ = runADB(["shell", "mkdir -p \(phonePairingKeysDir) && chmod 700 \(phonePairingKeysDir)"])
+        _ = runADB(["push", pairingKeyFileURL().path, remote])
+        _ = runADB(["shell", "chmod 600 \(remote)"])
+        SamportLogger.shared.log("PAIRING", "Installed pairing key \(keyId.prefix(8)) on phone")
+    }
+
     private func ensurePhoneDaemonRunningLocked(forceReplaceBinary: Bool) {
+        pushPairingKeyToPhone()
         let jar = daemonJarPath()
         guard FileManager.default.fileExists(atPath: jar) else { return }
 
@@ -3791,7 +3895,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func sendDaemonCommandToHost(host: String, cmd: String) -> String? {
-        let fd = connectTCPSocket(host: host, port: 7240, timeoutSec: 3)
+        let fd = connectDaemonSocket(host: host, timeoutSec: 3)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         var tv = timeval(tv_sec: 5, tv_usec: 0)
@@ -4129,7 +4233,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let isLongCmd = cmd.hasPrefix("START_WFD_DEX:") || cmd == "STOP_WFD_DEX" || cmd.hasPrefix("SET_FOLD_SCREEN:")
         let recvTimeoutSec: Int = isLongCmd ? 6 : 2
         for host in daemonTargetHosts() {
-            let fd = connectTCPSocket(host: host, port: 7240, timeoutSec: 2)
+            let fd = connectDaemonSocket(host: host, timeoutSec: 2)
             if fd >= 0 {
                 defer { close(fd) }
                 var tv = timeval(tv_sec: recvTimeoutSec, tv_usec: 0)
@@ -4291,7 +4395,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let nameBytes = Array(fileURL.lastPathComponent.utf8)
 
         for host in daemonTargetHosts() {
-            let fd = connectTCPSocket(host: host, port: 7240, timeoutSec: 3)
+            let fd = connectDaemonSocket(host: host, timeoutSec: 3)
             if fd >= 0 {
                 defer { close(fd) }
                 var hdr = [UInt8]()
@@ -4716,7 +4820,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             guard let self = self else { return }
             var pulled: Data? = nil
             for host in self.daemonTargetHosts() {
-                let fd = connectTCPSocket(host: host, port: 7240, timeoutSec: 3)
+                let fd = connectDaemonSocket(host: host, timeoutSec: 3)
                 if fd >= 0 {
                     defer { close(fd) }
                     var tv = timeval(tv_sec: 4, tv_usec: 0)
@@ -5023,7 +5127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if let cached = appIconPNGCache[pkg] { return cached }
         let pkgBytes = Array(pkg.utf8)
         for host in daemonTargetHosts() {
-            let fd = connectTCPSocket(host: host, port: 7240, timeoutSec: 1)
+            let fd = connectDaemonSocket(host: host, timeoutSec: 1)
             if fd >= 0 {
                 defer { close(fd) }
                 var tv = timeval(tv_sec: 0, tv_usec: 350_000)
@@ -5167,7 +5271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func requestPhoneBinaryImage(magic4: String) -> Data? {
         for host in daemonTargetHosts() {
-            let fd = connectTCPSocket(host: host, port: 7240, timeoutSec: 4)
+            let fd = connectDaemonSocket(host: host, timeoutSec: 4)
             if fd >= 0 {
                 defer { close(fd) }
                 var tv = timeval(tv_sec: 5, tv_usec: 0)
@@ -5281,7 +5385,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             guard let self = self else { return }
             var success = false
             for host in self.daemonTargetHosts() {
-                let fd = connectTCPSocket(host: host, port: 7240, timeoutSec: 4)
+                let fd = connectDaemonSocket(host: host, timeoutSec: 4)
                 if fd >= 0 {
                     defer { close(fd) }
                     var hdr = [UInt8]()

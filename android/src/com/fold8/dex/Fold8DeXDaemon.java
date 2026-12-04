@@ -198,8 +198,15 @@ public final class Fold8DeXDaemon {
                 try {
                     DatagramPacket pkt = new DatagramPacket(buf, buf.length);
                     socket.receive(pkt);
-                    String cmd = new String(pkt.getData(), 0, pkt.getLength(), StandardCharsets.UTF_8).trim();
-                    String reply = handleCommand(cmd);
+                    String reply;
+                    if (pkt.getAddress() == null || !pkt.getAddress().isLoopbackAddress()) {
+                        // UDP has no handshake to authenticate; remote clients must use TCP :7240 with AUTH.
+                        logUnauthenticatedUdpRejection(pkt.getAddress());
+                        reply = "ERR:AUTH_REQUIRED";
+                    } else {
+                        String cmd = new String(pkt.getData(), 0, pkt.getLength(), StandardCharsets.UTF_8).trim();
+                        reply = handleCommand(cmd);
+                    }
                     byte[] out = reply.getBytes(StandardCharsets.UTF_8);
                     DatagramPacket resp = new DatagramPacket(out, out.length, pkt.getAddress(), pkt.getPort());
                     socket.send(resp);
@@ -580,6 +587,25 @@ public final class Fold8DeXDaemon {
             byte[] magic = new byte[4];
             in.readFully(magic);
             String header = new String(magic, StandardCharsets.UTF_8);
+
+            // Pairing authentication: connections that do not come from the phone itself
+            // (APK services, or the computer through an `adb forward` USB tunnel) must prove
+            // knowledge of a pairing key that a computer installed over ADB.
+            final boolean isRemote = !isLoopbackPeer(sock);
+            boolean authenticated = false;
+            if ("AUTH".equals(header)) {
+                if (!performAuthChallenge(in, out)) {
+                    logAction("SECURITY", "Rejected TCP client " + peerDescription(sock) + ": pairing authentication failed");
+                    return;
+                }
+                authenticated = true;
+                in.readFully(magic);
+                header = new String(magic, StandardCharsets.UTF_8);
+            }
+            if (isRemote && !authenticated) {
+                logAction("SECURITY", "Rejected unauthenticated TCP client " + peerDescription(sock) + " (header=" + sanitizeHeaderForLog(magic) + ")");
+                return;
+            }
 
             if ("CMD\n".equals(header)) {
                 BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
@@ -3126,6 +3152,103 @@ public final class Fold8DeXDaemon {
             p.waitFor();
         } catch (Throwable ignored) {}
         return sb.toString();
+    }
+
+    // -----------------------------------------------------------------------
+    // Pairing authentication
+    //
+    // A computer installs a random 32-byte key over ADB (an already-authenticated channel)
+    // into PAIRING_KEYS_DIR, which is only accessible to the shell user. Remote TCP clients
+    // then send "AUTH"; the daemon replies "CHAL" + 16 random bytes; the client answers with
+    // HMAC-SHA256(key, AUTH_CONTEXT || challenge || "client"); the daemon replies "AUOK" or
+    // "AUNO". After "AUOK" the client continues with the normal 4-byte header.
+    // -----------------------------------------------------------------------
+
+    private static final String PAIRING_KEYS_DIR = "/data/local/tmp/samport_keys";
+    private static final byte[] AUTH_CONTEXT = "samport-auth-v1".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] AUTH_CLIENT_ROLE = "client".getBytes(StandardCharsets.US_ASCII);
+    private static final int PAIRING_KEY_LEN = 32;
+    private static final int AUTH_CHALLENGE_LEN = 16;
+    private static final java.security.SecureRandom sSecureRandom = new java.security.SecureRandom();
+    private static volatile long sLastUdpRejectLogMs = 0;
+
+    private static boolean isLoopbackPeer(Socket sock) {
+        InetAddress addr = sock.getInetAddress();
+        return addr != null && addr.isLoopbackAddress();
+    }
+
+    private static String peerDescription(Socket sock) {
+        InetAddress addr = sock.getInetAddress();
+        return addr != null ? addr.getHostAddress() : "?";
+    }
+
+    private static String sanitizeHeaderForLog(byte[] magic) {
+        StringBuilder sb = new StringBuilder();
+        for (byte b : magic) {
+            int c = b & 0xff;
+            sb.append(c >= 0x20 && c < 0x7f ? (char) c : '.');
+        }
+        return sb.toString();
+    }
+
+    private static void logUnauthenticatedUdpRejection(InetAddress from) {
+        long now = SystemClock.elapsedRealtime();
+        if (now - sLastUdpRejectLogMs < 10000L) return; // avoid log flooding
+        sLastUdpRejectLogMs = now;
+        logAction("SECURITY", "Rejected unauthenticated UDP command from " + (from != null ? from.getHostAddress() : "?"));
+    }
+
+    private static List<byte[]> loadPairingKeys() {
+        List<byte[]> keys = new ArrayList<>();
+        File[] files = new File(PAIRING_KEYS_DIR).listFiles();
+        if (files == null) return keys;
+        for (File f : files) {
+            if (!f.isFile() || !f.getName().endsWith(".key") || f.length() != PAIRING_KEY_LEN) continue;
+            try (FileInputStream fis = new FileInputStream(f)) {
+                byte[] k = new byte[PAIRING_KEY_LEN];
+                int off = 0;
+                while (off < k.length) {
+                    int r = fis.read(k, off, k.length - off);
+                    if (r < 0) break;
+                    off += r;
+                }
+                if (off == k.length) keys.add(k);
+            } catch (Throwable ignored) {}
+        }
+        return keys;
+    }
+
+    private static byte[] computeAuthResponse(byte[] key, byte[] challenge) throws Exception {
+        javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+        mac.init(new javax.crypto.spec.SecretKeySpec(key, "HmacSHA256"));
+        mac.update(AUTH_CONTEXT);
+        mac.update(challenge);
+        mac.update(AUTH_CLIENT_ROLE);
+        return mac.doFinal();
+    }
+
+    private static boolean performAuthChallenge(DataInputStream in, OutputStream out) throws java.io.IOException {
+        byte[] challenge = new byte[AUTH_CHALLENGE_LEN];
+        sSecureRandom.nextBytes(challenge);
+        out.write("CHAL".getBytes(StandardCharsets.US_ASCII));
+        out.write(challenge);
+        out.flush();
+
+        byte[] response = new byte[32];
+        in.readFully(response);
+
+        boolean ok = false;
+        for (byte[] key : loadPairingKeys()) {
+            try {
+                // Constant-time comparison; check every key so timing does not reveal which one matched.
+                if (java.security.MessageDigest.isEqual(computeAuthResponse(key, challenge), response)) {
+                    ok = true;
+                }
+            } catch (Throwable ignored) {}
+        }
+        out.write((ok ? "AUOK" : "AUNO").getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+        return ok;
     }
 
     private static String runShell(String command) {

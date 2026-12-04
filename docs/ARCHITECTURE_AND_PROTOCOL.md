@@ -244,8 +244,17 @@ Because `Fold8DeXDaemon` runs as `uid = 2000 (shell)` with supplementary group `
 
 `Fold8DeXDaemon` runs persistently in RAM under `uid = 2000` (`com.android.shell`), listening on **UDP `0.0.0.0:7239`** and **TCP `0.0.0.0:7240`**.
 
+### 8.0 Pairing Authentication
+Commands that do not come from the phone itself must be authenticated:
+
+- **Pairing key**: each desktop client generates a random 32-byte key on first use (macOS: `~/Library/Application Support/Samport/pairing.key`; Windows: `%LOCALAPPDATA%\Samport\pairing.key`; Linux: `~/.samport/pairing.key`, all mode `0600`). Whenever the desktop ensures the daemon is running over ADB (USB or paired wireless debugging, both already authenticated), it pushes the key to `/data/local/tmp/samport_keys/<sha256(key)[:16]>.key` (dir `0700`, file `0600`, readable only by the shell user). Several computers can be paired at once; the daemon reloads the directory on every authentication.
+- **Loopback** connections (APK services, and the desktop over the USB `adb forward` tunnel) are trusted as before.
+- **Remote TCP `:7240`** clients must start with `AUTH`. The daemon answers `CHAL` + 16 random bytes; the client sends `HMAC-SHA256(key, "samport-auth-v1" || challenge || "client")` (32 bytes); the daemon answers `AUOK` (then the normal 4-byte header follows) or `AUNO` and closes. Unauthenticated remote connections are closed and logged under `[SECURITY]`.
+- **Remote UDP `:7239`** commands are rejected with `ERR:AUTH_REQUIRED` (UDP has no handshake); remote clients use TCP `:7240`.
+- Limitations: traffic after authentication is not encrypted, and any app on the phone can still reach the loopback ports.
+
 ### 8.1 TCP `:7240` Binary &amp; Text Sub-Protocols
-Every TCP connection to `:7240` begins with a 4-byte ASCII magic header:
+Every TCP connection to `:7240` begins with a 4-byte ASCII magic header (preceded by the `AUTH` exchange above for remote clients):
 
 | Magic | Direction | Purpose |
 | :--- | :--- | :--- |
