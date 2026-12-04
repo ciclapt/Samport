@@ -794,8 +794,10 @@ public final class Fold8DeXDaemon {
                 }
 
                 final String scanPath = destFile.getAbsolutePath();
+                // The file name comes from the network: never splice it into a shell string.
                 new Thread(() -> {
-                    runShell("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d \"file://" + scanPath + "\" >/dev/null 2>&1");
+                    runCommand("/system/bin/am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+                            "-d", android.net.Uri.fromFile(new File(scanPath)).toString());
                 }).start();
 
                 String ok = "OK:" + scanPath + "\n";
@@ -1219,9 +1221,16 @@ public final class Fold8DeXDaemon {
                 if (!url.startsWith("http://") && !url.startsWith("https://")) {
                     url = "https://" + url;
                 }
-                final String safeUrl = url.replace("\"", "");
+                final String safeUrl = sanitizeHttpUrl(url);
+                if (safeUrl == null) {
+                    logAction("SECURITY", "Rejected malformed OPEN_URL payload");
+                    return "ERR:BAD_URL";
+                }
+                // Run without a shell: the URL is passed as a single argv entry, so shell
+                // metacharacters ($(), backticks, ;, |) in network-supplied data are never interpreted.
                 new Thread(() -> {
-                    runShell("input keyevent 224; am start -a android.intent.action.VIEW -d \"" + safeUrl + "\" >/dev/null 2>&1");
+                    runCommand("/system/bin/input", "keyevent", "224");
+                    runCommand("/system/bin/am", "start", "-a", "android.intent.action.VIEW", "-d", safeUrl);
                 }).start();
                 return "OK:OPENED_URL";
             }
@@ -3397,6 +3406,54 @@ public final class Fold8DeXDaemon {
         @Override
         public void flush() throws java.io.IOException {
             dst.flush();
+        }
+    }
+
+    /**
+     * Runs a program directly with the given argv, without /system/bin/sh.
+     * Use this whenever any argument can contain data received from the network.
+     */
+    private static String runCommand(String... argv) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            Process p = new ProcessBuilder(argv)
+                    .redirectErrorStream(true)
+                    .start();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (sb.length() > 0) sb.append(' ');
+                    sb.append(line.trim());
+                }
+            }
+            p.waitFor();
+        } catch (Throwable t) {
+            sb.append("EXC:").append(t.getMessage());
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Returns a normalized http(s) URL, or null if the input is not a well-formed
+     * http/https URL with a host, or contains control characters.
+     */
+    private static String sanitizeHttpUrl(String url) {
+        if (url == null || url.isEmpty() || url.length() > 8192) return null;
+        for (int i = 0; i < url.length(); i++) {
+            char c = url.charAt(i);
+            if (c < 0x20 || c == 0x7f) return null;
+        }
+        try {
+            java.net.URI uri = new java.net.URI(url);
+            String scheme = uri.getScheme();
+            if (scheme == null) return null;
+            scheme = scheme.toLowerCase(java.util.Locale.ROOT);
+            if (!"http".equals(scheme) && !"https".equals(scheme)) return null;
+            String host = uri.getHost();
+            if (host == null || host.isEmpty()) return null;
+            return uri.toASCIIString();
+        } catch (Throwable t) {
+            return null;
         }
     }
 
