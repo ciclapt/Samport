@@ -386,28 +386,138 @@ def _recv_exact_sock(sock: socket.socket, count: int) -> bytes:
     return bytes(buf)
 
 
-def authenticate_daemon_socket(sock: socket.socket) -> None:
-    sock.sendall(b"AUTH")
-    chal = _recv_exact_sock(sock, 4 + 16)
-    if chal[:4] != b"CHAL":
+_TCP_AUTH_CONTEXT = b"samport-auth-v2"
+_GCM_TAG_LEN = 16
+_MAX_RECORD_PLAINTEXT = 16384
+
+
+def authenticate_daemon_socket(sock: socket.socket) -> tuple[bytes, bytes]:
+    """Mutual pairing handshake (see Fold8DeXDaemon.performAuthHandshake).
+
+    Returns the (client->server, server->client) AES-256-GCM session keys.
+    """
+    key = get_pairing_key()
+    key_id = hashlib.sha256(key).digest()[:8]
+    c_nonce = secrets.token_bytes(16)
+    sock.sendall(b"AUT2" + key_id + c_nonce)
+    head = _recv_exact_sock(sock, 4)
+    if head == b"AUNO":
+        raise ConnectionError("phone does not know this computer's pairing key (connect once over USB to pair)")
+    if head != b"CHAL":
         raise ConnectionError("daemon does not support pairing authentication (update the phone daemon)")
-    mac = hmac.new(get_pairing_key(), _AUTH_CONTEXT + chal[4:] + b"client", hashlib.sha256).digest()
-    sock.sendall(mac)
+    rest = _recv_exact_sock(sock, 16 + 32)
+    s_nonce, server_proof = rest[:16], rest[16:]
+    expected = hmac.new(key, _TCP_AUTH_CONTEXT + c_nonce + s_nonce + b"server", hashlib.sha256).digest()
+    if not hmac.compare_digest(expected, server_proof):
+        raise ConnectionError("phone failed to prove the pairing key (possible impostor on the network)")
+    sock.sendall(hmac.new(key, _TCP_AUTH_CONTEXT + c_nonce + s_nonce + b"client", hashlib.sha256).digest())
     if _recv_exact_sock(sock, 4) != b"AUOK":
         raise ConnectionError("phone rejected pairing key (connect once over USB to pair)")
+    k_c2s = hmac.new(key, b"samport-tcp-v1|c2s" + c_nonce + s_nonce, hashlib.sha256).digest()
+    k_s2c = hmac.new(key, b"samport-tcp-v1|s2c" + c_nonce + s_nonce, hashlib.sha256).digest()
+    return k_c2s, k_s2c
 
 
-def connect_daemon(host: str, timeout: float, port: int = 7240) -> socket.socket:
-    """Opens a TCP connection to the phone daemon, authenticating when not over the USB tunnel."""
-    s = socket.create_connection((host, port), timeout=timeout)
-    if not _is_loopback_host(host):
+def _record_nonce(counter: int) -> bytes:
+    return b"\x00\x00\x00\x00" + struct.pack(">Q", counter)
+
+
+class SecureDaemonSocket:
+    """Socket-like wrapper that encrypts traffic with AES-256-GCM records after the handshake.
+
+    Supports what the client code uses: sendall, send, recv, settimeout, setsockopt, close and
+    the context-manager protocol. Anything else is delegated to the underlying socket.
+    """
+
+    def __init__(self, sock: socket.socket, k_c2s: bytes, k_s2c: bytes) -> None:
+        aesgcm = _aesgcm()
+        self._sock = sock
+        self._enc = aesgcm(k_c2s)
+        self._dec = aesgcm(k_s2c)
+        self._send_ctr = 0
+        self._recv_ctr = 0
+        self._rbuf = b""
+        self._eof = False
+        self._send_lock = threading.Lock()
+
+    def sendall(self, data: bytes) -> None:
+        view = memoryview(bytes(data))
+        with self._send_lock:
+            out = bytearray()
+            for off in range(0, len(view), _MAX_RECORD_PLAINTEXT):
+                ct = self._enc.encrypt(_record_nonce(self._send_ctr), bytes(view[off:off + _MAX_RECORD_PLAINTEXT]), None)
+                self._send_ctr += 1
+                out += struct.pack(">I", len(ct)) + ct
+            if out:
+                self._sock.sendall(bytes(out))
+
+    def send(self, data: bytes) -> int:
+        self.sendall(data)
+        return len(data)
+
+    def _read_record(self) -> bool:
+        hdr = b""
+        while len(hdr) < 4:
+            chunk = self._sock.recv(4 - len(hdr))
+            if not chunk:
+                if hdr:
+                    raise ConnectionError("truncated record")
+                self._eof = True
+                return False
+            hdr += chunk
+        n = struct.unpack(">I", hdr)[0]
+        if n < _GCM_TAG_LEN or n > _MAX_RECORD_PLAINTEXT + _GCM_TAG_LEN:
+            raise ConnectionError("bad record length")
+        ct = _recv_exact_sock(self._sock, n)
         try:
-            authenticate_daemon_socket(s)
+            self._rbuf = self._dec.decrypt(_record_nonce(self._recv_ctr), ct, None)
         except Exception as e:
-            samport_log("PAIRING", f"Daemon authentication with {host} failed: {e}")
-            s.close()
-            raise
-    return s
+            raise ConnectionError("record authentication failed") from e
+        self._recv_ctr += 1
+        return True
+
+    def recv(self, bufsize: int) -> bytes:
+        while not self._rbuf:
+            if self._eof or not self._read_record():
+                return b""
+        out, self._rbuf = self._rbuf[:bufsize], self._rbuf[bufsize:]
+        return out
+
+    def settimeout(self, value: Optional[float]) -> None:
+        self._sock.settimeout(value)
+
+    def setsockopt(self, *args) -> None:
+        self._sock.setsockopt(*args)
+
+    def close(self) -> None:
+        self._sock.close()
+
+    def __enter__(self) -> "SecureDaemonSocket":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __getattr__(self, name: str):
+        return getattr(self._sock, name)
+
+
+def connect_daemon(host: str, timeout: float, port: int = 7240):
+    """Opens a TCP connection to the phone daemon.
+
+    Over the USB tunnel (loopback) the plain socket is returned. Over the network the connection
+    is mutually authenticated with the pairing key and encrypted (SecureDaemonSocket).
+    """
+    s = socket.create_connection((host, port), timeout=timeout)
+    if _is_loopback_host(host):
+        return s
+    try:
+        k_c2s, k_s2c = authenticate_daemon_socket(s)
+        return SecureDaemonSocket(s, k_c2s, k_s2c)
+    except Exception as e:
+        samport_log("PAIRING", f"Daemon authentication with {host} failed: {e}")
+        s.close()
+        raise
 
 
 # ---------------------------------------------------------------------------

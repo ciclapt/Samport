@@ -223,23 +223,153 @@ func isLoopbackHost(_ host: String) -> Bool {
     return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
-/// Performs the pairing challenge-response on a freshly connected daemon socket.
-func authenticateDaemonSocket(fd: Int32) -> Bool {
-    guard let key = loadOrCreatePairingKey() else { return false }
+/// Mutual pairing handshake on a freshly connected daemon socket (see Fold8DeXDaemon.performAuthHandshake).
+/// Returns the per-direction AES-256-GCM session keys, or nil.
+func authenticateDaemonSocket(fd: Int32) -> (c2s: SymmetricKey, s2c: SymmetricKey)? {
+    guard let key = loadOrCreatePairingKey() else { return nil }
+    let pk = SymmetricKey(data: key)
+    let ctx = Array("samport-auth-v2".utf8)
+    let keyId = Array(Array(SHA256.hash(data: Data(key))).prefix(8))
+    var rng = SystemRandomNumberGenerator()
+    let cNonce = (0..<16).map { _ in UInt8.random(in: .min ... .max, using: &rng) }
     let deadline = Date().addingTimeInterval(5)
     let notExpired = { Date() < deadline }
-    guard sendAll(fd: fd, bytes: Array("AUTH".utf8)),
-          let chal = recvExact(fd: fd, count: 20, isRunning: notExpired),
-          Array(chal[0..<4]) == Array("CHAL".utf8) else {
-        return false
+    guard sendAll(fd: fd, bytes: Array("AUT2".utf8) + keyId + cNonce),
+          let head = recvExact(fd: fd, count: 4, isRunning: notExpired),
+          head == Array("CHAL".utf8),
+          let rest = recvExact(fd: fd, count: 16 + 32, isRunning: notExpired) else {
+        return nil
     }
-    let message = daemonAuthContext + Array(chal[4..<20]) + Array("client".utf8)
-    let mac = Array(HMAC<SHA256>.authenticationCode(for: message, using: SymmetricKey(data: key)))
-    guard sendAll(fd: fd, bytes: mac),
-          let verdict = recvExact(fd: fd, count: 4, isRunning: notExpired) else {
-        return false
+    let sNonce = Array(rest[0..<16])
+    let serverProof = Array(rest[16..<48])
+    // Verify the phone also knows the key, so an impostor on the network cannot pose as the daemon.
+    guard HMAC<SHA256>.isValidAuthenticationCode(serverProof, authenticating: ctx + cNonce + sNonce + Array("server".utf8),
+                                                 using: pk) else {
+        return nil
     }
-    return verdict == Array("AUOK".utf8)
+    let clientProof = Array(HMAC<SHA256>.authenticationCode(for: ctx + cNonce + sNonce + Array("client".utf8), using: pk))
+    guard sendAll(fd: fd, bytes: clientProof),
+          let verdict = recvExact(fd: fd, count: 4, isRunning: notExpired),
+          verdict == Array("AUOK".utf8) else {
+        return nil
+    }
+    let c2s = Array(HMAC<SHA256>.authenticationCode(for: Array("samport-tcp-v1|c2s".utf8) + cNonce + sNonce, using: pk))
+    let s2c = Array(HMAC<SHA256>.authenticationCode(for: Array("samport-tcp-v1|s2c".utf8) + cNonce + sNonce, using: pk))
+    return (SymmetricKey(data: c2s), SymmetricKey(data: s2c))
+}
+
+private let gcmTagLength = 16
+private let maxRecordPlaintext = 16384
+
+private func recordNonce(_ counter: UInt64) -> AES.GCM.Nonce? {
+    let bytes: [UInt8] = [0, 0, 0, 0] + (0..<8).map { UInt8(truncatingIfNeeded: counter >> (56 - 8 * UInt64($0))) }
+    return try? AES.GCM.Nonce(data: bytes)
+}
+
+/// Relays between a local socketpair end (handed to the caller) and the network socket, encrypting
+/// outgoing bytes into AES-256-GCM records and decrypting incoming ones. Any tampered, reordered or
+/// replayed record closes the connection.
+private func startEncryptedDaemonRelay(netFD: Int32, localFD: Int32, c2s: SymmetricKey, s2c: SymmetricKey) {
+    let t = Thread {
+        var sendCounter: UInt64 = 0
+        var recvCounter: UInt64 = 0
+        var inbox = [UInt8]()
+        var buf = [UInt8](repeating: 0, count: 65536)
+        defer {
+            shutdown(netFD, SHUT_RDWR)
+            close(netFD)
+            close(localFD)
+        }
+        relayLoop: while true {
+            var fds = [pollfd(fd: localFD, events: Int16(POLLIN), revents: 0),
+                       pollfd(fd: netFD, events: Int16(POLLIN), revents: 0)]
+            let pr = poll(&fds, 2, -1)
+            if pr < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            // Local caller -> phone
+            if fds[0].revents != 0 {
+                let n = recv(localFD, &buf, maxRecordPlaintext, 0)
+                if n <= 0 { break }
+                guard let nonce = recordNonce(sendCounter),
+                      let box = try? AES.GCM.seal(buf[0..<n], using: c2s, nonce: nonce) else { break }
+                sendCounter += 1
+                let ct = Array(box.ciphertext) + Array(box.tag)
+                let len = UInt32(ct.count)
+                let header: [UInt8] = [UInt8(len >> 24 & 0xff), UInt8(len >> 16 & 0xff), UInt8(len >> 8 & 0xff), UInt8(len & 0xff)]
+                if !sendAll(fd: netFD, bytes: header + ct) { break }
+            }
+            // Phone -> local caller
+            if fds[1].revents != 0 {
+                let n = recv(netFD, &buf, buf.count, 0)
+                if n <= 0 { break }
+                inbox.append(contentsOf: buf[0..<n])
+                while inbox.count >= 4 {
+                    let len = Int(inbox[0]) << 24 | Int(inbox[1]) << 16 | Int(inbox[2]) << 8 | Int(inbox[3])
+                    if len < gcmTagLength || len > maxRecordPlaintext + gcmTagLength { break relayLoop }
+                    if inbox.count < 4 + len { break }
+                    let record = Array(inbox[4..<(4 + len)])
+                    inbox.removeFirst(4 + len)
+                    guard let nonce = recordNonce(recvCounter),
+                          let box = try? AES.GCM.SealedBox(nonce: nonce,
+                                                           ciphertext: record[0..<(len - gcmTagLength)],
+                                                           tag: record[(len - gcmTagLength)...]),
+                          let plain = try? AES.GCM.open(box, using: s2c) else {
+                        SamportLogger.shared.log("SECURITY", "Encrypted daemon record failed authentication -> closing")
+                        break relayLoop
+                    }
+                    recvCounter += 1
+                    if !plain.isEmpty && !sendAll(fd: localFD, bytes: Array(plain)) { break relayLoop }
+                }
+            }
+        }
+    }
+    t.name = "SamportEncryptedDaemonRelay"
+    t.qualityOfService = .userInteractive
+    t.start()
+}
+
+/// Opens a connection to the phone daemon. Over the USB tunnel (loopback) this is the plain TCP
+/// socket. Over the network the connection is mutually authenticated with the pairing key and
+/// encrypted: the returned descriptor is a local socketpair end relayed through AES-256-GCM records,
+/// so callers keep using send/recv on it as before.
+/// `interactiveQoS` marks the network socket for Wi-Fi voice priority (used by the INPT mouse stream).
+func connectDaemonSocket(host: String, port: UInt16 = 7240, timeoutSec: Int = 8, interactiveQoS: Bool = false) -> Int32 {
+    let fd = connectTCPSocket(host: host, port: port, timeoutSec: timeoutSec)
+    guard fd >= 0 else { return -1 }
+    if interactiveQoS {
+        var svcType: Int32 = Int32(NET_SERVICE_TYPE_VO)
+        setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svcType, socklen_t(MemoryLayout<Int32>.size))
+        var tos: Int32 = 0xB8 // DSCP EF (Wi-Fi WMM AC_VO priority)
+        setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
+    }
+    if isLoopbackHost(host) { return fd }
+
+    guard let keys = authenticateDaemonSocket(fd: fd) else {
+        SamportLogger.shared.log("PAIRING", "Daemon authentication with \(host) failed: phone not paired with this Mac (connect once over USB) or not the real phone")
+        close(fd)
+        return -1
+    }
+    var pair: [Int32] = [-1, -1]
+    guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else {
+        close(fd)
+        return -1
+    }
+    var yes: Int32 = 1
+    var tv = timeval(tv_sec: timeoutSec, tv_usec: 0)
+    for p in pair {
+        setsockopt(p, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+    }
+    // The caller's end keeps the same timeouts it would have had on the TCP socket.
+    setsockopt(pair[0], SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(pair[0], SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    // The relay waits with poll(); its sockets must not time out on their own.
+    var noTimeout = timeval(tv_sec: 0, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &noTimeout, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &noTimeout, socklen_t(MemoryLayout<timeval>.size))
+    startEncryptedDaemonRelay(netFD: fd, localFD: pair[1], c2s: keys.c2s, s2c: keys.s2c)
+    return pair[0]
 }
 
 // MARK: - Sealed UDP Messages (phone app <-> computer), see SamportCrypto.java
@@ -324,18 +454,6 @@ func openUDPReply(_ bytes: [UInt8]) -> String? {
         return m.trimmingCharacters(in: .whitespacesAndNewlines)
     }
     return nil
-}
-
-/// Opens a TCP connection to the phone daemon, authenticating when not over the USB tunnel.
-func connectDaemonSocket(host: String, port: UInt16 = 7240, timeoutSec: Int = 8) -> Int32 {
-    let fd = connectTCPSocket(host: host, port: port, timeoutSec: timeoutSec)
-    guard fd >= 0 else { return -1 }
-    if !isLoopbackHost(host) && !authenticateDaemonSocket(fd: fd) {
-        SamportLogger.shared.log("PAIRING", "Daemon authentication with \(host) failed (connect once over USB to pair)")
-        close(fd)
-        return -1
-    }
-    return fd
 }
 
 // MARK: - Low-Latency CoreAudio LPCM 48kHz 16-bit Big-Endian Stereo Player (PID 0x1100)
@@ -706,7 +824,7 @@ final class DaemonInputClient {
         let host = targetHost
         let port = targetPort
         reconnectQueue.async { [weak self] in
-            let s = connectDaemonSocket(host: host, port: port, timeoutSec: 2)
+            let s = connectDaemonSocket(host: host, port: port, timeoutSec: 2, interactiveQoS: true)
             var readySock: Int32 = -1
             if s >= 0 {
                 var noDelay: Int32 = 1

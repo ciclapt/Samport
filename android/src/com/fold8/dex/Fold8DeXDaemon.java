@@ -581,9 +581,11 @@ public final class Fold8DeXDaemon {
 
     private static void handleTcpClient(Socket client) {
         try (Socket sock = client;
-             DataInputStream in = new DataInputStream(new BufferedInputStream(sock.getInputStream(), 65536));
-             OutputStream out = new BufferedOutputStream(sock.getOutputStream())) {
+             DataInputStream rawIn = new DataInputStream(new BufferedInputStream(sock.getInputStream(), 65536));
+             OutputStream rawOut = new BufferedOutputStream(sock.getOutputStream())) {
             sock.setSoTimeout(30000);
+            DataInputStream in = rawIn;
+            OutputStream out = rawOut;
             byte[] magic = new byte[4];
             in.readFully(magic);
             String header = new String(magic, StandardCharsets.UTF_8);
@@ -593,12 +595,16 @@ public final class Fold8DeXDaemon {
             // knowledge of a pairing key that a computer installed over ADB.
             final boolean isRemote = !isLoopbackPeer(sock);
             boolean authenticated = false;
-            if ("AUTH".equals(header)) {
-                if (!performAuthChallenge(in, out)) {
+            if ("AUT2".equals(header)) {
+                byte[][] sessionKeys = performAuthHandshake(rawIn, rawOut);
+                if (sessionKeys == null) {
                     logAction("SECURITY", "Rejected TCP client " + peerDescription(sock) + ": pairing authentication failed");
                     return;
                 }
                 authenticated = true;
+                // Everything after the handshake is encrypted and authenticated (AES-256-GCM records).
+                in = new DataInputStream(new BufferedInputStream(new GcmRecordInputStream(rawIn, sessionKeys[0]), 65536));
+                out = new BufferedOutputStream(new GcmRecordOutputStream(rawOut, sessionKeys[1]), 65536);
                 in.readFully(magic);
                 header = new String(magic, StandardCharsets.UTF_8);
             }
@@ -3155,20 +3161,28 @@ public final class Fold8DeXDaemon {
     }
 
     // -----------------------------------------------------------------------
-    // Pairing authentication
+    // Pairing authentication and encryption
     //
     // A computer installs a random 32-byte key over ADB (an already-authenticated channel)
     // into PAIRING_KEYS_DIR, which is only accessible to the shell user. Remote TCP clients
-    // then send "AUTH"; the daemon replies "CHAL" + 16 random bytes; the client answers with
-    // HMAC-SHA256(key, AUTH_CONTEXT || challenge || "client"); the daemon replies "AUOK" or
-    // "AUNO". After "AUOK" the client continues with the normal 4-byte header.
+    // then run a mutual challenge-response (ctx = "samport-auth-v2"):
+    //   C -> S: "AUT2" || keyId(8) || cNonce(16)
+    //   S -> C: "CHAL" || sNonce(16) || HMAC(key, ctx || cNonce || sNonce || "server")
+    //   C -> S: HMAC(key, ctx || cNonce || sNonce || "client")
+    //   S -> C: "AUOK"  (or "AUNO" and close)
+    // Both sides then derive per-direction session keys
+    //   kC2S = HMAC(key, "samport-tcp-v1|c2s" || cNonce || sNonce), kS2C likewise with "s2c"
+    // and exchange AES-256-GCM records: length(4, BE) || ciphertext || tag(16), with nonce =
+    // 4 zero bytes || 8-byte record counter (separate counter per direction).
     // -----------------------------------------------------------------------
 
     private static final String PAIRING_KEYS_DIR = "/data/local/tmp/samport_keys";
-    private static final byte[] AUTH_CONTEXT = "samport-auth-v1".getBytes(StandardCharsets.US_ASCII);
-    private static final byte[] AUTH_CLIENT_ROLE = "client".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] AUTH_CONTEXT = "samport-auth-v2".getBytes(StandardCharsets.US_ASCII);
     private static final int PAIRING_KEY_LEN = 32;
-    private static final int AUTH_CHALLENGE_LEN = 16;
+    private static final int AUTH_NONCE_LEN = 16;
+    private static final int KEY_ID_LEN = 8;
+    static final int GCM_TAG_LEN = 16;
+    static final int MAX_RECORD_PLAINTEXT = 16384;
     private static final java.security.SecureRandom sSecureRandom = new java.security.SecureRandom();
     private static volatile long sLastUdpRejectLogMs = 0;
 
@@ -3218,37 +3232,172 @@ public final class Fold8DeXDaemon {
         return keys;
     }
 
-    private static byte[] computeAuthResponse(byte[] key, byte[] challenge) throws Exception {
+    private static byte[] hmacSha256(byte[] key, byte[]... parts) throws Exception {
         javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
         mac.init(new javax.crypto.spec.SecretKeySpec(key, "HmacSHA256"));
-        mac.update(AUTH_CONTEXT);
-        mac.update(challenge);
-        mac.update(AUTH_CLIENT_ROLE);
+        for (byte[] p : parts) mac.update(p);
         return mac.doFinal();
     }
 
-    private static boolean performAuthChallenge(DataInputStream in, OutputStream out) throws java.io.IOException {
-        byte[] challenge = new byte[AUTH_CHALLENGE_LEN];
-        sSecureRandom.nextBytes(challenge);
-        out.write("CHAL".getBytes(StandardCharsets.US_ASCII));
-        out.write(challenge);
-        out.flush();
+    private static byte[] ascii(String s) {
+        return s.getBytes(StandardCharsets.US_ASCII);
+    }
 
-        byte[] response = new byte[32];
-        in.readFully(response);
+    private static byte[] pairingKeyId(byte[] key) throws Exception {
+        return java.util.Arrays.copyOf(java.security.MessageDigest.getInstance("SHA-256").digest(key), KEY_ID_LEN);
+    }
 
-        boolean ok = false;
-        for (byte[] key : loadPairingKeys()) {
-            try {
-                // Constant-time comparison; check every key so timing does not reveal which one matched.
-                if (java.security.MessageDigest.isEqual(computeAuthResponse(key, challenge), response)) {
-                    ok = true;
-                }
-            } catch (Throwable ignored) {}
+    /** Runs the mutual handshake; returns {kC2S, kS2C} on success, or null. */
+    private static byte[][] performAuthHandshake(DataInputStream in, OutputStream out) throws java.io.IOException {
+        byte[] keyId = new byte[KEY_ID_LEN];
+        byte[] cNonce = new byte[AUTH_NONCE_LEN];
+        in.readFully(keyId);
+        in.readFully(cNonce);
+        try {
+            byte[] key = null;
+            for (byte[] k : loadPairingKeys()) {
+                if (java.security.MessageDigest.isEqual(pairingKeyId(k), keyId)) key = k;
+            }
+            if (key == null) {
+                out.write(ascii("AUNO"));
+                out.flush();
+                return null;
+            }
+            byte[] sNonce = new byte[AUTH_NONCE_LEN];
+            sSecureRandom.nextBytes(sNonce);
+            out.write(ascii("CHAL"));
+            out.write(sNonce);
+            out.write(hmacSha256(key, AUTH_CONTEXT, cNonce, sNonce, ascii("server")));
+            out.flush();
+
+            byte[] clientProof = new byte[32];
+            in.readFully(clientProof);
+            boolean ok = java.security.MessageDigest.isEqual(
+                    hmacSha256(key, AUTH_CONTEXT, cNonce, sNonce, ascii("client")), clientProof);
+            out.write(ascii(ok ? "AUOK" : "AUNO"));
+            out.flush();
+            if (!ok) return null;
+            return new byte[][] {
+                    hmacSha256(key, ascii("samport-tcp-v1|c2s"), cNonce, sNonce),
+                    hmacSha256(key, ascii("samport-tcp-v1|s2c"), cNonce, sNonce)
+            };
+        } catch (java.io.IOException e) {
+            throw e;
+        } catch (Throwable t) {
+            return null;
         }
-        out.write((ok ? "AUOK" : "AUNO").getBytes(StandardCharsets.US_ASCII));
-        out.flush();
-        return ok;
+    }
+
+    private static byte[] recordNonce(long counter) {
+        byte[] n = new byte[12];
+        for (int i = 0; i < 8; i++) n[4 + i] = (byte) (counter >>> (56 - 8 * i));
+        return n;
+    }
+
+    /** Decrypts AES-256-GCM records; any tampering, reordering or replay throws IOException. */
+    static final class GcmRecordInputStream extends InputStream {
+        private final DataInputStream src;
+        private final javax.crypto.spec.SecretKeySpec key;
+        private long counter = 0;
+        private byte[] buf = new byte[0];
+        private int pos = 0;
+        private boolean eof = false;
+
+        GcmRecordInputStream(DataInputStream src, byte[] key) {
+            this.src = src;
+            this.key = new javax.crypto.spec.SecretKeySpec(key, "AES");
+        }
+
+        private boolean fill() throws java.io.IOException {
+            while (pos >= buf.length) {
+                if (eof) return false;
+                int len;
+                try {
+                    len = src.readInt();
+                } catch (java.io.EOFException e) {
+                    eof = true;
+                    return false;
+                }
+                if (len < GCM_TAG_LEN || len > MAX_RECORD_PLAINTEXT + GCM_TAG_LEN) {
+                    throw new java.io.IOException("bad record length");
+                }
+                byte[] ct = new byte[len];
+                src.readFully(ct);
+                try {
+                    javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+                    c.init(javax.crypto.Cipher.DECRYPT_MODE, key,
+                            new javax.crypto.spec.GCMParameterSpec(GCM_TAG_LEN * 8, recordNonce(counter++)));
+                    buf = c.doFinal(ct);
+                } catch (Throwable t) {
+                    throw new java.io.IOException("record authentication failed");
+                }
+                pos = 0;
+            }
+            return true;
+        }
+
+        @Override
+        public int read() throws java.io.IOException {
+            if (!fill()) return -1;
+            return buf[pos++] & 0xff;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws java.io.IOException {
+            if (len == 0) return 0;
+            if (!fill()) return -1;
+            int n = Math.min(len, buf.length - pos);
+            System.arraycopy(buf, pos, b, off, n);
+            pos += n;
+            return n;
+        }
+
+        @Override
+        public int available() {
+            return buf.length - pos;
+        }
+    }
+
+    /** Encrypts each write into one or more AES-256-GCM records (wrap in a BufferedOutputStream). */
+    static final class GcmRecordOutputStream extends OutputStream {
+        private final OutputStream dst;
+        private final javax.crypto.spec.SecretKeySpec key;
+        private long counter = 0;
+
+        GcmRecordOutputStream(OutputStream dst, byte[] key) {
+            this.dst = dst;
+            this.key = new javax.crypto.spec.SecretKeySpec(key, "AES");
+        }
+
+        @Override
+        public void write(int b) throws java.io.IOException {
+            write(new byte[] {(byte) b}, 0, 1);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws java.io.IOException {
+            while (len > 0) {
+                int n = Math.min(len, MAX_RECORD_PLAINTEXT);
+                byte[] ct;
+                try {
+                    javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+                    c.init(javax.crypto.Cipher.ENCRYPT_MODE, key,
+                            new javax.crypto.spec.GCMParameterSpec(GCM_TAG_LEN * 8, recordNonce(counter++)));
+                    ct = c.doFinal(b, off, n);
+                } catch (Throwable t) {
+                    throw new java.io.IOException("record encryption failed");
+                }
+                dst.write(new byte[] {(byte) (ct.length >>> 24), (byte) (ct.length >>> 16), (byte) (ct.length >>> 8), (byte) ct.length});
+                dst.write(ct);
+                off += n;
+                len -= n;
+            }
+        }
+
+        @Override
+        public void flush() throws java.io.IOException {
+            dst.flush();
+        }
     }
 
     private static String runShell(String command) {
